@@ -2724,6 +2724,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
                             input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
                             validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
+                            fuse_decode_prologue=bool(policy is not None and policy.decode.fuse_decode_prologue),
                             )
                         if glue_pass2:
                             batch.functional_validation = True
