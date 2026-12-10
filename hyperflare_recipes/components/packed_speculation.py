@@ -320,15 +320,16 @@ class PreparedPackedSpeculativeRound:
             self.confidence_head = None
         self.world = o.weights.shard.world_size
         decode_pol = getattr(getattr(o, "policy", None), "decode", None)
+        default_fuse_decode_prologue = bool(getattr(decode_pol, "fuse_decode_prologue", False))
         self.fuse_decode_prologue = (
             bool(fuse_decode_prologue)
             if fuse_decode_prologue is not None
-            else (bool(decode_pol.fuse_decode_prologue) if decode_pol is not None else False)
+            else default_fuse_decode_prologue
         )
         self.early_engram_publish = (
             bool(early_engram_publish)
             if early_engram_publish is not None
-            else (bool(decode_pol.fuse_decode_prologue) if decode_pol is not None else False)
+            else default_fuse_decode_prologue
         )
         self.on_tokens_ready = on_tokens_ready
         self._can_defer_early_prefetch = callable(getattr(s, "run_deferred_early_embed_prefetch", None))

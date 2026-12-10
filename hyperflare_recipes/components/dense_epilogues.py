@@ -733,6 +733,54 @@ def _mxfp8_bases_from_workspace(
     return allocate_mxfp8_activation_bases(encoded_layout, rows, device)
 
 
+def _align_streamk_nbytes(nbytes: int) -> int:
+    """Round Stream-K workspace byte requirement up to a 4-byte float32 boundary."""
+    raw = int(nbytes)
+    return 0 if raw <= 0 else ((raw + 3) // 4) * 4
+
+
+def _carve_sk_workspace(
+    ref_ws,
+    bases_nbytes: int,
+    sk_bytes: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """Slice or allocate a 4-byte-aligned float32 Stream-K workspace disjoint from bases."""
+    aligned_sk = _align_streamk_nbytes(sk_bytes)
+    if aligned_sk <= 0:
+        return None
+    if bases_nbytes < 0 or bases_nbytes % 4 != 0:
+        raise ValueError(
+            f"Stream-K workspace offset must be a non-negative multiple of 4, got {bases_nbytes}"
+        )
+    if isinstance(ref_ws, ScratchArena):
+        _, sk_u8 = ref_ws.views(
+            ((bases_nbytes,), torch.uint8), ((aligned_sk,), torch.uint8)
+        )
+        return sk_u8.view(torch.float32)
+    if isinstance(ref_ws, torch.Tensor):
+        if (
+            ref_ws.dtype != torch.uint8
+            or ref_ws.ndim != 1
+            or not ref_ws.is_contiguous()
+            or ref_ws.device != device
+        ):
+            raise ValueError(
+                "fused SwiGLU down tensor workspace must be a contiguous 1D uint8 tensor on the target device"
+            )
+        if ref_ws.nbytes < bases_nbytes + aligned_sk:
+            raise ValueError(
+                f"fused SwiGLU down workspace ({ref_ws.nbytes} B) is smaller than "
+                f"bases ({bases_nbytes} B) + Stream-K scratch ({aligned_sk} B)"
+            )
+        return ref_ws.narrow(0, bases_nbytes, aligned_sk).view(torch.float32)
+    if ref_ws is None:
+        return torch.empty(aligned_sk // 4, dtype=torch.float32, device=device)
+    raise TypeError(
+        f"unsupported fused SwiGLU down workspace type: {type(ref_ws).__name__}"
+    )
+
+
 class PreparedFusedSwiGLUDown:
     """Fused SwiGLU -> BF16 round -> MXFP8 quantization -> DenseGemm down projection.
 
@@ -821,29 +869,10 @@ class PreparedFusedSwiGLUDown:
         self._decl_refs: list[object] = [gate_up, output, workspace, self.parts]
         decl_refs = self._decl_refs
 
-        def _carve_sk_workspace(ref_ws, sk_bytes: int):
-            if sk_bytes <= 0:
-                return None
-            if isinstance(ref_ws, ScratchArena):
-                _, sk_u8 = ref_ws.views(
-                    ((bases_nbytes,), torch.uint8), ((sk_bytes,), torch.uint8)
-                )
-                return sk_u8.view(torch.float32)
-            if (
-                isinstance(ref_ws, torch.Tensor)
-                and ref_ws.dtype == torch.uint8
-                and ref_ws.ndim == 1
-                and ref_ws.is_contiguous()
-                and ref_ws.device == device
-                and ref_ws.nbytes >= bases_nbytes + sk_bytes
-            ):
-                return ref_ws.narrow(0, bases_nbytes, sk_bytes).view(torch.float32)
-            return torch.empty((sk_bytes + 3) // 4, dtype=torch.float32, device=device)
-
         def _sk_bytes_for(state) -> int:
             if not getattr(state, "uses_128x256", False):
                 return 0
-            return int(
+            return _align_streamk_nbytes(
                 blockscaled.swiglu_down_streamk_bytes(
                     query.rows,
                     query.out_features,
@@ -862,7 +891,9 @@ class PreparedFusedSwiGLUDown:
             active_bases = _mxfp8_bases_from_workspace(
                 ref_workspace, encoded_layout, rows, device
             )
-            sk_ws = _carve_sk_workspace(ref_workspace, _sk_bytes_for(state))
+            sk_ws = _carve_sk_workspace(
+                ref_workspace, bases_nbytes, _sk_bytes_for(state), device
+            )
             return PreparedCall(
                 run=lambda: state.run(
                     ref_gate_up,
@@ -911,7 +942,9 @@ class PreparedFusedSwiGLUDown:
             active_bases = _mxfp8_bases_from_workspace(
                 ref_workspace, encoded_layout, rows, device
             )
-            sk_ws = _carve_sk_workspace(ref_workspace, _sk_bytes_for(state))
+            sk_ws = _carve_sk_workspace(
+                ref_workspace, bases_nbytes, _sk_bytes_for(state), device
+            )
             return PreparedCall(
                 run=lambda: state.run(
                     inp,
@@ -958,7 +991,9 @@ class PreparedFusedSwiGLUDown:
                 self.streamk_nbytes = _sk_bytes_for(prepared_state)
             else:
                 total_req = int(self.plan.memory_requirements().scratch_nbytes)
-                self.streamk_nbytes = max(total_req - bases_nbytes, 0)
+                self.streamk_nbytes = _align_streamk_nbytes(
+                    max(total_req - bases_nbytes, 0)
+                )
             if self.output is None:
                 self.encoded_bases = None
                 self.streamk_workspace = None
@@ -969,11 +1004,11 @@ class PreparedFusedSwiGLUDown:
                     self.workspace, self.encoded_layout, self.rows, device
                 )
                 self.streamk_workspace = _carve_sk_workspace(
-                    self.workspace, self.streamk_nbytes
+                    self.workspace, bases_nbytes, self.streamk_nbytes, device
                 )
             elif self.streamk_nbytes > 0:
                 self.streamk_workspace = _carve_sk_workspace(
-                    self.workspace, self.streamk_nbytes
+                    self.workspace, bases_nbytes, self.streamk_nbytes, device
                 )
 
         register_finalizer(
@@ -1015,13 +1050,14 @@ class PreparedFusedSwiGLUDown:
             values, scale_rows, scale_mma = allocate_mxfp8_activation_bases(
                 self.encoded_layout, int(gate_up.shape[0]), gate_up.device
             )
+            aligned_sk = _align_streamk_nbytes(self.streamk_nbytes)
             sk_ws = (
                 torch.empty(
-                    (self.streamk_nbytes + 3) // 4,
+                    aligned_sk // 4,
                     dtype=torch.float32,
                     device=gate_up.device,
                 )
-                if self.streamk_nbytes > 0
+                if aligned_sk > 0
                 else None
             )
         else:

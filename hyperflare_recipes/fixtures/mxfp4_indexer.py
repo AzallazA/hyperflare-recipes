@@ -125,27 +125,9 @@ def benchmark_call(state, *, arguments, session, workspace):
     )
     merge_state = None
     if needs_pms:
-        layout = getattr(state, "layout", None)
-        need_elems = 0
-        for obj in (state, layout):
-            if obj is None:
-                continue
-            fn = getattr(obj, "merge_state_numel", None)
-            if callable(fn):
-                need_elems = int(fn())
-                break
-            if fn is not None:
-                need_elems = int(fn)
-                break
-        if need_elems <= 0 and layout is not None:
-            for entry in getattr(layout, "views", ()):
-                if len(entry) >= 3 and entry[0] == "merge_state":
-                    v_shape, v_dtype = entry[1], entry[2]
-                    numel = 1
-                    for dim in v_shape:
-                        numel *= int(dim)
-                    need_elems = (numel * v_dtype.itemsize + 3) // 4
-                    break
+        from hyperflare_recipes.components.mxfp4_indexer import _layout_merge_state_elements
+
+        need_elems = _layout_merge_state_elements(getattr(state, "layout", None), state=state)
         if need_elems > 0:
             merge_state = torch.zeros(
                 (need_elems,), dtype=torch.int32, device=inputs.query.device

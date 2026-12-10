@@ -678,6 +678,7 @@ def test_mxfp4_select_zero_alloc_error_and_fallback_cuda():
         mxfp4_indexer._select(
             packed, scales, weights, cache, token_pt, lengths, active, output, scratch,
             None, None, None, None, None, selector.plan.handle,
+            None, selector.merge_state,
         )
         torch.cuda.synchronize()
 
@@ -687,6 +688,7 @@ def test_mxfp4_select_zero_alloc_error_and_fallback_cuda():
         mxfp4_indexer._select(
             packed, scales, weights, cache, token_pt, lengths, active, output, scratch,
             None, None, None, None, None, selector.plan.handle,
+            None, selector.merge_state,
         )
         torch.cuda.synchronize()
         assert torch.cuda.memory_allocated(device) == before_alloc
@@ -700,6 +702,7 @@ def test_mxfp4_select_zero_alloc_error_and_fallback_cuda():
             mxfp4_indexer._select(
                 packed, scales, weights, cache, compact_pt, lengths, active, output, scratch,
                 None, None, None, None, req_ids, selector.plan.handle,
+                None, selector.merge_state,
             )
         torch.cuda.synchronize()
         assert torch.cuda.memory_allocated(device) == before_err_alloc

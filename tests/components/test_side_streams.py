@@ -70,6 +70,7 @@ def test_side_streams_view_aliasing_and_overlapping_launch_rejection(monkeypatch
 
     monkeypatch.setattr(torch.cuda, "ExternalStream", lambda handle, device=None: _FakeStream(handle, device))
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream(0, device))
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda device=None: _FakeStream(0, device))
     monkeypatch.setattr(torch.cuda, "stream", lambda s: s)
     monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
 
@@ -130,9 +131,10 @@ def test_side_streams_view_aliasing_and_overlapping_launch_rejection(monkeypatch
             torch.compile(_compiled_wait_on_overlap, fullgraph=True, dynamic=False, backend="aot_eager")(x)
 
         # wait_on(retire=False) keeps the event live for trailing join (preventing relaunch until join).
+        cuda_dep = SimpleNamespace(is_cuda=True, device=torch.device("cpu"))
         launch_impl(anchor, [x], [y], handle, 1234)
         wait_on_impl = side_streams._wait_on._init_fn
-        wait_on_impl(anchor, [y], handle, 4321, False)
+        wait_on_impl(cuda_dep, [y], handle, 4321, False)
         assert handle in side_streams._EVENTS
         with pytest.raises(RuntimeError, match="still in flight"):
             launch_impl(anchor, [x], [y], handle, 1234)
@@ -141,15 +143,27 @@ def test_side_streams_view_aliasing_and_overlapping_launch_rejection(monkeypatch
 
         # wait_on(retire=True) retires the event for terminal handoff so subsequent launch succeeds cleanly.
         launch_impl(anchor, [x], [y], handle, 1234)
-        wait_on_impl(anchor, [y], handle, 4321, True)
+        wait_on_impl(cuda_dep, [y], handle, 4321, True)
         assert handle not in side_streams._EVENTS
         with pytest.raises(RuntimeError, match="without a preceding launch"):
             join_impl(anchor, [x], [y], handle)
         launch_impl(anchor, [x], [y], handle, 1234)
         join_impl(anchor, [x], [y], handle)
 
+        # Non-CUDA dependency must fail fast without retiring _EVENTS[handle] (even when retire=True).
+        launch_impl(anchor, [x], [y], handle, 1234)
+        ev_live = side_streams._EVENTS[handle]
+        with pytest.raises(ValueError, match="CUDA dependency"):
+            wait_on_impl(anchor, [y], handle, 4321, False)
+        assert side_streams._EVENTS.get(handle) is ev_live
+        with pytest.raises(ValueError, match="CUDA dependency"):
+            wait_on_impl(anchor, [y], handle, 4321, True)
+        assert side_streams._EVENTS.get(handle) is ev_live
+        join_impl(anchor, [x], [y], handle)
+        assert handle not in side_streams._EVENTS
+
         # target_stream == 0 on a CUDA dependency must synchronize default_stream (never silently skipped),
-        # and negative target_stream handles must fail fast (eager and under fullgraph compile).
+        # wait_event failure must not retire _EVENTS[handle], and negative handles must fail fast.
         waited: list[tuple[str, int, object]] = []
 
         class _RecordingStream:
@@ -163,7 +177,6 @@ def test_side_streams_view_aliasing_and_overlapping_launch_rejection(monkeypatch
         monkeypatch.setattr(torch.cuda, "default_stream", lambda device=None: _RecordingStream("default", 0))
         monkeypatch.setattr(torch.cuda, "ExternalStream", lambda s, device=None: _RecordingStream("external", s))
 
-        cuda_dep = SimpleNamespace(is_cuda=True, device=torch.device("cpu"))
         ev0 = _FakeEvent()
         side_streams._EVENTS[handle] = ev0
         wait_on_impl(cuda_dep, [y], handle, 0, True)
@@ -174,6 +187,18 @@ def test_side_streams_view_aliasing_and_overlapping_launch_rejection(monkeypatch
         side_streams._EVENTS[handle] = ev1
         wait_on_impl(cuda_dep, [y], handle, 777, True)
         assert waited[-1] == ("external", 777, ev1)
+
+        class _FailingStream:
+            def wait_event(self, _ev):
+                raise RuntimeError("injected wait_event failure")
+
+        monkeypatch.setattr(torch.cuda, "ExternalStream", lambda s, device=None: _FailingStream())
+        ev_fail = _FakeEvent()
+        side_streams._EVENTS[handle] = ev_fail
+        with pytest.raises(RuntimeError, match="injected wait_event failure"):
+            wait_on_impl(cuda_dep, [y], handle, 888, True)
+        assert side_streams._EVENTS.get(handle) is ev_fail
+        side_streams._EVENTS.pop(handle, None)
 
         with pytest.raises(ValueError, match="non-negative"):
             task.wait_on(-1, anchor, (y,))

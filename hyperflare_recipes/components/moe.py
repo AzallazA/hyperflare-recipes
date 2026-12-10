@@ -528,6 +528,7 @@ class PreparedRoutedExperts:
         )
         self._async_csf_enabled = bool(async_csf_decode)
         self._moe_asym_csf_enabled = bool(moe_asym_csf)
+        self._skip_zero_scatter_requested = bool(skip_zero_scatter)
         self.supports_preinit_scatter = False
         self.supports_w1_scale_reuse = False
         self.supports_async_csf_decode = False
@@ -609,13 +610,23 @@ class PreparedRoutedExperts:
         )
         if "reserve_sms" in ec_params:
             capacity_kwargs["reserve_sms"] = reserve_sms
-        self._capacity_skip_zero_scatter = bool(
-            skip_zero_scatter
-            and "skip_zero_scatter" in ec_params
-            and self._op_accepts_preinit_kwargs
+        if (
+            self._skip_zero_scatter_requested
             and not self.grouped_output
             and not self.route_inputs
-            and (not is_p8 or _b12x_p8_supports_skip_zero_scatter())
+            and (
+                "skip_zero_scatter" not in ec_params
+                or not self._op_accepts_preinit_kwargs
+                or (is_p8 and not _b12x_p8_supports_skip_zero_scatter())
+            )
+        ):
+            raise RuntimeError(
+                "skip_zero_scatter=True requires b12x fused_moe skip_zero_scatter support (flashinfer#346)"
+            )
+        self._capacity_skip_zero_scatter = bool(
+            self._skip_zero_scatter_requested
+            and not self.grouped_output
+            and not self.route_inputs
         )
         if self._capacity_skip_zero_scatter:
             capacity_kwargs["skip_zero_scatter"] = True
@@ -782,24 +793,24 @@ class PreparedRoutedExperts:
             caps = getattr(scratch_plan, "caps", None)
             if launch_plan is not None and caps is not None:
                 is_dynamic = getattr(launch_plan, "implementation", None) == "dynamic"
-                is_split_materialized = False
-                if is_dynamic:
-                    split_check = getattr(fused_moe, "plan_uses_split_materialized_dynamic", None)
-                    if split_check is not None:
-                        is_split_materialized = bool(split_check(launch_plan, caps))
-                    else:
-                        is_split_materialized = any(
-                            getattr(getattr(launcher, "kernel", None), "split_phase_launch", 0) == 2
-                            and getattr(getattr(launcher, "kernel", None), "skip_zero_scatter", False)
-                            for launcher in getattr(variant, "launchers", ())
-                        )
-                if (
-                    getattr(self, "_capacity_skip_zero_scatter", False)
+                qualifies_dynamic = (
+                    is_dynamic
                     and not self.grouped_output
-                    and is_split_materialized
                     and not getattr(launch_plan, "deterministic_output", False)
                     and getattr(caps, "output_layout", "token") == "token"
+                )
+                split_check = getattr(fused_moe, "plan_uses_split_materialized_dynamic", None)
+                if (
+                    qualifies_dynamic
+                    and getattr(self, "_skip_zero_scatter_requested", False)
+                    and (not getattr(self, "_capacity_skip_zero_scatter", False) or not callable(split_check))
                 ):
+                    raise RuntimeError(
+                        "skip_zero_scatter=True requires b12x fused_moe.plan_uses_split_materialized_dynamic "
+                        "support (flashinfer#346)"
+                    )
+                is_split_materialized = bool(split_check(launch_plan, caps)) if (qualifies_dynamic and callable(split_check)) else False
+                if getattr(self, "_capacity_skip_zero_scatter", False) and is_split_materialized:
                     self.supports_preinit_scatter = True
             elif (
                 getattr(self, "_is_trellismx_p8", False)

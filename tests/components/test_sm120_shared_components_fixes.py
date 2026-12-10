@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import gc
 import inspect
 import os
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -204,6 +206,7 @@ def test_mla_norm_quant_split_k_write_scale_rows_single_source_of_truth(monkeypa
     op.device = torch.device("cpu")
     op.plan = SimpleNamespace(handle=11)
     op.write_scale_rows = True
+    op._split_k_write_scale_rows = weakref.WeakKeyDictionary()
     op.weights = (torch.ones(1280, dtype=torch.bfloat16), torch.ones(512, dtype=torch.bfloat16))
     op.layouts = (
         ((4, 1280), torch.bfloat16),
@@ -233,13 +236,15 @@ def test_mla_norm_quant_split_k_write_scale_rows_single_source_of_truth(monkeypa
         lambda *_a, **kw: recorded.append(("run_swa", kw["write_scale_rows"], kw["write_kv"])),
     )
 
-    proj = SimpleNamespace(
-        plan=SimpleNamespace(handle=99),
-        output_layout=((4, 1792), (1792, 1), torch.bfloat16),
-        workspace_nbytes=64,
-        parts=(torch.zeros((1792, 64), dtype=torch.uint8), torch.zeros((64,), dtype=torch.uint8)),
-        quantizer_plan=None,
-    )
+    class _Proj:
+        def __init__(self, plan_handle: int):
+            self.plan = SimpleNamespace(handle=plan_handle)
+            self.output_layout = ((4, 1792), (1792, 1), torch.bfloat16)
+            self.workspace_nbytes = 64
+            self.parts = (torch.zeros((1792, 64), dtype=torch.uint8), torch.zeros((64,), dtype=torch.uint8))
+            self.quantizer_plan = None
+
+    proj = _Proj(99)
 
     with pytest.raises(ValueError, match="write_kv=True"):
         op.prepare_split_k_projection(proj, fuse_swa_write=False, write_kv=False)
@@ -263,12 +268,21 @@ def test_mla_norm_quant_split_k_write_scale_rows_single_source_of_truth(monkeypa
         ("run_swa", False, False),
     ]
 
+    # WeakKeyDictionary drops entries automatically once a projection is collected (no id() reuse hazard).
+    temp_proj = _Proj(100)
+    assert op.prepare_split_k_projection(temp_proj, write_scale_rows=False) is True
+    assert len(op._split_k_write_scale_rows) == 2
+    del temp_proj
+    gc.collect()
+    assert len(op._split_k_write_scale_rows) == 1
+
 
 def test_mla_norm_quant_split_k_project_and_normalize_fullgraph_compile(monkeypatch):
     """project_and_normalize compiles with fullgraph=True even when plan.handle is an unbacked SymInt."""
     op = mla_norm_quant.PreparedMLANormQuant.__new__(mla_norm_quant.PreparedMLANormQuant)
     op.device = torch.device("cpu")
     op.write_scale_rows = True
+    op._split_k_write_scale_rows = weakref.WeakKeyDictionary()
     op.plan = SimpleNamespace(handle=7)
     op.weights = (torch.ones(1280), torch.ones(512))
     op.layouts = (
@@ -299,22 +313,18 @@ def test_mla_norm_quant_split_k_project_and_normalize_fullgraph_compile(monkeypa
         def handle(self):
             return self._box.item()
 
+    class _Proj:
+        def __init__(self, handle_box: torch.Tensor):
+            self.plan = _Plan(handle_box)
+            self.output_layout = ((4, 1792), (1792, 1), torch.bfloat16)
+            self.workspace_nbytes = 64
+            self.parts = (torch.zeros((1792, 64), dtype=torch.uint8), torch.zeros((64,), dtype=torch.uint8))
+            self.quantizer_plan = None
+
     handle_box_a = torch.tensor(99, dtype=torch.int64)
     handle_box_b = torch.tensor(101, dtype=torch.int64)
-    proj_a = SimpleNamespace(
-        plan=_Plan(handle_box_a),
-        output_layout=((4, 1792), (1792, 1), torch.bfloat16),
-        workspace_nbytes=64,
-        parts=(torch.zeros((1792, 64), dtype=torch.uint8), torch.zeros((64,), dtype=torch.uint8)),
-        quantizer_plan=None,
-    )
-    proj_b = SimpleNamespace(
-        plan=_Plan(handle_box_b),
-        output_layout=((4, 1792), (1792, 1), torch.bfloat16),
-        workspace_nbytes=64,
-        parts=(torch.zeros((1792, 64), dtype=torch.uint8), torch.zeros((64,), dtype=torch.uint8)),
-        quantizer_plan=None,
-    )
+    proj_a = _Proj(handle_box_a)
+    proj_b = _Proj(handle_box_b)
 
     bases = (torch.zeros((4, 64), dtype=torch.uint8), None, torch.zeros((64,), dtype=torch.uint8))
     src = torch.zeros((4, 64), dtype=torch.bfloat16)
@@ -1033,6 +1043,268 @@ def test_expert_overlap_missing_activation_plan_raises(monkeypatch):
             [-1, 0],
             external_encoded=enc,
         )
+
+
+# ---------------------------------------------------------------------------
+# Round-3 fixes: Stream-K 4B alignment/sizing, MoE skip_zero_scatter fail-fast,
+# vocabulary gather buffers pooling, and packed_speculation policy getattr
+# ---------------------------------------------------------------------------
+
+
+def test_dense_epilogues_carve_sk_workspace_rounds_non_aligned_and_rejects_undersized(monkeypatch):
+    """_carve_sk_workspace & _finalize_preparation align non-4B sk_bytes and reject undersized workspaces."""
+    from hyperflare_recipes.components import dense_epilogues
+    from ignition.preparation.scratch import ScratchArena
+
+    assert dense_epilogues._align_streamk_nbytes(0) == 0
+    assert dense_epilogues._align_streamk_nbytes(-4) == 0
+    assert dense_epilogues._align_streamk_nbytes(1) == 4
+    assert dense_epilogues._align_streamk_nbytes(13) == 16
+    assert dense_epilogues._align_streamk_nbytes(16) == 16
+
+    device = torch.device("cpu")
+    bases_nbytes = 256
+    assert dense_epilogues._carve_sk_workspace(None, bases_nbytes, 0, device) is None
+
+    # Non-4-byte-aligned sk_bytes=13 rounds to 16 bytes (4 float32s) on ScratchArena, Tensor, and None.
+    arena = ScratchArena(device, overlap=False)
+    sk_arena = dense_epilogues._carve_sk_workspace(arena, bases_nbytes, 13, device)
+    assert sk_arena is not None and sk_arena.dtype == torch.float32 and sk_arena.shape == (4,)
+
+    ws_exact = torch.zeros(bases_nbytes + 16, dtype=torch.uint8, device=device)
+    sk_tensor = dense_epilogues._carve_sk_workspace(ws_exact, bases_nbytes, 13, device)
+    assert sk_tensor is not None and sk_tensor.dtype == torch.float32 and sk_tensor.shape == (4,)
+    assert sk_tensor.data_ptr() == ws_exact.data_ptr() + bases_nbytes
+
+    sk_none = dense_epilogues._carve_sk_workspace(None, bases_nbytes, 13, device)
+    assert sk_none is not None and sk_none.dtype == torch.float32 and sk_none.shape == (4,)
+
+    # Undersized tensor workspaces (including bases + raw=13 < bases + aligned=16) must raise ValueError.
+    ws_unaligned_short = torch.zeros(bases_nbytes + 13, dtype=torch.uint8, device=device)
+    with pytest.raises(ValueError, match="smaller than"):
+        dense_epilogues._carve_sk_workspace(ws_unaligned_short, bases_nbytes, 13, device)
+
+    ws_too_small = torch.zeros(bases_nbytes, dtype=torch.uint8, device=device)
+    with pytest.raises(ValueError, match="smaller than"):
+        dense_epilogues._carve_sk_workspace(ws_too_small, bases_nbytes, 13, device)
+
+    with pytest.raises(ValueError, match="multiple of 4"):
+        dense_epilogues._carve_sk_workspace(ws_exact, 3, 16, device)
+
+    with pytest.raises(ValueError, match="contiguous 1D uint8"):
+        dense_epilogues._carve_sk_workspace(torch.zeros((2, 140), dtype=torch.uint8), bases_nbytes, 13, device)
+
+    # End-to-end _finalize_preparation rounds unaligned Stream-K sizes from swiglu_down_streamk_bytes.
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.quantization import mxfp8
+
+    rows, width, out_features = 32, 128, 64
+    values = torch.zeros((out_features, width), dtype=torch.float8_e4m3fn)
+    scale_rows = torch.full((1, out_features, width // 32), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    scale_mma = torch.full((1, 1, 1, 32, 4, 4), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu).permute(
+        3, 4, 1, 5, 2, 0
+    )
+    weight = MXFP8LinearWeight(
+        weight=mxfp8.MXFP8Rows(values=values, scale_rows=scale_rows, scale_mma=scale_mma),
+        out_features=out_features,
+        in_features=width,
+        padded_in_features=width,
+    )
+    finalizers = []
+    monkeypatch.setattr(dense_epilogues, "declare", lambda _s, _r: None)
+    monkeypatch.setattr(dense_epilogues, "register_finalizer", lambda _s, cb, **_kw: finalizers.append(cb))
+    monkeypatch.setattr(
+        dense_epilogues.blockscaled,
+        "swiglu_down_streamk_bytes",
+        lambda *_a, **_kw: 13,
+    )
+    prep_arena = ScratchArena(device, overlap=False)
+    fused = dense_epilogues.PreparedFusedSwiGLUDown(
+        torch.zeros((rows, 2 * width), dtype=torch.bfloat16),
+        weight,
+        torch.zeros((rows, out_features), dtype=torch.bfloat16),
+        session=object(),
+        name="sk.align",
+        workspace=prep_arena,
+    )
+    fused.plan._install(
+        SimpleNamespace(
+            config=None,
+            state=SimpleNamespace(uses_128x256=True),
+            scratch=(),
+            closed=False,
+            device=SimpleNamespace(ordinal=0),
+        )
+    )
+    for cb in finalizers:
+        cb()
+    assert fused.streamk_nbytes == 16
+    assert fused.streamk_workspace is not None
+    assert fused.streamk_workspace.dtype == torch.float32
+    assert fused.streamk_workspace.numel() == 4
+
+
+def test_moe_skip_zero_scatter_public_predicate_and_fail_fast(monkeypatch):
+    """skip_zero_scatter=True uses public plan_uses_split_materialized_dynamic and fails fast when unsupported."""
+    from hyperflare_recipes.components import moe
+
+    # 1) __init__ fails closed when op lacks skip_zero_scatter support.
+    monkeypatch.setattr(moe, "_b12x_moe_op_supports_preinit", lambda _op: False)
+    monkeypatch.setattr(moe.fused_moe, "materialize_scale_templates", lambda _e: None)
+    monkeypatch.setattr(moe, "record_routed_expert_tensors", lambda _e: None)
+    fake_experts = SimpleNamespace(
+        has_csf_blocks=False,
+        num_experts=8,
+        plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="token")),
+    )
+    with pytest.raises(RuntimeError, match="skip_zero_scatter=True requires b12x fused_moe skip_zero_scatter"):
+        moe.PreparedRoutedExperts(
+            torch.zeros((4, 8), dtype=torch.bfloat16),
+            fake_experts,
+            torch.zeros((4, 2), dtype=torch.int32),
+            torch.zeros((4, 2), dtype=torch.float32),
+            torch.zeros((4, 8), dtype=torch.bfloat16),
+            session=None,
+            name="moe.skip_zero_fail_init",
+            skip_zero_scatter=True,
+        )
+
+    # 2) _finalize_functional collapses onto public fused_moe.plan_uses_split_materialized_dynamic
+    #    (no private launcher.kernel probe) and fails fast if skip_zero_scatter=True lacks predicate support.
+    from b12x.moe import fused_moe as fm
+
+    monkeypatch.setattr(fm, "scale_buffers", lambda _binding: ((), ()))
+    monkeypatch.setattr(fm, "supports_prequant_mxfp8", lambda _plan, _tok: False)
+    monkeypatch.setattr(fm, "supports_prequant_a4", lambda _plan, _tok: False)
+
+    def _make_moe_op(*, requested: bool, capacity: bool):
+        op = moe.PreparedRoutedExperts.__new__(moe.PreparedRoutedExperts)
+        op.experts = SimpleNamespace(
+            has_csf_blocks=False,
+            release_weight_views=lambda: None,
+        )
+        op.num_experts = 8
+        op.top_k = 2
+        op.precision = {}
+        op.output_layout = ((16, 64), (64, 1), torch.bfloat16)
+        op.integrated_routing = False
+        op.grouped_output = False
+        op.binding = SimpleNamespace()
+        op.preparation_arena = None
+        op._async_csf_enabled = False
+        op._moe_asym_csf_enabled = False
+        op._op_accepts_skip_w1_csf = False
+        op._skip_zero_scatter_requested = requested
+        op._capacity_skip_zero_scatter = capacity
+        op._is_trellismx_p8 = False
+        launch_plan = SimpleNamespace(implementation="dynamic", deterministic_output=False)
+        caps = SimpleNamespace(output_layout="token")
+        # Even when private kernel attrs exist on launchers, they must never be probed.
+        private_launcher = SimpleNamespace(kernel=SimpleNamespace(split_phase_launch=2, skip_zero_scatter=True))
+        state = SimpleNamespace(
+            scratch=SimpleNamespace(launch_plan=launch_plan, caps=caps),
+            launchers=(private_launcher,),
+        )
+        op.plan = SimpleNamespace(
+            scratch_specs=lambda: (SimpleNamespace(dtype=torch.uint8, nbytes=64),),
+            _prepared=SimpleNamespace(state=state),
+        )
+        return op
+
+    monkeypatch.delattr(fm, "plan_uses_split_materialized_dynamic", raising=False)
+    op_missing = _make_moe_op(requested=True, capacity=True)
+    with pytest.raises(RuntimeError, match="plan_uses_split_materialized_dynamic"):
+        op_missing._finalize_functional()
+
+    # Without explicit skip_zero_scatter=True, missing predicate does not raise and never falls back to private attrs.
+    op_default = _make_moe_op(requested=False, capacity=False)
+    op_default._finalize_functional()
+    assert op_default.supports_preinit_scatter is False
+
+    # With public predicate returning True, supports_preinit_scatter is enabled.
+    monkeypatch.setattr(fm, "plan_uses_split_materialized_dynamic", lambda _lp, _c: True, raising=False)
+    op_ok = _make_moe_op(requested=True, capacity=True)
+    op_ok._finalize_functional()
+    assert op_ok.supports_preinit_scatter is True
+
+    # With public predicate returning False (non-split-materialized shape), stays False without raising.
+    monkeypatch.setattr(fm, "plan_uses_split_materialized_dynamic", lambda _lp, _c: False, raising=False)
+    op_false = _make_moe_op(requested=True, capacity=True)
+    op_false._finalize_functional()
+    assert op_false.supports_preinit_scatter is False
+
+
+def test_vocabulary_projection_chunked_gather_uses_buffers_pool(monkeypatch):
+    """gather_dst and tail_dst route through buffers.zeros(...) when a buffer pool is supplied."""
+    pool_allocs: list[tuple[tuple[int, ...], torch.dtype]] = []
+
+    class _FakeBuffers:
+        def zeros(self, shape, dtype):
+            pool_allocs.append((tuple(shape), dtype))
+            return torch.zeros(shape, dtype=dtype)
+
+    class _FakeAllGather:
+        def __init__(self, source, output, **_kw):
+            self.source = source
+            self.output = output
+
+    class _FakeUnquantizedProjection:
+        def __init__(self, *_a, **_kw):
+            pass
+
+    monkeypatch.setattr(vocabulary, "PreparedAllGather", _FakeAllGather)
+    monkeypatch.setattr(vocabulary, "UnquantizedProjection", _FakeUnquantizedProjection)
+
+    runtime = SimpleNamespace(world_size=2, max_batch_size=6)
+    source = torch.zeros((10, 8), dtype=torch.float32)
+    weight = torch.zeros((4, 8), dtype=torch.float32)
+    local_out = torch.empty((10, 4), dtype=torch.float32)
+    full_out = torch.empty((10, 8), dtype=torch.float32)
+
+    vocabulary.PreparedVocabularyProjection(
+        source,
+        weight,
+        local_out,
+        full_out,
+        runtime=runtime,
+        session=None,
+        coordinator=None,
+        name="vocab.pool",
+        buffers=_FakeBuffers(),
+    )
+    assert pool_allocs == [((6, 8), torch.float32), ((4, 8), torch.float32)]
+
+
+def test_packed_speculation_missing_decode_policy_attr_defaults_false(monkeypatch):
+    """PreparedPackedSpeculativeRound defaults fuse_decode_prologue/early_engram_publish safely via getattr."""
+    from hyperflare_recipes.components import packed_speculation
+
+    monkeypatch.setattr(
+        packed_speculation,
+        "PreparedCausalPrefixAllocation",
+        lambda *_a, **_kw: SimpleNamespace(functional=lambda: SimpleNamespace()),
+    )
+
+    owner = SimpleNamespace(
+        inputs=SimpleNamespace(query_lengths=torch.zeros(4, dtype=torch.int32)),
+        requests=SimpleNamespace(capacity=4),
+        pool=SimpleNamespace(backing=torch.zeros(1)),
+        weights=SimpleNamespace(draft=SimpleNamespace(confidence_head=None), shard=SimpleNamespace(world_size=1)),
+        policy=SimpleNamespace(decode=SimpleNamespace()),
+        result_runtime=None,
+        collectives={"vocabulary_runtime": None},
+    )
+    source = SimpleNamespace(owner=owner, batch=2, width=3, distribution_confidence=True)
+    target = SimpleNamespace(owner=owner, batch=2, width=3, target_token_capacity=8)
+    round_op = packed_speculation.PreparedPackedSpeculativeRound(
+        source,
+        target,
+        torch.zeros(4, dtype=torch.int32),
+        torch.zeros((2, 4, 2), dtype=torch.float32),
+        name="packed.getattr",
+    )
+    assert round_op.fuse_decode_prologue is False
+    assert round_op.early_engram_publish is False
 
 
 # ---------------------------------------------------------------------------

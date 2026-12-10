@@ -118,19 +118,28 @@ class PreparedVocabularyProjection:
                 raise ValueError("vocabulary gather runtime max_batch_size must be positive")
             self.gather_chunk = max_rows
             self.gather_remainder = self.gather_rows % max_rows
-        self.gathered = output[:self.gather_rows] if columns == output.shape[1] else (
-            torch.empty((self.gather_rows, columns), dtype=output.dtype, device=output.device) if buffers is None
-            else buffers.zeros((self.gather_rows, columns), output.dtype))
+        def _alloc_gather(shape):
+            return (
+                torch.empty(shape, dtype=output.dtype, device=output.device)
+                if buffers is None
+                else buffers.zeros(shape, output.dtype)
+            )
+
+        self.gathered = (
+            output[:self.gather_rows]
+            if columns == output.shape[1]
+            else _alloc_gather((self.gather_rows, columns))
+        )
         gather_dst = (
             self.gathered
             if self.gather_chunk >= self.gather_rows
-            else torch.empty((self.gather_chunk, columns), dtype=output.dtype, device=output.device)
+            else _alloc_gather((self.gather_chunk, columns))
         )
         self.gather = PreparedAllGather(local_output[:self.gather_chunk], gather_dst, runtime=runtime,
             session=session, coordinator=coordinator, name=f"{name}.gather")
         if self.gather_remainder:
             tail_start = self.gather_rows - self.gather_remainder
-            tail_dst = torch.empty((self.gather_remainder, columns), dtype=output.dtype, device=output.device)
+            tail_dst = _alloc_gather((self.gather_remainder, columns))
             self.gather_tail = PreparedAllGather(
                 local_output[tail_start:self.gather_rows],
                 tail_dst,

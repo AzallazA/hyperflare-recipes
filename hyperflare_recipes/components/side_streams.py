@@ -259,15 +259,20 @@ def _wait_on(
 ) -> None:
     if target_stream < 0:
         raise ValueError(f"side-stream wait_on requires a non-negative stream handle, got {target_stream}")
-    event = _EVENTS.pop(handle, None) if retire else _EVENTS.get(handle)
+    if not dependency.is_cuda:
+        raise ValueError(f"side-stream wait_on requires a CUDA dependency tensor, got {dependency.device}")
+    event = _EVENTS.get(handle)
     if event is None:
         raise RuntimeError("side-stream wait_on without a preceding launch of the same task")
+    stream = (
+        torch.cuda.default_stream(dependency.device)
+        if target_stream == 0
+        else torch.cuda.ExternalStream(target_stream, device=dependency.device)
+    )
+    stream.wait_event(event)
+    if retire:
+        _EVENTS.pop(handle, None)
     _record("wait_on", handle)
-    if dependency.is_cuda:
-        if target_stream == 0:
-            torch.cuda.default_stream(dependency.device).wait_event(event)
-        else:
-            torch.cuda.ExternalStream(target_stream, device=dependency.device).wait_event(event)
 
 
 @_wait_on.register_fake
