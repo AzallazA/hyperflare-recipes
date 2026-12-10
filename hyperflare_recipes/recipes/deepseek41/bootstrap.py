@@ -1200,11 +1200,53 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
 
 
 def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) -> None:
-    """Release tuning and example owners before retiring preparation scratch pools."""
+    """Release tuning, example, and compiled-program owners before retiring scratch pools."""
     if tight_tp3_resident:
         session.clear_tuning_owners()
     if hasattr(session, "release_example_owners"):
         session.release_example_owners()
+    if hasattr(session, "reclaim_programs"):
+        session.reclaim_programs()
+
+
+def _release_core_storage_preparation_caches(
+    core_storage, device, *, tight_tp3_resident: bool
+) -> None:
+    """Release idle cached segments held by ``core_storage`` before graph capture.
+
+    Drops an idle retained pool unconditionally when no retained storage scope is active.
+    On tight TP=3 resident exports, also rotates ``core_storage.pool`` to a fresh
+    ``torch.cuda.MemPool`` backed by the same allocator so PyTorch 2.x returns ~1 GiB of
+    0-allocated cached segments to CUDA while keeping live allocations intact.
+    """
+    if core_storage is None:
+        return
+    if (
+        getattr(core_storage, "_retained_storage_depth", 0) == 0
+        and getattr(core_storage, "_retained_pool", None) is not None
+    ):
+        core_storage._retained_pool = None
+    if (
+        not tight_tp3_resident
+        or getattr(core_storage, "_scope", None) is None
+        or getattr(core_storage, "_allocator", None) is None
+    ):
+        return
+    import gc
+
+    gc.collect()
+    torch.cuda.synchronize(device)
+    old_scope = core_storage._scope
+    old_pool = core_storage.pool
+    old_scope.__exit__(None, None, None)
+    new_pool = torch.cuda.MemPool(core_storage._allocator.allocator())
+    core_storage._preparation_pools.add(new_pool.id)
+    core_storage.pool = new_pool
+    core_storage._scope = torch.cuda.use_mem_pool(new_pool, device=core_storage.device)
+    core_storage._scope.__enter__()
+    del old_scope, old_pool
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 def _release_dynamic_regions(core_storage, unbacked_dynamic):
@@ -2961,20 +3003,40 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
             _release_preparation_session_owners(session, tight_tp3_resident=tight_tp3_resident)
             arena.release_preparation()
+            _release_core_storage_preparation_caches(
+                core_storage, device, tight_tp3_resident=tight_tp3_resident
+            )
             release_unused()
-            torch.cuda.empty_cache()
             import gc as _gc
+
             _gc.collect()
+            _clear_ws = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+            if callable(_clear_ws):
+                _clear_ws()
+            torch.cuda.empty_cache()
             for _sp in (*prefill_scratch_pools, *scored_scratch_pools, *examples_pools, vision_scratch_pool):
                 if _sp is not None and _sp.pool is not None:
                     _sp.retire(discard_unbacked=True)
             release_dynamic_regions()
+            _gc.collect()
+            torch.cuda.empty_cache()
+            if core_storage is not None and hasattr(core_storage, "seal_low_window"):
+                core_storage.seal_low_window()
             from hyperflare_recipes.components import side_streams as _side_streams
-            session.add_auxiliary_streams(_side_streams.streams_on(device))
+
+            session.add_auxiliary_streams(
+                _side_streams.streams_on(
+                    device,
+                    ("ds41-index", "ds41-engram", "dspark-context", "ds41-prefill-shared", "mhc", "ds41-logprobs"),
+                )
+            )
             _before_run = None
             if tight_tp3_resident:
                 def _before_run(_name):
-                    _gc.collect()
+                    torch.cuda.empty_cache()
+                    if (torch.cuda.mem_get_info(device)[0] >> 20) < 768:
+                        _gc.collect()
+                        torch.cuda.empty_cache()
             capture_collectives = (
                 (collective, prefill_collective)
                 if (prefill_collective is not None and prefill_collective is not collective)

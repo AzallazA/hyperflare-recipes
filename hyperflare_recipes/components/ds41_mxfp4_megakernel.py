@@ -33,25 +33,47 @@ import weakref
 import torch
 
 from b12x.gemm.blockscaled import MXFP8LinearWeight
-from b12x.moe.persistent import (
-    LAYER_MAX_ROWS,
-    LAYER_SUPPORTED_INTERS,
-    LAYER_SUPPORTED_OA,
-    PERSISTENT_FFN_HIDDEN,
-    PERSISTENT_FFN_MAX_ROWS,
-    PERSISTENT_FFN_SUPPORTED_INTERS,
-    PUSH_V2_SUPPORTED_WORLD_SIZES,
-    compile_w4a8_persistent_ffn,
-    compile_w4a8_persistent_layer,
-    default_oa_for_intermediate,
-    launch_w4a8_persistent_ffn,
-    launch_w4a8_persistent_layer,
-    pack_peer_ptrs_tensor,
-    persistent_ffn_workspace_nbytes,
-    persistent_layer_workspace_nbytes,
-    resolve_layer_max_rows,
-    resolve_regime_max_rows,
-)
+try:
+    from b12x.moe.persistent import (
+        LAYER_MAX_ROWS,
+        LAYER_SUPPORTED_INTERS,
+        LAYER_SUPPORTED_OA,
+        PERSISTENT_FFN_HIDDEN,
+        PERSISTENT_FFN_MAX_ROWS,
+        PERSISTENT_FFN_SUPPORTED_INTERS,
+        PUSH_V2_SUPPORTED_WORLD_SIZES,
+        compile_w4a8_persistent_ffn,
+        compile_w4a8_persistent_layer,
+        default_oa_for_intermediate,
+        launch_w4a8_persistent_ffn,
+        launch_w4a8_persistent_layer,
+        pack_peer_ptrs_tensor,
+        persistent_ffn_workspace_nbytes,
+        persistent_layer_workspace_nbytes,
+        resolve_layer_max_rows,
+        resolve_regime_max_rows,
+    )
+
+    _HAS_PERSISTENT_MOE = True
+except ImportError:
+    _HAS_PERSISTENT_MOE = False
+    LAYER_MAX_ROWS = 96
+    LAYER_SUPPORTED_INTERS = ()
+    LAYER_SUPPORTED_OA = ()
+    PERSISTENT_FFN_HIDDEN = 5120
+    PERSISTENT_FFN_MAX_ROWS = 96
+    PERSISTENT_FFN_SUPPORTED_INTERS = ()
+    PUSH_V2_SUPPORTED_WORLD_SIZES = ()
+    compile_w4a8_persistent_ffn = None
+    compile_w4a8_persistent_layer = None
+    default_oa_for_intermediate = None
+    launch_w4a8_persistent_ffn = None
+    launch_w4a8_persistent_layer = None
+    pack_peer_ptrs_tensor = None
+    persistent_ffn_workspace_nbytes = None
+    persistent_layer_workspace_nbytes = None
+    resolve_layer_max_rows = None
+    resolve_regime_max_rows = None
 from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
@@ -502,7 +524,7 @@ class PreparedDS41Mxfp4Megakernel:
         enabled: bool = True,
         max_rows: int = PERSISTENT_FFN_MAX_ROWS,
     ) -> bool:
-        if not enabled:
+        if not enabled or not _HAS_PERSISTENT_MOE:
             return False
         ok, _ = _validate_ffn_weights(
             source,
@@ -1226,7 +1248,7 @@ class PreparedDS41FullLayerMegakernel:
         enabled: bool = True,
         max_rows: int = LAYER_MAX_ROWS,
     ) -> bool:
-        if not enabled:
+        if not enabled or not _HAS_PERSISTENT_MOE:
             return False
         if int(world_size) not in PUSH_V2_SUPPORTED_WORLD_SIZES:
             return _reject(source.device, int(source.shape[0]), f"unsupported world_size={world_size}", tag="DS41-LAYER-MEGA")

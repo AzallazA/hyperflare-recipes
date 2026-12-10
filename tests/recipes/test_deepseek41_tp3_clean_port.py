@@ -1490,7 +1490,7 @@ def test_megakernels_reject_non_none_token_scale():
 
 
 def test_release_preparation_session_owners_tight_tp3_and_default():
-    """tight_tp3_resident releases BOTH tuning owners and example owners; default releases example owners."""
+    """tight_tp3_resident releases tuning, example, and program owners; default releases example and program owners."""
     from hyperflare_recipes.recipes.deepseek41.bootstrap import _release_preparation_session_owners
 
     calls: list[str] = []
@@ -1502,16 +1502,19 @@ def test_release_preparation_session_owners_tight_tp3_and_default():
         def release_example_owners(self):
             calls.append("release_example_owners")
 
+        def reclaim_programs(self):
+            calls.append("reclaim_programs")
+
     class _SessionWithoutExampleRelease:
         def clear_tuning_owners(self):
             calls.append("clear_tuning_owners")
 
     _release_preparation_session_owners(_SessionWithExampleRelease(), tight_tp3_resident=True)
-    assert calls == ["clear_tuning_owners", "release_example_owners"]
+    assert calls == ["clear_tuning_owners", "release_example_owners", "reclaim_programs"]
 
     calls.clear()
     _release_preparation_session_owners(_SessionWithExampleRelease(), tight_tp3_resident=False)
-    assert calls == ["release_example_owners"]
+    assert calls == ["release_example_owners", "reclaim_programs"]
 
     calls.clear()
     _release_preparation_session_owners(_SessionWithoutExampleRelease(), tight_tp3_resident=True)
@@ -1520,3 +1523,64 @@ def test_release_preparation_session_owners_tight_tp3_and_default():
     calls.clear()
     _release_preparation_session_owners(_SessionWithoutExampleRelease(), tight_tp3_resident=False)
     assert calls == []
+
+
+def test_release_core_storage_preparation_caches_rotates_pool_on_tight_tp3(monkeypatch):
+    """_release_core_storage_preparation_caches clears idle retained pool and rotates MemPool on tight TP=3."""
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _release_core_storage_preparation_caches
+
+    events: list[str] = []
+
+    class _FakeScope:
+        def __init__(self, label: str):
+            self.label = label
+
+        def __enter__(self):
+            events.append(f"enter:{self.label}")
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            events.append(f"exit:{self.label}")
+
+    class _FakePool:
+        def __init__(self, alloc):
+            self.alloc = alloc
+            self.id = ("new_pool", id(self))
+
+    class _FakeAllocator:
+        def allocator(self):
+            return "raw_alloc"
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev=None: events.append("sync"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+    monkeypatch.setattr(torch.cuda, "MemPool", _FakePool)
+    monkeypatch.setattr(
+        torch.cuda,
+        "use_mem_pool",
+        lambda pool, device=None: _FakeScope(f"pool:{pool.id[0]}"),
+    )
+
+    old_pool = SimpleNamespace(id=("old_pool", 1))
+    cs = SimpleNamespace(
+        device=torch.device("cpu"),
+        _retained_storage_depth=0,
+        _retained_pool=object(),
+        _scope=_FakeScope("old"),
+        _allocator=_FakeAllocator(),
+        _preparation_pools=set(),
+        pool=old_pool,
+    )
+
+    # Non-tight mode drops idle _retained_pool but does NOT rotate core_storage.pool.
+    _release_core_storage_preparation_caches(cs, torch.device("cpu"), tight_tp3_resident=False)
+    assert cs._retained_pool is None
+    assert cs.pool is old_pool
+    assert events == []
+
+    # Tight TP=3 mode rotates the MemPool and registers the new pool id.
+    cs._retained_pool = object()
+    _release_core_storage_preparation_caches(cs, torch.device("cpu"), tight_tp3_resident=True)
+    assert cs._retained_pool is None
+    assert cs.pool is not old_pool
+    assert cs.pool.id in cs._preparation_pools
+    assert events == ["sync", "exit:old", "enter:pool:new_pool", "empty_cache"]
