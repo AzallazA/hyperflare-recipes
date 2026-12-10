@@ -14,10 +14,16 @@ import torch
 from hyperflare_recipes.components.weights import (
     MLPWeights,
     SharedColumnReads,
-    _park_on_host,
     fp4_down_staging_bytes,
     transient_storage_context,
 )
+
+
+def _park_on_host(host_allocator, name, tensor):
+    """Copy a loaded device tensor into device-visible mapped host memory."""
+    region = host_allocator(name, tuple(tensor.shape), tensor.dtype).device_view
+    region.copy_(tensor)
+    return region
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
