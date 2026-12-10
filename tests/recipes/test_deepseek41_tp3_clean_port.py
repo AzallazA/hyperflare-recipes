@@ -815,6 +815,24 @@ def test_moe_trellismx_p8_and_trellismx_megakernel_feature_gating(monkeypatch):
     assert hasattr(torch.ops.flare, "ds41_trellismx_layer_post_norm_mxfp8")
 
 
+def test_staged_cute_megakernel_sig_distinguishes_p8_scratch_nbytes():
+    from hyperflare_recipes.recipes.deepseek41.staged import _cute_megakernel_sig
+
+    layer_a = SimpleNamespace(
+        cute_megakernel=SimpleNamespace(tokens=8, max_rows=8, p8_scratch_nbytes=1024, _p8_supports_prepacked=True),
+        cute_megakernel_full_layer=True,
+        mega_post_norm_fused=False,
+        mega_post_norm_hc=None,
+    )
+    layer_b = SimpleNamespace(
+        cute_megakernel=SimpleNamespace(tokens=8, max_rows=8, p8_scratch_nbytes=2048, _p8_supports_prepacked=True),
+        cute_megakernel_full_layer=True,
+        mega_post_norm_fused=False,
+        mega_post_norm_hc=None,
+    )
+    assert _cute_megakernel_sig(layer_a) != _cute_megakernel_sig(layer_b)
+
+
 def test_resident_max_concurrency_unified_export_scaling(monkeypatch):
     from dataclasses import replace
     from ignition.parameters import SpeculationParameters, UnifiedExportPlanEntry
@@ -876,6 +894,28 @@ def test_quantized_projection_strided_a_propagates_to_blockscaled_query():
         strided_a=True,
     )
     assert q.strided_a is True
+
+
+def test_staged_infer_engram_l1_layout_uses_mix_tokens_for_projected():
+    from hyperflare_recipes.recipes.deepseek41.staged import _infer_engram_l1_layout
+
+    # On TP=4 / TrellisMX row-sharded prefill (engram_projection_gather=False), layer 0 projects
+    # Engram for layer 1 with row count == engram.mix_tokens == 2 * shard_tokens (4096), NOT full 16384.
+    stub_decoder = SimpleNamespace(
+        engram_consumers={1: (2, False)},
+        engram_projects={0: (1, SimpleNamespace(mix_tokens=4096))},
+        layers=[SimpleNamespace(tokens=16384)],
+        shard_tokens=2048,
+        half_tokens=8192,
+        ffn_engram_overlaps={},
+        ffn_proj_weight_overlaps={},
+        ffn_engram_blk0_prefetches={},
+    )
+    layout, specs = _infer_engram_l1_layout(stub_decoder, torch.device("cpu"))
+    assert layout.has_projected is True
+    assert len(specs) == 1
+    assert specs[0].shape == (4096, 25600)
+    assert specs[0].dtype == torch.bfloat16
 
 
 # ---------------------------------------------------------------------------
@@ -1079,6 +1119,7 @@ def test_prepared_chunked_allreduce_live_rows_and_half_slot():
 
 def test_configure_engram_side_l10_l13_and_l0_post_megakernel():
     from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer, configure_engram_side
+    from hyperflare_recipes.recipes.deepseek41.staged import _engram_side_maps
 
     class _FakeEngram:
         def __init__(self, *, wait_handle=0, use_all_gather=False):
@@ -1148,6 +1189,13 @@ def test_configure_engram_side_l10_l13_and_l0_post_megakernel():
     assert layers[13].engram_side_stage2 is eng14
     assert layers[13].engram_side_stage2_consumer == 14
     assert eng14.enable_calls == [(True, False)]
+
+    # Verify staged.py _engram_side_maps tracks engram_side_post_megakernel cleanly
+    s1_map, s2_map, proj_map, cons_map = _engram_side_maps(SimpleNamespace(layers=layers))
+    assert s1_map == {10: 14}
+    assert s2_map == {13: 14}
+    assert proj_map == {0: 1, 13: 14}
+    assert cons_map[1] is eng1 and cons_map[14] is eng14
 
     # Readiness barrier present (wait_handle != 0) must fall back to regular engram_side
     eng1_wait = _FakeEngram(wait_handle=99)

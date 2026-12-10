@@ -2626,6 +2626,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     count += len(PATCH_CAPACITIES) if vision_state is not None else 0
     catalog_bytes = {}
     catalog_previous = torch.cuda.memory_allocated(device)
+    _wrap_staged = None
+    if policy is not None and policy.prefill.staged_compile:
+        from .staged import wrap_staged_forward as _wrap_staged
     with phase(progress, "Construct graph catalog", total=count) as stage:
         def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0,
                 draft_tokens=None, encoder_only=False):
@@ -2643,6 +2646,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             )
             if exclude:
                 forward.compilation_namespace_exclude = exclude
+            if _wrap_staged is not None:
+                forward = _wrap_staged(
+                    forward, kind=kind, name=name, encoder_only=encoder_only, policy=policy,
+                )
             forwards[name] = forward
             signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled,
                                               packed_token_capacity=packed_tokens, draft_tokens=draft_tokens,
