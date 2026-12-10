@@ -10,6 +10,7 @@ from weakref import WeakKeyDictionary
 import torch
 
 from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.host_embedding import HostRowGather
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.tuning import register_finalizer
 
@@ -54,6 +55,7 @@ def _persistent_draft_head_act_scale(device: torch.device, value: float) -> torc
 
 
 class PreparedDraft:
+    host_rows = None
     glue_pass2 = False
     mma_pad_layouts = ()
     _mma_pads = None
@@ -75,6 +77,7 @@ class PreparedDraft:
                     or getattr(backbone, "head_hidden_shape", None) != self.head_hidden_shape
                     or getattr(backbone, "weights", None) is not weights):
                 raise ValueError("draft backbone geometry must match caller scratch and weights")
+            self.host_rows = backbone.host_rows
             self.embedding = backbone.embedding
             self.glue_pass2 = backbone.glue_pass2
             self.window_metadata = backbone.window_metadata
@@ -82,7 +85,16 @@ class PreparedDraft:
             self.mma_pad_layouts = backbone.mma_pad_layouts
             self._mma_pads = backbone._mma_pads
         else:
-            self.embedding = PreparedEmbedding(
+            self.host_rows = (
+                HostRowGather(
+                    weights.embedding,
+                    rows=metadata.token_ids.numel(),
+                    noise_token=weights.config.draft.noise_token,
+                )
+                if policy is not None and policy.memory.embed_rows
+                else None
+            )
+            self.embedding = None if self.host_rows is not None else PreparedEmbedding(
                 weights.embedding, metadata.token_ids, scratch.embedding,
                 num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding"
             ).functional(session=session, dynamic_inputs=True)
@@ -193,7 +205,11 @@ class PreparedDraft:
     def __call__(self, metadata):
         if self.glue_pass2:
             metadata = dataclasses.replace(metadata, state_rows=torch.ops.flare.snapshot(metadata.state_rows))
-        embedding = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
+        embedding = (
+            self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
+            if self.host_rows is None
+            else self.host_rows(metadata.token_ids, metadata.live_counts[:1])
+        )
         incoming = (embedding[:, None, :].expand(-1, 4, -1).contiguous(),)
         indices = (
             self.window_metadata(metadata, emit_pre_mix=True)

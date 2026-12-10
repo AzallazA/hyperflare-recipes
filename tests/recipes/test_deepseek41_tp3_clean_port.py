@@ -37,6 +37,7 @@ from hyperflare_recipes.components.ds41_mxfp4_megakernel import (
 )
 from hyperflare_recipes.components import ds41_trellismx_megakernel as tmx_mega
 from hyperflare_recipes.components import moe as moe_component
+from hyperflare_recipes.components.host_embedding import HostRowGather
 from hyperflare_recipes.components.packed_prefill import (
     NON_AR_PACKED_PREFILL_MAX_TOKENS,
     packed_prefill_shapes,
@@ -64,7 +65,9 @@ from hyperflare_recipes.recipes.deepseek41.decoder import (
 )
 from hyperflare_recipes.recipes.deepseek41.tp3_policy import (
     DeepSeek41TP3Policy,
+    EMBED_TOKENS_BYTES,
     MARKOV_EMBED_BYTES,
+    MemoryPlacementPolicy,
     PrefillSchedulePolicy,
     VISION_ARENA_BYTES,
     VISION_TOWER_BYTES,
@@ -90,8 +93,13 @@ def test_tp3_resident_18k_policy_defaults():
     )
     # Memory placement & VRAM reclaim (HOT=384 all-resident, >= 2.1M KV, full Vision).
     m = pol.memory
+    assert m.embed_host is True
+    assert m.embed_rows is True
+    assert m.host_embed_max_ctas == 128
+    assert m.shard_host_embed is True
     assert m.vision_host is True
     assert m.vision_stage is True
+    assert m.vision_stage_copy == "kernel"
     assert m.vision_arena_host is True
     assert m.markov_embed_host is True
     assert m.markov_stage_rows is True
@@ -108,7 +116,7 @@ def test_tp3_resident_18k_policy_defaults():
     assert m.compact_oneshot is True
     assert m.scratch_pool_split == 8
     assert m.host_offload_bytes == (
-        MARKOV_EMBED_BYTES + VISION_TOWER_BYTES + VISION_ARENA_BYTES
+        EMBED_TOKENS_BYTES + MARKOV_EMBED_BYTES + VISION_TOWER_BYTES + VISION_ARENA_BYTES
     )
 
     # Prefill schedule & peak-pool0 invariants (PREFILL=18432 <= 962 MiB).
@@ -156,6 +164,7 @@ def test_tp3_resident_18k_policy_defaults():
     assert d.cute_megakernel_max_rows == 96
     assert d.engram_side_layers == frozenset({1, 14})
     assert d.engram_side_split is True
+    assert d.overlap_host_embed is True
 
 
 def test_tp4_resident_16k_c64_policy_defaults():
@@ -168,8 +177,11 @@ def test_tp4_resident_16k_c64_policy_defaults():
         vocabulary_parallel_sampling=True,
         speculative_graph_budget=80,
     )
-    # Full weights resident in VRAM (no host vision/markov, no zero-rep attention or engram proj gather).
+    # Full weights resident in VRAM (no host embed/vision/markov, no zero-rep attention or engram proj gather).
     m = pol_tp4.memory
+    assert m.embed_host is False
+    assert m.embed_rows is False
+    assert m.shard_host_embed is False
     assert m.vision_host is False
     assert m.markov_embed_host is False
     assert m.zero_rep_attention is False
@@ -245,6 +257,7 @@ def test_tp4_resident_16k_c64_policy_defaults():
     assert d.hoist_decode_l1_engram is True
     assert d.engram_side_layers == frozenset({1, 14})
     assert d.engram_side_split is True
+    assert d.overlap_host_embed is False
     assert d.engram2_dsa_overlap is True
     assert d.engram2_stage1_layer == 10
     assert d.engram2_stage2_layer == 13
@@ -309,6 +322,7 @@ def test_trellismx_resident_and_offload_policies_tp123():
         trellismx=True,
         tiered_offload=False,
     )
+    assert pol_tp3.memory.embed_host is False
     assert pol_tp3.memory.zero_rep_attention is False
     assert pol_tp3.memory.share_engram_token_map is True
     assert pol_tp3.memory.trim_vocab_gather is True
@@ -549,8 +563,13 @@ def test_weight_layout_fingerprints_reflect_memory_placement():
     base = DeepSeek41TP3Policy.resolve(world_size=3, prefill_chunk_size=18432, row_shard_prefill=True, row_shard_attention=True)
     no_zra = replace(base, memory=replace(base.memory, zero_rep_attention=False))
     no_vis = replace(base, memory=replace(base.memory, vision_host=False, vision_stage=False))
+    no_emb = replace(
+        base,
+        memory=replace(base.memory, embed_host=False, embed_rows=False, shard_host_embed=False),
+    )
     assert base.target_weight_layout_fingerprint() != no_zra.target_weight_layout_fingerprint()
     assert base.target_weight_layout_fingerprint() != no_vis.target_weight_layout_fingerprint()
+    assert base.target_weight_layout_fingerprint() != no_emb.target_weight_layout_fingerprint()
     no_markov = replace(base, memory=replace(base.memory, markov_embed_host=False, markov_stage_rows=False))
     assert base.draft_weight_layout_fingerprint() != no_markov.draft_weight_layout_fingerprint()
 
@@ -686,6 +705,29 @@ def test_weight_gather_tp3_sharded_pack_and_reconstruct_bit_exact():
 # ---------------------------------------------------------------------------
 # 3. Host Offload, Packed Prefill Cap & Bootstrap Catalog Helpers
 # ---------------------------------------------------------------------------
+
+
+def test_host_row_gather_and_memory_placement_policy_cpu():
+    pol_host = MemoryPlacementPolicy(embed_host=True, embed_rows=True, shard_host_embed=True)
+    assert pol_host.host_offload_bytes == EMBED_TOKENS_BYTES
+    assert pol_host.vision_stage_copy == "kernel"
+
+    table = torch.arange(32 * 8, dtype=torch.float32).view(32, 8).to(torch.bfloat16)
+    gatherer = HostRowGather(table, rows=12)
+    token_ids = torch.tensor([0, 3, 5, 7, 9, 11, 2, 4, 6, 8, 10, 12], dtype=torch.int64)
+    live = torch.tensor([8], dtype=torch.int32)
+    out = gatherer(token_ids, live)
+    assert out.shape == (12, 8)
+    torch.testing.assert_close(out[:8], table[token_ids[:8]], atol=0, rtol=0)
+    torch.testing.assert_close(out[8:], torch.zeros((4, 8), dtype=torch.bfloat16), atol=0, rtol=0)
+
+    res_a, res_b = gatherer.gather_sharded(
+        token_ids, live, torch.tensor([0], dtype=torch.int32), torch.tensor([6], dtype=torch.int32), 4, streams=4
+    )
+    assert res_a.shape == (4, 4, 8) and res_b.shape == (4, 4, 8)
+    torch.testing.assert_close(res_a[:, 0, :], table[token_ids[0:4]], atol=0, rtol=0)
+    torch.testing.assert_close(res_b[:2, 0, :], table[token_ids[6:8]], atol=0, rtol=0)
+    torch.testing.assert_close(res_b[2:, 0, :], torch.zeros((2, 8), dtype=torch.bfloat16), atol=0, rtol=0)
 
 
 def test_packed_prefill_1024_cap_and_packed_speculative_pruning():

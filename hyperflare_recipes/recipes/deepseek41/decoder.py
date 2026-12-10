@@ -39,6 +39,7 @@ from hyperflare_recipes.components.collectives import (
 )
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
+from hyperflare_recipes.components.host_embedding import HostRowGather
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mhc import (
     MHCScratch,
@@ -10511,6 +10512,7 @@ def configure_engram_side(
 
 
 class PreparedDecoder:
+    host_rows = None
     glue_pass2 = concatenated_feedback = False
     mma_pad_layouts = ()
     _mma_pads = None
@@ -10700,6 +10702,24 @@ class PreparedDecoder:
             and torch.cuda.get_device_capability(metadata.positions.device) == (12, 0)
         )
         self.safe_tokens = torch.zeros_like(metadata.token_ids) if self.vision is not None else metadata.token_ids
+        self.host_rows = (
+            HostRowGather(weights.embedding, rows=metadata.token_ids.numel(), max_ctas=mem_pol.host_embed_max_ctas)
+            if mem_pol.embed_rows and mode in ("decode", "verify")
+            else None
+        )
+        self._host_rows_task = None
+        if self.host_rows is not None and metadata.token_ids.is_cuda and decode_pol.overlap_host_embed:
+            from hyperflare_recipes.components import side_streams
+
+            host_rows = self.host_rows
+
+            def _run_host_rows(inputs, outputs):
+                ids_in, live_in = inputs
+                (out_buf,) = outputs
+                host_rows.run_into(ids_in, live_in, out_buf)
+
+            self._host_rows_task = side_streams.register(_run_host_rows, "ds41-host-embed", metadata.token_ids.device)
+        self.shard_host_rows = False
         self.embedding = None
         self.rotary = Rotary(weights.config, scratch.embedding.device)
         self.window_commit = None
@@ -10948,14 +10968,35 @@ class PreparedDecoder:
             self.shard_tokens = 0
             wv_chk_in = wv_chk_out = None
 
-        self.embedding = PreparedEmbedding(
-            weights.embedding,
-            self.safe_tokens,
-            scratch.embedding,
-            num_rows=metadata.live_counts[:1],
-            session=session,
-            name=name + ".embedding",
-        ).functional(session=session, dynamic_inputs=True)
+        if (
+            self.host_rows is None
+            and self.row_shard_dma
+            and mem_pol.embed_rows
+            and mem_pol.shard_host_embed
+            and weights.embedding.dtype in (torch.bfloat16, torch.float32)
+        ):
+            self.host_rows = HostRowGather(
+                weights.embedding, rows=metadata.token_ids.numel(), max_ctas=mem_pol.host_embed_max_ctas
+            )
+            self.shard_host_rows = True
+        if (
+            self.host_rows is None
+            and mode == "prefill"
+            and mem_pol.embed_rows
+            and weights.embedding.dtype in (torch.bfloat16, torch.float32)
+        ):
+            self.host_rows = HostRowGather(
+                weights.embedding, rows=metadata.token_ids.numel(), max_ctas=mem_pol.host_embed_max_ctas
+            )
+        if self.host_rows is None:
+            self.embedding = PreparedEmbedding(
+                weights.embedding,
+                self.safe_tokens,
+                scratch.embedding,
+                num_rows=metadata.live_counts[:1],
+                session=session,
+                name=name + ".embedding",
+            ).functional(session=session, dynamic_inputs=True)
 
         rep_has_full = (
             rep_attn is not None
@@ -11909,17 +11950,36 @@ class PreparedDecoder:
             if self.vision is not None
             else metadata.token_ids
         )
-        embedding = self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
-        if self.vision is not None:
-            self.vision.inject(metadata, embedding)
         if getattr(self, "row_shard_dma", False):
             s_tok = self.shard_tokens
-            res_a = torch.index_select(embedding, 0, self.shard_rows_a)[:, None, :].expand(-1, 4, -1).contiguous()
-            res_b = torch.index_select(embedding, 0, self.shard_rows_b)[:, None, :].expand(-1, 4, -1).contiguous()
+            if getattr(self, "shard_host_rows", False) and self.host_rows is not None:
+                res_a, res_b = self.host_rows.gather_sharded(
+                    tokens, metadata.live_counts[:1], self.shard_offset_a, self.shard_offset_b, s_tok, streams=4
+                )
+                if self.vision is not None:
+                    self.vision.inject_rows(metadata, res_a, self.shard_rows_a)
+                    self.vision.inject_rows(metadata, res_b, self.shard_rows_b)
+            else:
+                embedding = (
+                    self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
+                    if self.host_rows is None
+                    else self.host_rows(tokens, metadata.live_counts[:1])
+                )
+                if self.vision is not None:
+                    self.vision.inject(metadata, embedding)
+                res_a = torch.index_select(embedding, 0, self.shard_rows_a)[:, None, :].expand(-1, 4, -1).contiguous()
+                res_b = torch.index_select(embedding, 0, self.shard_rows_b)[:, None, :].expand(-1, 4, -1).contiguous()
             incoming = (res_a, res_b)
             pre_mix_a = initial_mix(s_tok, dev, functional=self.glue_pass2)
             pre_mix_b = initial_mix(s_tok, dev, functional=self.glue_pass2)
             return incoming, (pre_mix_a, pre_mix_b), None
+        embedding = (
+            self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
+            if self.host_rows is None
+            else self.host_rows(tokens, metadata.live_counts[:1])
+        )
+        if self.vision is not None:
+            self.vision.inject(metadata, embedding)
         if offload_runtime is not None and self.mode in ("decode", "verify"):
             offload_runtime.prepare_step_context(
                 embedding,
@@ -11967,6 +12027,33 @@ class PreparedDecoder:
             )
         else:
             release_anchor = None
+        host_rows_task = (
+            getattr(self, "_host_rows_task", None)
+            if (
+                not getattr(self, "row_shard_dma", False)
+                and not getattr(self, "row_shard_roce", False)
+                and offload_runtime is None
+            )
+            else None
+        )
+        host_embed_pending = None
+        if host_rows_task is not None:
+            embed_tokens = (
+                metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
+                if self.vision is not None
+                else metadata.token_ids
+            )
+            embed_live = metadata.live_counts[:1]
+            host_embed_out = torch.empty(
+                (self.host_rows.rows, self.weights.embedding.shape[1]), dtype=self.weights.embedding.dtype, device=dev
+            )
+            launch_anchor = (
+                release_anchor
+                if isinstance(release_anchor, torch.Tensor)
+                else (raw_history if isinstance(raw_history, torch.Tensor) else embed_tokens)
+            )
+            host_rows_task.launch(launch_anchor, [embed_tokens, embed_live], [host_embed_out])
+            host_embed_pending = (embed_tokens, embed_live, host_embed_out)
         hoisted_l0_engram = None
         if getattr(self, "hoist_decode_l1_engram", False) and self.mode in ("decode", "verify") and len(self.layers) > 0:
             layer0 = self.layers[0]
@@ -11982,7 +12069,11 @@ class PreparedDecoder:
                     if isinstance(release_anchor, torch.Tensor)
                     else (raw_history if isinstance(raw_history, torch.Tensor) else metadata.token_ids)
                 )
-                l0_tokens = int(metadata.token_ids.shape[0])
+                l0_tokens = (
+                    int(self.host_rows.rows)
+                    if getattr(self, "host_rows", None) is not None and hasattr(self.host_rows, "rows")
+                    else int(metadata.token_ids.shape[0])
+                )
                 if getattr(layer0, "engram_side", None) is not None:
                     hoisted_l0_engram = layer0.engram_side.start_side(engram_anchor, metadata, tokens=l0_tokens)
                 elif getattr(layer0, "engram_side_post_megakernel", None) is not None:
@@ -12000,22 +12091,42 @@ class PreparedDecoder:
             start_l0 = getattr(weight_gather, "start_qb", weight_gather.start_all)
             cur_pending_w = start_l0(0, [metadata.token_ids], channel_token=weight_channel_token)
         has_image_mask = any(layer.has_image_mask for layer in self.layers)
-        incoming, pre_mix, embedding_ref = self._embed_incoming(
-            metadata,
-            offload_runtime=offload_runtime,
-            draft_ctx=draft_ctx,
-            draft_surv=draft_surv,
-            skip_embed_prefetch=skip_embed_prefetch,
-        )
+        embedding_ref = None
+        if host_embed_pending is None:
+            incoming, pre_mix, embedding_ref = self._embed_incoming(
+                metadata,
+                offload_runtime=offload_runtime,
+                draft_ctx=draft_ctx,
+                draft_surv=draft_surv,
+                skip_embed_prefetch=skip_embed_prefetch,
+            )
         emit_fused_aux = bool(
             dev.type == "cuda"
             and self.mode in ("decode", "verify")
             and isinstance(self.window_metadata, AttentionIndices)
         )
         if emit_fused_aux:
-            indices = self.window_metadata(metadata, emit_image_mask=has_image_mask, emit_pre_mix=False)
+            emit_pre_mix = bool(host_embed_pending is not None and host_embed_pending[2].shape[0] == metadata.positions.numel())
+            indices = self.window_metadata(metadata, emit_image_mask=has_image_mask, emit_pre_mix=emit_pre_mix)
         else:
             indices = self.window_metadata(metadata)
+        if host_embed_pending is not None:
+            embed_tokens, embed_live, host_embed_out = host_embed_pending
+            pre_mix = (
+                indices.pre_mix
+                if (isinstance(indices, AttentionGeometry) and indices.pre_mix is not None)
+                else initial_mix(host_embed_out.shape[0], dev, functional=self.glue_pass2)
+            )
+            join_dep = (
+                indices.window_lengths
+                if isinstance(indices, AttentionGeometry)
+                else (raw_history if isinstance(raw_history, torch.Tensor) else pre_mix)
+            )
+            host_rows_task.join(join_dep, [embed_tokens, embed_live], [host_embed_out])
+            if self.vision is not None:
+                self.vision.inject(metadata, host_embed_out)
+            residual = host_embed_out[:, None, :].expand(-1, 4, -1).contiguous()
+            incoming = (residual,)
         shard_inputs = None
         if getattr(self, "row_shard_attention", False) and isinstance(indices, AttentionGeometry):
             ra, rb = self.shard_rows_a, self.shard_rows_b
