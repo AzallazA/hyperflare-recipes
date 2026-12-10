@@ -243,8 +243,11 @@ def test_mxfp4_indexer_validates_request_ids_and_fixture_bind_arguments(monkeypa
     assert plain_args["page_table"].shape == (rows, blocks)
 
     # Capped cache budget still guarantees zero cross-request page collisions at every column.
-    monkeypatch.setattr(mxfp4_fixture, "_MAX_BENCHMARK_CACHE_BYTES", blocks * 64 * 68)
-    capped_inputs = mxfp4_fixture.Inputs(fake_state, original)
+    cap_bytes = blocks * 64 * 68
+    capped_inputs = mxfp4_fixture.Inputs(fake_state, original, max_cache_bytes=cap_bytes)
+    assert mxfp4_fixture.resolve_benchmark_cache_bytes(
+        SimpleNamespace(indexer_bench_cap_bytes=cap_bytes)
+    ) == cap_bytes
     cpt = capped_inputs.arguments["page_table"]
     pool_pages = capped_inputs.arguments["index_k_cache"].shape[0]
     assert pool_pages == blocks

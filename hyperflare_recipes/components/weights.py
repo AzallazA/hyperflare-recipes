@@ -196,10 +196,30 @@ class SharedColumnReads:
         self.rank, self.world = dist.get_rank(group), dist.get_world_size(group)
         self.capacity = capacity
         self.pointer = peer_storage.cudaMalloc(capacity)
-        handles = [None] * self.world
-        dist.all_gather_object(handles, peer_storage.cudaIpcGetMemHandleBytes(self.pointer), group=group)
-        self.bases = [self.pointer if rank == self.rank else peer_storage.cudaIpcOpenMemHandleBytes(handle)
-                      for rank, handle in enumerate(handles)]
+        opened: list[int] = []
+        try:
+            handles = [None] * self.world
+            dist.all_gather_object(handles, peer_storage.cudaIpcGetMemHandleBytes(self.pointer), group=group)
+            self.bases = []
+            for rank, handle in enumerate(handles):
+                if rank == self.rank:
+                    self.bases.append(self.pointer)
+                else:
+                    peer_ptr = peer_storage.cudaIpcOpenMemHandleBytes(handle)
+                    opened.append(peer_ptr)
+                    self.bases.append(peer_ptr)
+        except BaseException:
+            for peer_ptr in opened:
+                try:
+                    peer_storage.cudaIpcCloseMemHandle(peer_ptr)
+                except Exception:
+                    pass
+            try:
+                peer_storage.cudaFree(self.pointer)
+            finally:
+                self.pointer = None
+                self.bases = []
+            raise
 
     def reader(self, index):
         return index % self.world
@@ -241,10 +261,46 @@ class SharedColumnReads:
                 if begin >= rows:
                     break
                 count = min(block, rows - begin)
-                out[begin:begin + count].copy_(self.view(reader, 0, (count, width), source.dtype)[:, first:last])
+                if last > first:
+                    out[begin:begin + count].copy_(self.view(reader, 0, (count, width), source.dtype)[:, first:last])
             self.exchange()
         record_numeric_tensor(out)
         return out
+
+    def read_column_ranges(self, loader, source, ranges, outs):
+        """Fill each ``outs[i]`` with ``source[:, ranges[i][0]:ranges[i][1]]`` in one shared pass."""
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        rows, width = source.shape
+        ranges = tuple(ranges)
+        outs = tuple(outs)
+        if len(ranges) != len(outs):
+            raise ValueError("shared column ranges and outputs must have equal length")
+        for (first, last), out in zip(ranges, outs, strict=True):
+            if out.shape != (rows, last - first) or out.dtype != source.dtype:
+                raise ValueError("shared column output must hold the selected columns of every row")
+        block = max(1, min(-(-rows // self.world), self.capacity // (width * source.dtype.itemsize)))
+        for start in range(0, rows, self.world * block):
+            mine = start + self.rank * block
+            if mine < rows:
+                count = min(block, rows - mine)
+                loader._copy(self.view(self.rank, 0, (count, width), source.dtype), source[mine:mine + count],
+                             numeric=False)
+            loader._session.flush()
+            self.exchange()
+            for reader in range(self.world):
+                begin = start + reader * block
+                if begin >= rows:
+                    break
+                count = min(block, rows - begin)
+                staged = self.view(reader, 0, (count, width), source.dtype)
+                for (first, last), out in zip(ranges, outs, strict=True):
+                    if last > first:
+                        out[begin:begin + count].copy_(staged[:, first:last])
+            self.exchange()
+        for out in outs:
+            record_numeric_tensor(out)
+        return outs
 
     def exchange(self):
         """Complete this rank's staging or copies on its GPU, then wait for every rank."""
@@ -254,13 +310,29 @@ class SharedColumnReads:
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
 
+    def close_local(self):
+        """Release peer IPC handles and local staging allocation without a collective barrier (idempotent)."""
+        bases, self.bases = self.bases, []
+        pointer, self.pointer = self.pointer, None
+        for rank, base in enumerate(bases):
+            if rank != self.rank and base is not None:
+                try:
+                    self.peer_storage.cudaIpcCloseMemHandle(base)
+                except Exception:
+                    pass
+        if pointer is not None:
+            self.peer_storage.cudaFree(pointer)
+
     def close(self):
+        if self.pointer is None and not self.bases:
+            return
         self.exchange()
-        for rank, base in enumerate(self.bases):
-            if rank != self.rank:
+        bases, self.bases = self.bases, []
+        for rank, base in enumerate(bases):
+            if rank != self.rank and base is not None:
                 self.peer_storage.cudaIpcCloseMemHandle(base)
         self.exchange()
-        self.peer_storage.cudaFree(self.pointer)
+        self.close_local()
 
 
 def _record_nvfp4_linear_provenance(values, prefix, *, r0, r1, c0, c1):
@@ -720,6 +792,13 @@ def _release_unused_contexts(device):
                 and driver.cuDevicePrimaryCtxGetState(handle, ctypes.byref(flags), ctypes.byref(active)) == 0
                 and active.value):
             driver.cuDevicePrimaryCtxReset_v2(handle)
+
+
+def _park_on_host(host_allocator, name, tensor):
+    """Copy a loaded device tensor into device-visible mapped host memory."""
+    region = host_allocator(name, tuple(tensor.shape), tensor.dtype).device_view
+    region.copy_(tensor)
+    return region
 
 
 class DirectWeightLoader:
@@ -1865,6 +1944,7 @@ class DirectWeightLoader:
         self, prefixes, *, hidden_size, intermediate_size, scale_scratch,
         intermediate_range=None, swiglu_limit=None, scale_compression=None,
         projection_names=("up_proj", "gate_proj", "down_proj"), scale_name="weight_scale",
+        shared_columns=None,
     ):
         """Load MXFP4 storage, optionally compressing native scales losslessly.
 
@@ -1897,7 +1977,7 @@ class DirectWeightLoader:
                         scale_name=scale_name)
         if not any(encoded) and scale_compression is None:
             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
-                                         projection_names=projection_names)
+                                         projection_names=projection_names, shared_columns=shared_columns)
         if any(encoded) and not all(encoded):
             raise ValueError("each routed expert group must use one complete MXFP4 scale encoding")
         first, last = _aligned_range(intermediate_range, intermediate_size, 32)
@@ -1912,7 +1992,7 @@ class DirectWeightLoader:
         if not any(encoded):
             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
                 projection_names=projection_names, scale_compression=scale_compression,
-                scale_scratch=scale_scratch[key])
+                scale_scratch=scale_scratch[key], shared_columns=shared_columns)
         up, gate, down = projection_names
         return self.load_mxfp4_csf_experts(prefixes, **geometry,
             scale_scratch=scale_scratch[key], projection_names=(gate, up, down))

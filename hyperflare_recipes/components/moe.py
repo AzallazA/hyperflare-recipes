@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import partial
+import inspect
+import itertools
+import weakref
 
 import torch
 from b12x.moe import fused_moe
@@ -18,6 +21,285 @@ from hyperflare_recipes.fixtures import fused_moe as moe_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
+
+_CSF_DECODE_STREAM_SENTINEL = -3
+_ASYNC_CSF_PERSISTENT_CTAS = 376
+_ASYNC_CSF_OPS = weakref.WeakValueDictionary()
+_ASYNC_CSF_HANDLES = itertools.count(1)
+_ASYNC_CSF_EVENTS: dict[int, torch.cuda.Event] = {}
+
+
+class _AsyncCsfDecodeOp:
+    """AOT-rebindable handle wrapper for async side-stream static ``nvfp4_csf_Pair(plane_select=1)``."""
+
+    def __init__(self, experts, plan, *, cta_cap_kwarg: tuple[str, int] | None = None):
+        self.experts = experts
+        self.plan = plan
+        self.cta_cap_kwarg = cta_cap_kwarg
+        self.handle = next(_ASYNC_CSF_HANDLES)
+        _ASYNC_CSF_OPS[self.handle] = self
+
+
+def _probe_csf_decode_cta_cap(decoder_obj) -> tuple[str, int] | None:
+    fn = getattr(decoder_obj, "decode_all", None)
+    if not callable(fn):
+        return None
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return None
+    for name in ("max_ctas", "persistent_ctas", "cta_cap"):
+        if name in params:
+            return (name, _ASYNC_CSF_PERSISTENT_CTAS)
+    return None
+
+
+def _resolve_csf_stream(stream_handle: int, device: torch.device):
+    if stream_handle == _CSF_DECODE_STREAM_SENTINEL:
+        from hyperflare_recipes.components import side_streams as _side_streams
+
+        return _side_streams.side_stream(device, "ds41-csf-decode")
+    return torch.cuda.ExternalStream(stream_handle, device=device)
+
+
+def _exec_async_csf_w1(op: _AsyncCsfDecodeOp, scale_storage: list[torch.Tensor]) -> None:
+    impl = getattr(op.experts, "_impl", op.experts)
+    decoder = None if impl is None else getattr(impl, "nvfp4_csf", None)
+    if decoder is None or not scale_storage:
+        return
+    from b12x.moe.fused_moe import resolve_scale_buffers, scale_templates
+
+    metadata = scale_templates(op.experts)
+    resolved = resolve_scale_buffers(op.experts, scale_storage)
+    w1_plane = resolved[0].view(metadata.planes[0].dtype).as_strided(
+        metadata.planes[0].shape, metadata.planes[0].stride
+    )
+    w2_plane = resolved[1].view(metadata.planes[1].dtype).as_strided(
+        metadata.planes[1].shape, metadata.planes[1].stride
+    )
+    extra_kw = {op.cta_cap_kwarg[0]: op.cta_cap_kwarg[1]} if op.cta_cap_kwarg is not None else {}
+    decoder.decode_all(w1_plane, w2_plane, plane_select=1, active=resolved[2], **extra_kw)
+
+
+@torch.library.custom_op("flare::async_csf_decode_w1_start", mutates_args=("scale_storage",))
+def _async_csf_decode_w1_start(
+    anchor: torch.Tensor,
+    scale_storage: list[torch.Tensor],
+    op_handle: int,
+    stream_handle: int,
+) -> None:
+    op = _ASYNC_CSF_OPS[op_handle]
+    if not anchor.is_cuda or stream_handle == 0:
+        _exec_async_csf_w1(op, scale_storage)
+        return
+    main = torch.cuda.current_stream(anchor.device)
+    side = _resolve_csf_stream(stream_handle, anchor.device)
+    side.wait_stream(main)
+    with torch.cuda.stream(side):
+        _exec_async_csf_w1(op, scale_storage)
+        ev = torch.cuda.Event()
+        ev.record(side)
+    _ASYNC_CSF_EVENTS[op_handle] = ev
+
+
+@_async_csf_decode_w1_start.register_fake
+def _fake_async_csf_decode_w1_start(anchor, scale_storage, op_handle, stream_handle):
+    pass
+
+
+@torch.library.custom_op("flare::async_csf_decode_w1_join", mutates_args=("scale_storage",))
+def _async_csf_decode_w1_join(
+    dependency: torch.Tensor,
+    scale_storage: list[torch.Tensor],
+    op_handle: int,
+    stream_handle: int,
+) -> None:
+    del scale_storage
+    if not dependency.is_cuda or stream_handle == 0:
+        return
+    ev = _ASYNC_CSF_EVENTS.pop(op_handle, None)
+    if ev is not None:
+        torch.cuda.current_stream(dependency.device).wait_event(ev)
+
+
+@_async_csf_decode_w1_join.register_fake
+def _fake_async_csf_decode_w1_join(dependency, scale_storage, op_handle, stream_handle):
+    pass
+
+
+def _b12x_moe_op_supports_skip_w1_csf(op) -> bool:
+    fn = getattr(op, "_init_fn", op)
+    try:
+        return "skip_w1_csf_decode" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _b12x_moe_op_supports_preinit(op) -> bool:
+    fn = getattr(op, "_init_fn", op)
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return (
+        "skip_zero_scatter" in params
+        and "pre_phase2_stream" in params
+        and "pre_phase2_event_slot" in params
+    )
+
+
+def _b12x_dynamic_supports_strided_a() -> bool:
+    try:
+        from b12x.moe.fused_moe._impl import _DynamicMoELaunch
+    except Exception:
+        return False
+    try:
+        return "a_row_stride_bytes" in inspect.signature(_DynamicMoELaunch.__call__).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_trellismx_p8_experts(experts) -> bool:
+    """Return True when ``experts`` is a resident TrellisMX P8 bundle."""
+    if experts is None:
+        return False
+    if bool(getattr(experts, "_is_trellis_p8", False)) or getattr(experts, "_trellismx_p8_runtime", None) is not None:
+        return True
+    try:
+        from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
+
+        return trellismx_p8_attachment(experts) is not None
+    except Exception:
+        return False
+
+
+def _b12x_p8_supports_skip_zero_scatter() -> bool:
+    """Feature gate for b12x TrellisMX P8 ``skip_zero_scatter`` / pre-init scatter support."""
+    if bool(getattr(fused_moe, "P8_SUPPORTS_SKIP_ZERO_SCATTER", False)):
+        return True
+    try:
+        from b12x.moe.fused_moe import trellismx_p8 as _p8_mod
+    except Exception:
+        return False
+    if bool(getattr(_p8_mod, "P8_SUPPORTS_SKIP_ZERO_SCATTER", False)):
+        return True
+    bind_args = getattr(_p8_mod, "_BIND_ARGUMENTS", ())
+    return "skip_zero_scatter" in bind_args and "pre_phase2_event" in bind_args
+
+
+def _b12x_p8_supports_reserve_sms() -> bool:
+    """Feature gate for b12x TrellisMX P8 SM reservation support."""
+    if bool(getattr(fused_moe, "P8_SUPPORTS_RESERVE_SMS", False)):
+        return True
+    try:
+        from b12x.moe.fused_moe import trellismx_p8 as _p8_mod
+    except Exception:
+        return False
+    if bool(getattr(_p8_mod, "P8_SUPPORTS_RESERVE_SMS", False)):
+        return True
+    query_cls = getattr(_p8_mod, "TrellisMxP8Query", None)
+    fields_map = getattr(query_cls, "__dataclass_fields__", None)
+    return isinstance(fields_map, dict) and "reserve_sms" in fields_map
+
+
+def _p8_state_supports_skip_zero_scatter(variant, state) -> bool:
+    """Return True when a prepared TrellisMX P8 state supports ``skip_zero_scatter``."""
+    for obj in (variant, state):
+        if obj is None:
+            continue
+        if bool(getattr(obj, "supports_skip_zero_scatter", False)):
+            return True
+        if bool(getattr(obj, "skip_zero_scatter", False)):
+            return True
+        cfg = getattr(obj, "config", None)
+        if cfg is not None and bool(getattr(cfg, "skip_zero_scatter", False)):
+            return True
+    return _b12x_p8_supports_skip_zero_scatter()
+
+
+def record_routed_expert_tensors(experts) -> None:
+    """Classify b12x routed-expert weight and CSF scale payloads as numeric checkpoint data."""
+    impl = getattr(experts, "_impl", experts)
+    if impl is None:
+        return
+    for field in (
+        "w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale",
+        "w1_alphas", "w2_alphas", "a1_gscale", "a2_gscale",
+    ):
+        tensor = getattr(impl, field, None)
+        if tensor is not None and not tensor.is_meta:
+            record_numeric_tensor(tensor)
+    representation = getattr(impl, "representation", None)
+    if representation is not None:
+        for field in (
+            "w13_scale", "w2_scale", "w13_sfb", "w2_sfb",
+            "w13_global_scale", "w2_global_scale", "w13_prefill_global", "w2_prefill_global",
+            "micro_w13_scale", "micro_w2_scale",
+            "micro_w13_global_scale", "micro_w2_global_scale", "gate_suh", "up_suh",
+            "intermediate_rotations", "intermediate_sign_table",
+            "intermediate_sign_patterns", "down_svh", "fc1_trellis_pair_modes",
+            "fc2_trellis_pair_modes",
+        ):
+            tensor = getattr(representation.value, field, None)
+            if tensor is not None and not tensor.is_meta:
+                record_numeric_tensor(tensor)
+        if getattr(representation.value, "trellis", None) is not None:
+            from b12x.quantization import (
+                lut_e4m3_direct_table_resident,
+                lut_e4m3_value_table_resident,
+            )
+
+            for lut in (
+                lut_e4m3_direct_table_resident(impl.device),
+                lut_e4m3_value_table_resident(impl.device),
+            ):
+                if lut is not None and not lut.is_meta:
+                    record_numeric_tensor(lut)
+    decoder = getattr(impl, "nvfp4_csf", None)
+    if decoder is not None:
+        for plane in (decoder.first, decoder.second):
+            for tensor in (plane.fixed, plane.exceptions, plane.task_offsets, plane.value_lut):
+                if tensor is not None and not tensor.is_meta:
+                    record_numeric_tensor(tensor)
+        if decoder.active is not None and not decoder.active.is_meta:
+            record_numeric_tensor(decoder.active)
+        for plane in decoder.indexed_scales or ():
+            if plane.storage is not None and not plane.storage.is_meta:
+                record_numeric_tensor(plane.storage)
+
+
+def release_unused_csf_scale_templates(experts) -> None:
+    """Release expanded CSF scale scratch for layers whose b12x MoE execution was skipped."""
+    impl = getattr(experts, "_impl", experts)
+    if impl is None or getattr(impl, "nvfp4_csf", None) is None:
+        return
+    from copy import copy
+    from b12x.moe.fused_moe import release_weight_views, scale_templates
+
+    release_weight_views(impl)
+    if impl.w1_blockscale.is_meta:
+        return
+    metadata = scale_templates(impl)
+    object.__setattr__(impl, "_csf_scale_templates", metadata)
+    planes = tuple(layout.placeholder() for layout in metadata.planes)
+    object.__setattr__(impl, "w1_blockscale", planes[0])
+    object.__setattr__(impl, "w2_blockscale", planes[1])
+    if impl.representation is not None:
+        payload = copy(impl.representation.value)
+        for name, index, offset, layout in metadata.aliases:
+            object.__setattr__(
+                payload,
+                name,
+                planes[index]
+                .view(layout.dtype)
+                .as_strided(layout.shape, layout.stride, offset // layout.dtype.itemsize),
+            )
+        object.__setattr__(impl, "representation", replace(impl.representation, value=payload))
+    object.__setattr__(
+        impl,
+        "nvfp4_csf",
+        replace(impl.nvfp4_csf, active=metadata.active.placeholder()),
+    )
 
 
 def _prepare_scale_expansion(state, *, ids, experts, workspace):
@@ -237,9 +519,15 @@ class PreparedRoutedExperts:
     def __init__(self, source, experts, ids, weights, output, *, session: PreparationSession, name: str,
                  workspace: ScratchArena | torch.Tensor | None = None, router_plan=None,
                  a4_prefill=False, a4_prefill_terms: int | None = None, routing=None, router=None,
-                 route_output=None, activation_mode=None, a_scales=None, reserve_sms: int = 0):
-        from b12x.moe.fused_moe import materialize_scale_templates
+                 route_output=None, activation_mode=None, a_scales=None, reserve_sms: int = 0,
+                 skip_zero_scatter: bool = False, async_csf_decode: bool = True,
+                 moe_asym_csf: bool = False):
+        from b12x.moe.fused_moe import (
+            materialize_scale_templates, prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out,
+        )
 
+        if reserve_sms is None:
+            reserve_sms = 0
         if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
             raise ValueError("reserve_sms must be a non-negative integer")
         # A16 experts prepared with A4 capability run large prefill calls with quantized activations.
@@ -247,48 +535,31 @@ class PreparedRoutedExperts:
         validate_a4_prefill_terms(a4_prefill_terms, a4_prefill=bool(precision.get("a4_prefill")))
         if isinstance(workspace, ScratchArena):
             reserve_sms = workspace.resolve_reserve_sms(reserve_sms)
+        self.reserve_sms = reserve_sms
+        ec_params = inspect.signature(fused_moe.ExecutionCapacity).parameters
+        self._op_accepts_preinit_kwargs = bool(
+            _b12x_moe_op_supports_preinit(prepared_moe_mxfp8_out)
+            and _b12x_moe_op_supports_preinit(prepared_moe_out)
+            and _b12x_moe_op_supports_preinit(prepared_moe_prequant_out)
+        )
+        self._op_accepts_skip_w1_csf = bool(
+            _b12x_moe_op_supports_skip_w1_csf(prepared_moe_mxfp8_out)
+            and _b12x_moe_op_supports_skip_w1_csf(prepared_moe_out)
+            and _b12x_moe_op_supports_skip_w1_csf(prepared_moe_prequant_out)
+        )
+        self._async_csf_enabled = bool(async_csf_decode)
+        self._moe_asym_csf_enabled = bool(moe_asym_csf)
+        self.supports_preinit_scatter = False
+        self.supports_strided_a = False
+        self.supports_w1_scale_reuse = False
+        self.supports_async_csf_decode = False
+        self.async_csf_reuses_across_halves = False
+        self._async_csf_op = None
 
         materialize_scale_templates(experts)
         # b12x owns the final weight/scale planes after repacking. Classify those
         # exact tensors, not opaque execution scratch or the discarded source.
-        for field in ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale",
-                      "w1_alphas", "w2_alphas", "a1_gscale", "a2_gscale"):
-            record_numeric_tensor(getattr(experts, field))
-        representation = experts.representation
-        if representation is not None:
-            # A plan can keep alternate scale layouts beside its canonical planes.
-            for field in ("w13_scale", "w2_scale", "w13_sfb", "w2_sfb",
-                          "w13_global_scale", "w2_global_scale", "w13_prefill_global", "w2_prefill_global",
-                          "micro_w13_scale", "micro_w2_scale",
-                          "micro_w13_global_scale", "micro_w2_global_scale", "gate_suh", "up_suh",
-                          "intermediate_rotations", "intermediate_sign_table",
-                          "intermediate_sign_patterns", "down_svh", "fc1_trellis_pair_modes",
-                          "fc2_trellis_pair_modes"):
-                tensor = getattr(representation.value, field, None)
-                if tensor is not None:
-                    record_numeric_tensor(tensor)
-            if getattr(representation.value, "trellis", None) is not None:
-                from b12x.quantization import (
-                    lut_e4m3_direct_table_resident,
-                    lut_e4m3_value_table_resident,
-                )
-
-                for lut in (
-                    lut_e4m3_direct_table_resident(experts.device),
-                    lut_e4m3_value_table_resident(experts.device),
-                ):
-                    if lut is not None:
-                        record_numeric_tensor(lut)
-        decoder = experts.nvfp4_csf
-        if decoder is not None:
-            # Compressed records contain numeric offsets, not device pointers.
-            for plane in (decoder.first, decoder.second):
-                for tensor in (plane.fixed, plane.exceptions, plane.task_offsets, plane.value_lut):
-                    if tensor is not None:
-                        record_numeric_tensor(tensor)
-            record_numeric_tensor(decoder.active)
-            for plane in decoder.indexed_scales or ():
-                record_numeric_tensor(plane.storage)
+        record_routed_expert_tensors(experts)
         self.source = source
         self.a_scales = a_scales
         self.prequantized_input = a_scales is not None
@@ -340,14 +611,30 @@ class PreparedRoutedExperts:
             if a4_prefill_terms is None
             else FrozenMapping({**scale_invocation, "a4_prefill_terms": a4_prefill_terms})
         )
+        is_p8 = _is_trellismx_p8_experts(experts)
+        self._is_trellismx_p8 = is_p8
+        self.p8_reserve_sms_active = bool(is_p8 and reserve_sms > 0 and _b12x_p8_supports_reserve_sms())
+        capacity_kwargs = dict(
+            max_tokens=source.shape[0], top_k=ids.shape[1],
+            route_num_experts=experts.num_experts if self.route_inputs else 0,
+            output_layout="routes" if output.ndim == 3 else "token",
+            input_format="mxfp8" if self.prequantized_input else "bf16",
+        )
+        if "reserve_sms" in ec_params:
+            capacity_kwargs["reserve_sms"] = reserve_sms
+        self._capacity_skip_zero_scatter = bool(
+            skip_zero_scatter
+            and "skip_zero_scatter" in ec_params
+            and self._op_accepts_preinit_kwargs
+            and not self.grouped_output
+            and not self.route_inputs
+            and (not is_p8 or _b12x_p8_supports_skip_zero_scatter())
+        )
+        if self._capacity_skip_zero_scatter:
+            capacity_kwargs["skip_zero_scatter"] = True
         self.plan = fused_moe.plan_execution(
             experts=experts,
-            capacity=fused_moe.ExecutionCapacity(
-                max_tokens=source.shape[0], top_k=ids.shape[1],
-                route_num_experts=experts.num_experts if self.route_inputs else 0,
-                output_layout="routes" if output.ndim == 3 else "token",
-                input_format="mxfp8" if self.prequantized_input else "bf16",
-                reserve_sms=reserve_sms),
+            capacity=fused_moe.ExecutionCapacity(**capacity_kwargs),
             scale_expansion=self.scale_plan, invocation=invocation, routing=routing,
             activation_mode=activation_mode,
         )
@@ -424,15 +711,105 @@ class PreparedRoutedExperts:
         self.scale_inputs, storage = scale_buffers(self.binding)
         self.scale_layouts = tuple((tuple(t.shape), t.stride(), t.dtype) for t in storage)
         self.hidden_size = int(self.output_layout[0][1])
+        tokens = int(self.output_layout[0][0])
         self.accepts_prequant_mxfp8 = (
-            not self.integrated_routing and supports_prequant_mxfp8(self.plan, self.output_layout[0][0])
+            not self.integrated_routing and supports_prequant_mxfp8(self.plan, tokens)
         )
         self.accepts_prequant_a4 = (
             not self.integrated_routing
             and not self.grouped_output
             and self.hidden_size % 64 == 0
-            and bool(supports_prequant_a4(self.plan, self.output_layout[0][0]))
+            and bool(supports_prequant_a4(self.plan, tokens))
         )
+        self.supports_preinit_scatter = False
+        self.supports_strided_a = False
+        decodes_all_experts = tokens * int(getattr(self, "top_k", 0)) >= 16 * int(self.num_experts)
+        plan_uses_asym_p2 = False
+        if (
+            self.experts.has_csf_blocks
+            and getattr(self, "_op_accepts_skip_w1_csf", False)
+            and len(self.scale_layouts) >= 1
+            and not self.integrated_routing
+            and decodes_all_experts
+            and getattr(fused_moe, "MOE_SUPPORTS_ASYM_CSF_PHASE2", False)
+            and hasattr(fused_moe, "uses_asym_csf_phase2")
+            and getattr(self.plan, "_prepared", None) is not None
+        ):
+            try:
+                plan_uses_asym_p2 = bool(
+                    fused_moe.uses_asym_csf_phase2(
+                        self.plan,
+                        num_tokens=tokens,
+                        a4_prefill=self.precision.get("a4_prefill"),
+                    )
+                )
+            except Exception:
+                plan_uses_asym_p2 = False
+        self.supports_w1_scale_reuse = bool(getattr(self, "_moe_asym_csf_enabled", False) and plan_uses_asym_p2)
+        binding_uses_split_csf = bool(not plan_uses_asym_p2 and len(self.scale_layouts) == 2)
+        b12x_allows_skip_w1 = bool(
+            plan_uses_asym_p2
+            or not binding_uses_split_csf
+            or getattr(fused_moe, "MOE_SUPPORTS_SPLIT_SKIP_W1_CSF", False)
+        )
+        decoder_obj = getattr(getattr(self.experts, "_impl", self.experts), "nvfp4_csf", None)
+        self.supports_async_csf_decode = bool(
+            getattr(self, "_async_csf_enabled", True)
+            and self.experts.has_csf_blocks
+            and decoder_obj is not None
+            and callable(getattr(decoder_obj, "decode_all", None))
+            and getattr(self, "_op_accepts_skip_w1_csf", False)
+            and len(self.scale_layouts) >= 1
+            and not self.integrated_routing
+            and decodes_all_experts
+            and b12x_allows_skip_w1
+        )
+        self.async_csf_reuses_across_halves = bool(
+            self.supports_async_csf_decode and (plan_uses_asym_p2 or not binding_uses_split_csf)
+        )
+        cta_cap_kwarg = _probe_csf_decode_cta_cap(decoder_obj) if self.supports_async_csf_decode else None
+        self._async_csf_op = (
+            _AsyncCsfDecodeOp(self.experts, self.plan, cta_cap_kwarg=cta_cap_kwarg)
+            if self.supports_async_csf_decode
+            else None
+        )
+        prepared = getattr(self.plan, "_prepared", None)
+        state = getattr(prepared, "state", None)
+        if state is not None and not self.integrated_routing:
+            variant = state.for_tokens(tokens) if hasattr(state, "for_tokens") else state
+            scratch_plan = getattr(variant, "scratch", None)
+            launch_plan = getattr(scratch_plan, "launch_plan", None)
+            caps = getattr(scratch_plan, "caps", None)
+            if launch_plan is not None and caps is not None:
+                is_dynamic = getattr(launch_plan, "implementation", None) == "dynamic"
+                is_split_materialized = False
+                if is_dynamic:
+                    try:
+                        from b12x.moe.fused_moe._preparation import _plan_uses_split_materialized_dynamic
+
+                        is_split_materialized = bool(_plan_uses_split_materialized_dynamic(launch_plan, caps))
+                    except Exception:
+                        is_split_materialized = False
+                if (
+                    getattr(self, "_capacity_skip_zero_scatter", False)
+                    and not self.grouped_output
+                    and is_split_materialized
+                    and not getattr(launch_plan, "deterministic_output", False)
+                    and getattr(caps, "output_layout", "token") == "token"
+                ):
+                    self.supports_preinit_scatter = True
+                self.supports_strided_a = bool(
+                    self.prequantized_input
+                    and is_split_materialized
+                    and _b12x_dynamic_supports_strided_a()
+                )
+            elif (
+                getattr(self, "_is_trellismx_p8", False)
+                and getattr(self, "_capacity_skip_zero_scatter", False)
+                and not self.grouped_output
+                and _p8_state_supports_skip_zero_scatter(variant, state)
+            ):
+                self.supports_preinit_scatter = True
         self.experts.release_weight_views()
         if self.experts.has_csf_blocks and self.preparation_arena is not None:
             self.preparation_arena.register_preparation_release(
@@ -440,6 +817,25 @@ class PreparedRoutedExperts:
         self.scratch = self.binding = None
         self.route_inputs = {}
         self.preparation_arena = None
+
+    def start_async_csf_w1(self, anchor: torch.Tensor):
+        """Launch static ``nvfp4_csf_Pair(plane_select=1)`` on side stream ``-3`` into forward-local ``scale_storage``."""
+        op = getattr(self, "_async_csf_op", None)
+        if op is None or not getattr(self, "supports_async_csf_decode", False):
+            return None
+        scale_storage = [
+            torch.empty_strided(shape, stride, dtype=dtype, device=anchor.device)
+            for shape, stride, dtype in self.scale_layouts
+        ]
+        stream_h = _CSF_DECODE_STREAM_SENTINEL if anchor.is_cuda else 0
+        _async_csf_decode_w1_start(anchor, scale_storage, op.handle, stream_h)
+        return (scale_storage, op.handle, stream_h)
+
+    def join_async_csf_w1(self, pending, dependency: torch.Tensor) -> list[torch.Tensor]:
+        """Join async ``nvfp4_csf_Pair(plane_select=1)`` on main stream before MoE Phase 1."""
+        scale_storage, op_handle, stream_h = pending
+        _async_csf_decode_w1_join(dependency, scale_storage, op_handle, stream_h)
+        return scale_storage
 
     def a4_quant_shard(self, source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize a BF16 row shard [shard_rows, K] into A4-packed (x_q, x_sf)."""
@@ -534,7 +930,10 @@ class PreparedRoutedExperts:
 
     def __call__(self, source=None, ids=None, weights=None, *, router_logits=None, selected_logits=None,
                  image_mask=None, num_valid_tokens=None, prequant_a_values=None, prequant_a_scales=None,
-                 a_scales=None):
+                 a_scales=None, output=None, skip_zero_scatter: bool = False,
+                 pre_phase2_stream: int = 0, pre_phase2_event_slot: int = 0,
+                 scale_storage: list[torch.Tensor] | None = None, skip_w1_csf_decode: bool = False,
+                 return_scale_storage: bool = False):
         if self.output is None:
             from b12x.moe.fused_moe import (
                 prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out, prepared_routed_moe_out,
@@ -543,40 +942,85 @@ class PreparedRoutedExperts:
             if source is None or ids is None or weights is None:
                 raise ValueError("functional experts require source, expert IDs, and route weights")
             shape, stride, dtype = self.output_layout
-            output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+            if output is None:
+                output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+            elif (
+                tuple(output.shape) != shape
+                or output.stride() != stride
+                or output.dtype != dtype
+                or output.device != source.device
+            ):
+                raise ValueError("caller-provided expert output must match prepared output_layout and device")
+            if skip_zero_scatter and not getattr(self, "supports_preinit_scatter", False):
+                raise ValueError(
+                    "skip_zero_scatter requires a split-materialized dynamic MoE plan prepared with skip_zero_scatter=True"
+                )
+            if skip_w1_csf_decode and not (
+                getattr(self, "supports_w1_scale_reuse", False)
+                or getattr(self, "supports_async_csf_decode", False)
+            ):
+                raise ValueError(
+                    "skip_w1_csf_decode requires b12x asymmetric CSF support or async CSF decode support"
+                )
             scratch = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
-            storage = [torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-                       for shape, stride, dtype in self.scale_layouts]
+            if scale_storage is not None:
+                if len(scale_storage) != len(self.scale_layouts):
+                    raise ValueError(
+                        f"caller scale_storage length {len(scale_storage)} != expected {len(self.scale_layouts)}"
+                    )
+                if skip_w1_csf_decode and getattr(self, "supports_w1_scale_reuse", False):
+                    call_scale_inputs = list(scale_storage)
+                    call_scale_storage = []
+                else:
+                    call_scale_inputs = self.scale_inputs
+                    call_scale_storage = list(scale_storage)
+            else:
+                call_scale_inputs = self.scale_inputs
+                call_scale_storage = [
+                    torch.empty_strided(s_shape, s_stride, dtype=s_dtype, device=source.device)
+                    for s_shape, s_stride, s_dtype in self.scale_layouts
+                ]
+            preinit_tail = (
+                (bool(skip_zero_scatter), pre_phase2_stream, pre_phase2_event_slot)
+                if getattr(self, "_op_accepts_preinit_kwargs", False)
+                else ()
+            )
+            asym_csf_kw = (
+                {"skip_w1_csf_decode": bool(skip_w1_csf_decode)}
+                if getattr(self, "_op_accepts_skip_w1_csf", False)
+                else {}
+            )
             if self.integrated_routing:
                 if router_logits is None or selected_logits is None:
                     raise ValueError("integrated experts require router logits and selected-logit destinations")
                 options = self.router.runtime_options(image_mask=image_mask, num_valid_tokens=num_valid_tokens)
                 prepared_routed_moe_out(source, router_logits, selected_logits, weights, ids, output,
-                    scratch, self.scale_inputs, storage, self.plan.handle,
+                    scratch, call_scale_inputs, call_scale_storage, self.plan.handle,
                     options.get("correction_bias"), options.get("image_correction_bias"),
                     options.get("image_mask"), options.get("num_valid_tokens"), False)
             elif getattr(self, "prequantized_input", False):
                 if a_scales is None:
                     raise ValueError("prequantized functional experts require a_scales")
-                prepared_moe_mxfp8_out(source, a_scales, weights, ids, output, scratch, self.scale_inputs, storage,
-                    self.plan.handle, True, None, None, None, None, None, False,
-                    self.precision.get("a4_prefill"))
+                prepared_moe_mxfp8_out(source, a_scales, weights, ids, output, scratch, call_scale_inputs,
+                    call_scale_storage, self.plan.handle, True, None, None, None, None, None, False,
+                    self.precision.get("a4_prefill"), *preinit_tail, **asym_csf_kw)
             elif a_scales is not None:
                 raise ValueError("a_scales requires prequantized MXFP8 expert preparation")
             elif prequant_a_values is not None and prequant_a_scales is not None:
                 prepared_moe_prequant_out(source, prequant_a_values, prequant_a_scales, weights, ids, output,
-                    scratch, self.scale_inputs, storage, self.plan.handle, True, None, None, None, None, None,
-                    False, self.precision.get("a4_prefill"))
+                    scratch, call_scale_inputs, call_scale_storage, self.plan.handle, True, None, None, None,
+                    None, None, False, self.precision.get("a4_prefill"), *preinit_tail, **asym_csf_kw)
             else:
-                prepared_moe_out(source, weights, ids, output, scratch, self.scale_inputs, storage,
+                prepared_moe_out(source, weights, ids, output, scratch, call_scale_inputs, call_scale_storage,
                     self.plan.handle, True, None, None, None, None, None, False,
-                    self.precision.get("a4_prefill"))
+                    self.precision.get("a4_prefill"), *preinit_tail, **asym_csf_kw)
+            result = output
             if self.grouped_output:
                 from hyperflare_recipes.components.collectives import WeightedGroupSource
 
-                return WeightedGroupSource(output, weights, ids, self.num_experts)
-            return output
+                result = WeightedGroupSource(output, weights, ids, self.num_experts)
+            return (result, call_scale_storage or call_scale_inputs) if return_scale_storage else result
         fused_moe.run(binding=self.binding)
-        return self.output
+        return (self.output, None) if return_scale_storage else self.output
 
 

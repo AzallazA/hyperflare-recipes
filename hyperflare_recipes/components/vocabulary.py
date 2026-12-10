@@ -30,6 +30,7 @@ class WidenedQuantizedProjection:
         elif rounded.shape != output.shape or rounded.dtype != torch.bfloat16 or rounded.device != output.device:
             raise ValueError("widened projection requires BF16 kernel output storage of the FP32 output's shape")
         self.output = output
+        self.dtype = output.dtype
         self.projection = QuantizedProjection(source, weight, rounded, session=session, name=name,
                                               activation_mode=activation_mode, workspace=workspace)
 
@@ -61,7 +62,8 @@ class PreparedVocabularyProjection:
     """
 
     def __init__(self, source, weight, local_output, output, *, runtime, session,
-                 coordinator, name, activation_mode="a16", buffers=None, row_indices=None, workspace=None, gather=True):
+                 coordinator, name, activation_mode="a16", buffers=None, row_indices=None, workspace=None, gather=True,
+                 plan_override=None):
         rows = source.shape[0]
         if row_indices is None and (not 0 < output.shape[0] <= rows or not gather and output.shape[0] != rows):
             raise ValueError("vocabulary output must cover the projected rows or a gathered prefix")
@@ -73,15 +75,23 @@ class PreparedVocabularyProjection:
 
         self.row_indices = row_indices
         if isinstance(weight, torch.Tensor):
+            if plan_override is not None:
+                raise ValueError("vocabulary projection plan_override requires a quantized head weight")
             self.projection = UnquantizedProjection(source, weight, local_output,
                 session=session, name=f"{name}.projection")
         elif isinstance(weight, TensorFP8Weight):
+            if plan_override is not None:
+                raise ValueError("vocabulary projection plan_override is not supported for TensorFP8Weight")
             self.projection = TensorFP8Projection(source, weight, local_output,
                 session=session, name=f"{name}.projection")
         else:
-            projection = WidenedQuantizedProjection if local_output.dtype == torch.float32 else QuantizedProjection
-            self.projection = projection(source, weight, local_output,
-                session=session, name=f"{name}.projection", activation_mode=activation_mode, workspace=workspace)
+            if local_output.dtype == torch.float32:
+                self.projection = WidenedQuantizedProjection(source, weight, local_output,
+                    session=session, name=f"{name}.projection", activation_mode=activation_mode, workspace=workspace)
+            else:
+                self.projection = QuantizedProjection(source, weight, local_output,
+                    session=session, name=f"{name}.projection", activation_mode=activation_mode, workspace=workspace,
+                    **({"plan_override": plan_override} if plan_override is not None else {}))
         self.local_only = not gather
         if self.local_only:
             self.output = local_output if row_indices is None else output
@@ -99,10 +109,22 @@ class PreparedVocabularyProjection:
         if columns < output.shape[1]:
             raise ValueError("vocabulary shards must cover every output token")
         self.gather_rows = min(rows, output.shape[0])
+        max_rows = None if runtime is None else getattr(runtime, "max_batch_size", None)
+        if max_rows is None or self.gather_rows <= max_rows:
+            self.gather_chunk = self.gather_rows
+        elif self.gather_rows % max_rows == 0:
+            self.gather_chunk = max_rows
+        else:
+            self.gather_chunk = 1
         self.gathered = output[:self.gather_rows] if columns == output.shape[1] else (
             torch.empty((self.gather_rows, columns), dtype=output.dtype, device=output.device) if buffers is None
             else buffers.zeros((self.gather_rows, columns), output.dtype))
-        self.gather = PreparedAllGather(local_output[:self.gather_rows], self.gathered, runtime=runtime,
+        gather_dst = (
+            self.gathered
+            if self.gather_chunk >= self.gather_rows
+            else torch.empty((self.gather_chunk, columns), dtype=output.dtype, device=output.device)
+        )
+        self.gather = PreparedAllGather(local_output[:self.gather_chunk], gather_dst, runtime=runtime,
             session=session, coordinator=coordinator, name=f"{name}.gather")
         self.output = output
         self.padded = columns != output.shape[1]
@@ -126,7 +148,16 @@ class PreparedVocabularyProjection:
             projected = self.projection(source)
             if self.local_only:
                 return projected if row_indices is None else projected[row_indices]
-            gathered = self.gather(projected[:self.gather_rows])
+            if self.gather_chunk >= self.gather_rows:
+                gathered = self.gather(projected[:self.gather_rows])
+            else:
+                gathered = torch.cat(
+                    [
+                        self.gather(projected[start:start + self.gather_chunk])
+                        for start in range(0, self.gather_rows, self.gather_chunk)
+                    ],
+                    dim=0,
+                )
             if row_indices is None and not self.padded:
                 return gathered
             shape, stride, dtype = self.output_layout
@@ -138,7 +169,14 @@ class PreparedVocabularyProjection:
             if row_indices is not None:
                 self.output.copy_(projected[row_indices])
             return self.output
-        gathered = self.gather(self.projection(source)[:self.gather_rows])
+        projected = self.projection(source)
+        if self.gather_chunk >= self.gather_rows:
+            gathered = self.gather(projected[:self.gather_rows])
+        else:
+            for start in range(0, self.gather_rows, self.gather_chunk):
+                chunk = self.gather(projected[start:start + self.gather_chunk])
+                self.gathered[start:start + self.gather_chunk].copy_(chunk)
+            gathered = self.gathered
         if row_indices is not None:
             # Indexed reads materialize before the overlapping destination write.
             self.output.copy_(gathered[row_indices, :self.output.shape[1]])

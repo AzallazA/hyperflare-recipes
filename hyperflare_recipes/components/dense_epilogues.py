@@ -22,7 +22,7 @@ from b12x.preparation.types import plan_from_handle
 from b12x.quantization import mxfp8
 from ignition.preparation.scratch import ScratchArena, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
-from ignition.preparation.tuning import declare, register_finalizer
+from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 from hyperflare_recipes.components import sm103_projection
 from hyperflare_recipes.components.rotary import _rotate_grouped
@@ -30,7 +30,8 @@ from hyperflare_recipes.components.rotary import _rotate_grouped
 # Measured SM120 row-count cutoffs for DenseGemmKernel tail-64 Q-RoPE.
 # Beyond these thresholds the epilogue proxy-fence and shared-memory read-modify-write
 # cost more than a standalone Triton grouped rotary kernel.
-DENSE_ROPE_MAX_ROWS_QB = 1024
+# 1280 covers TP3 PREFILL=7680 row-sharded attention shards (st = 7680 / (2 * 3) = 1280).
+DENSE_ROPE_MAX_ROWS_QB = 1280
 DENSE_ROPE_MAX_ROWS_INDEX_Q = 128
 
 # In auto activation mode, M <= 28 uses MXFP8 A16 TC-GEMV without quantizing activations.
@@ -187,8 +188,10 @@ def register_dense_gemm_rope(
             _DENSE_ROPE_RUNNERS.pop(key, None)
         return False
     lowering = blockscaled.dense_rope_lowering(plan)
-    if lowering is None or not should_fuse_dense_rope(
-        int(lowering.m), head_dim=head_dim, rope_dim=rope_dim
+    if (
+        lowering is None
+        or getattr(lowering, "mma_tiler_mn", None) == (128, 256)
+        or not should_fuse_dense_rope(int(lowering.m), head_dim=head_dim, rope_dim=rope_dim)
     ):
         if key is not None:
             _DENSE_ROPE_RUNNERS.pop(key, None)
@@ -388,6 +391,7 @@ def run_encoded_projection_rope(
     head_dim: int,
     rope_dim: int = 64,
     rope_split: bool = True,
+    weight=None,
 ) -> torch.Tensor:
     """Run a functional preencoded MXFP8 projection with fused Q-RoPE when registered."""
     shape, stride, dtype = projection.output_layout
@@ -395,11 +399,19 @@ def run_encoded_projection_rope(
     workspace = torch.empty(
         projection.workspace_nbytes, dtype=torch.uint8, device=values_base.device
     )
+    if weight is None:
+        w_values, w_scales = projection.parts[0], projection.parts[1]
+    else:
+        from hyperflare_recipes.components.linear import mxfp8_scale_mma_storage
+
+        packed = weight.weight
+        w_values = packed.values
+        w_scales = mxfp8_scale_mma_storage(packed.scale_mma)
     _mxfp8_encoded_projection_rope(
         values_base,
         mma_base,
-        projection.parts[0],
-        projection.parts[1],
+        w_values,
+        w_scales,
         output,
         workspace,
         projection.plan.handle,
@@ -409,6 +421,38 @@ def run_encoded_projection_rope(
         bool(rope_split),
     )
     return output
+
+
+def run_quantized_projection_accum(
+    projection,
+    source: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    weight=None,
+) -> torch.Tensor:
+    """Run a functional QuantizedProjection and fuse ``+ residual`` into its epilogue when available."""
+    if hasattr(blockscaled, "run_quantized_dense_residual"):
+        shape, stride, dtype = projection.output_layout
+        output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+        workspace = torch.empty(
+            projection.workspace_nbytes, dtype=torch.uint8, device=source.device
+        )
+        if weight is None:
+            w_values, w_scales = projection.parts[0], projection.parts[1]
+        else:
+            w_values, w_scales = blockscaled.weight_parts(weight)[:2]
+        if blockscaled.run_quantized_dense_residual(
+            projection.plan,
+            source,
+            w_values,
+            w_scales,
+            residual,
+            output,
+            workspace,
+        ):
+            return output
+    partial = projection(source, weight=weight)
+    return residual + partial
 
 
 def _can_fuse_residual(residual: torch.Tensor, output: torch.Tensor) -> bool:
@@ -505,6 +549,7 @@ def run_fused_swiglu_down(
     *,
     residual: torch.Tensor | None = None,
     stream=None,
+    streamk_workspace: torch.Tensor | None = None,
 ) -> None:
     """Execute a prepared fused SwiGLU+quant -> MXFP8 DenseGemm (+ optional residual)."""
     blockscaled.run_swiglu_down(
@@ -518,6 +563,7 @@ def run_fused_swiglu_down(
         output,
         residual=residual,
         stream=stream,
+        streamk_workspace=streamk_workspace,
     )
 
 
@@ -553,6 +599,49 @@ def _fake_swiglu_mxfp8_down_op(
     values,
     scale_rows,
     scale_mma,
+    weight_values,
+    weight_mma_base,
+    output,
+    plan_handle,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::swiglu_mxfp8_down_sk",
+    mutates_args=("values", "scale_rows", "scale_mma", "streamk_workspace", "output"),
+)
+def _swiglu_mxfp8_down_sk_op(
+    gate_up: torch.Tensor,
+    values: torch.Tensor,
+    scale_rows: torch.Tensor,
+    scale_mma: torch.Tensor,
+    streamk_workspace: torch.Tensor,
+    weight_values: torch.Tensor,
+    weight_mma_base: torch.Tensor,
+    output: torch.Tensor,
+    plan_handle: int,
+) -> None:
+    run_fused_swiglu_down(
+        gate_up,
+        values,
+        scale_rows,
+        scale_mma,
+        weight_values,
+        weight_mma_base,
+        output,
+        plan_handle,
+        streamk_workspace=streamk_workspace,
+    )
+
+
+@_swiglu_mxfp8_down_sk_op.register_fake
+def _fake_swiglu_mxfp8_down_sk_op(
+    gate_up,
+    values,
+    scale_rows,
+    scale_mma,
+    streamk_workspace,
     weight_values,
     weight_mma_base,
     output,
@@ -724,13 +813,20 @@ class PreparedFusedSwiGLUDown:
         val_shape, row_shape, mma_shape = dense_rows_storage_shapes_aligned(
             self.rows, self.padded_k, k_alignment=self.k_alignment
         )
+        write_scale_rows = False
+        if not write_scale_rows:
+            row_shape = (1, 1)
         self.encoded_layout = (
             (val_shape, torch.float8_e4m3fn),
             (row_shape, torch.uint8),
             (mma_shape, torch.uint8),
         )
         device = gate_up.device
+        sm_count_decl = _device_sm_count(device, session)
         bases_nbytes = _mxfp8_activation_bases_nbytes(self.encoded_layout)
+        self._bases_nbytes = bases_nbytes
+        self.streamk_nbytes = 0
+        self.streamk_workspace = None
         self.encoded_bases = _mxfp8_bases_from_workspace(
             workspace, self.encoded_layout, self.rows, device
         )
@@ -747,6 +843,7 @@ class PreparedFusedSwiGLUDown:
             swiglu_alpha=float(swiglu_alpha),
             swiglu_beta=float(swiglu_beta),
             residual_capable=self.supports_residual,
+            write_scale_rows=write_scale_rows,
         )
         self.plan = blockscaled.plan_swiglu_down(
             query, device=device, scratch_bytes=bases_nbytes
@@ -755,6 +852,38 @@ class PreparedFusedSwiGLUDown:
         rows = self.rows
         self._decl_refs: list[object] = [gate_up, output, workspace, self.parts]
         decl_refs = self._decl_refs
+
+        def _carve_sk_workspace(ref_ws, sk_bytes: int):
+            if sk_bytes <= 0:
+                return None
+            if isinstance(ref_ws, ScratchArena):
+                _, sk_u8 = ref_ws.views(
+                    ((bases_nbytes,), torch.uint8), ((sk_bytes,), torch.uint8)
+                )
+                return sk_u8.view(torch.float32)
+            if (
+                isinstance(ref_ws, torch.Tensor)
+                and ref_ws.dtype == torch.uint8
+                and ref_ws.ndim == 1
+                and ref_ws.is_contiguous()
+                and ref_ws.device == device
+                and ref_ws.nbytes >= bases_nbytes + sk_bytes
+            ):
+                return ref_ws.narrow(0, bases_nbytes, sk_bytes).view(torch.float32)
+            return torch.empty((sk_bytes + 3) // 4, dtype=torch.float32, device=device)
+
+        def _sk_bytes_for(state) -> int:
+            if not getattr(state, "uses_128x256", False):
+                return 0
+            return int(
+                blockscaled.swiglu_down_streamk_bytes(
+                    query.rows,
+                    query.out_features,
+                    query.padded_k,
+                    sm_count_decl,
+                    "cutedsl_128x256_k64",
+                )
+            )
 
         def _prepare_call(state):
             ref_gate_up, ref_output, ref_workspace, ref_parts = decl_refs
@@ -765,6 +894,7 @@ class PreparedFusedSwiGLUDown:
             active_bases = _mxfp8_bases_from_workspace(
                 ref_workspace, encoded_layout, rows, device
             )
+            sk_ws = _carve_sk_workspace(ref_workspace, _sk_bytes_for(state))
             return PreparedCall(
                 run=lambda: state.run(
                     ref_gate_up,
@@ -774,29 +904,104 @@ class PreparedFusedSwiGLUDown:
                     ref_parts[0],
                     ref_parts[1],
                     ref_output,
+                    streamk_workspace=sk_ws,
                 ),
                 owners=prime_owners(
                     ref_workspace,
                     ref_gate_up,
                     ref_output,
                     *active_bases,
+                    *((sk_ws,) if sk_ws is not None else ()),
                     ref_parts[0],
                     ref_parts[1],
                 ),
             )
 
-        declare(session, (self.plan.request(name=name, prepare_call=_prepare_call),))
+        def _benchmark_call(state):
+            ref_gate_up, ref_output, ref_workspace, ref_parts = decl_refs
+            if ref_gate_up is None:
+                raise RuntimeError(
+                    "fused SwiGLU down declaration examples were already released"
+                )
+
+            def make_inputs():
+                gen = torch.Generator(device=device).manual_seed(4123)
+                seed = (
+                    torch.randn(
+                        ref_gate_up.shape,
+                        dtype=ref_gate_up.dtype,
+                        device=device,
+                        generator=gen,
+                    )
+                    * 0.125
+                )
+                return seed, torch.empty_like(ref_gate_up), torch.empty_like(ref_output)
+
+            seed, inp, out_buf = benchmark_resource(
+                session, ("swiglu_down", name), make_inputs
+            )
+            active_bases = _mxfp8_bases_from_workspace(
+                ref_workspace, encoded_layout, rows, device
+            )
+            sk_ws = _carve_sk_workspace(ref_workspace, _sk_bytes_for(state))
+            return PreparedCall(
+                run=lambda: state.run(
+                    inp,
+                    active_bases[0],
+                    active_bases[1],
+                    active_bases[2],
+                    ref_parts[0],
+                    ref_parts[1],
+                    out_buf,
+                    streamk_workspace=sk_ws,
+                ),
+                output=out_buf,
+                produce=lambda: inp.copy_(seed),
+                owners=(
+                    seed,
+                    inp,
+                    out_buf,
+                    *prime_owners(
+                        ref_workspace,
+                        *active_bases,
+                        *((sk_ws,) if sk_ws is not None else ()),
+                        ref_parts[0],
+                        ref_parts[1],
+                    ),
+                ),
+            )
+
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=_prepare_call,
+                    benchmark_call=_benchmark_call,
+                ),
+            ),
+        )
         self.output_layout = None
 
         def _finalize_preparation() -> None:
             decl_refs[:] = [None, None, None, None]
+            total_req = int(self.plan.memory_requirements().scratch_nbytes)
+            self.streamk_nbytes = max(total_req - bases_nbytes, 0)
             if self.output is None:
                 self.encoded_bases = None
+                self.streamk_workspace = None
                 self.workspace = None
                 self.preparation_arena = None
             elif isinstance(self.workspace, ScratchArena):
                 self.encoded_bases = _mxfp8_bases_from_workspace(
                     self.workspace, self.encoded_layout, self.rows, device
+                )
+                self.streamk_workspace = _carve_sk_workspace(
+                    self.workspace, self.streamk_nbytes
+                )
+            elif self.streamk_nbytes > 0:
+                self.streamk_workspace = _carve_sk_workspace(
+                    self.workspace, self.streamk_nbytes
                 )
 
         register_finalizer(
@@ -812,6 +1017,7 @@ class PreparedFusedSwiGLUDown:
             )
             self.output = None
             self.encoded_bases = None
+            self.streamk_workspace = None
             self.workspace = None
             register_finalizer(
                 session, self._finalize_functional, workspace=self.preparation_arena
@@ -821,6 +1027,7 @@ class PreparedFusedSwiGLUDown:
     def _finalize_functional(self) -> None:
         self._decl_refs[:] = [None, None, None, None]
         self.encoded_bases = None
+        self.streamk_workspace = None
         self.workspace = None
         self.preparation_arena = None
 
@@ -836,12 +1043,23 @@ class PreparedFusedSwiGLUDown:
             values, scale_rows, scale_mma = allocate_mxfp8_activation_bases(
                 self.encoded_layout, int(gate_up.shape[0]), gate_up.device
             )
+            sk_ws = (
+                torch.empty(
+                    (self.streamk_nbytes + 3) // 4,
+                    dtype=torch.float32,
+                    device=gate_up.device,
+                )
+                if self.streamk_nbytes > 0
+                else None
+            )
         else:
             values, scale_rows, scale_mma = self.encoded_bases
+            sk_ws = self.streamk_workspace
         if (
             residual is not None
             and self.supports_residual
             and _can_fuse_residual(residual, output)
+            and sk_ws is None
         ):
             _swiglu_mxfp8_down_residual_op(
                 gate_up,
@@ -855,16 +1073,29 @@ class PreparedFusedSwiGLUDown:
                 self.plan.handle,
             )
             return output
-        _swiglu_mxfp8_down_op(
-            gate_up,
-            values,
-            scale_rows,
-            scale_mma,
-            self.parts[0],
-            self.parts[1],
-            output,
-            self.plan.handle,
-        )
+        if sk_ws is not None:
+            _swiglu_mxfp8_down_sk_op(
+                gate_up,
+                values,
+                scale_rows,
+                scale_mma,
+                sk_ws,
+                self.parts[0],
+                self.parts[1],
+                output,
+                self.plan.handle,
+            )
+        else:
+            _swiglu_mxfp8_down_op(
+                gate_up,
+                values,
+                scale_rows,
+                scale_mma,
+                self.parts[0],
+                self.parts[1],
+                output,
+                self.plan.handle,
+            )
         if residual is not None:
             return output + residual
         return output
