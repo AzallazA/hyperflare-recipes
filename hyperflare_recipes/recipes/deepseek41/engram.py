@@ -40,7 +40,6 @@ from hyperflare_recipes.components.linear import QuantizedProjection
 from ignition.components.engram import (
     EngramInputs,
     PreparedEngramLookup,
-    PreparedEngramLookupLocal,
     PreparedEngramRequests,
 )
 from ignition.components.readiness import ReadinessTimings, wait_for_readiness
@@ -2793,7 +2792,6 @@ class PreparedEngram:
         min_gather_chunks: int = 1,
         policy=None,
         chunk_rows: int = 0,
-        local_lookup: bool | None = None,
     ):
         from b12x.comm import pcie
         from ignition.preparation.scratch import ScratchArena
@@ -2821,10 +2819,7 @@ class PreparedEngram:
         if staged_heads not in (24, expected_local_heads):
             raise ValueError("Engram staged head width must match full or rank-local heads")
         self.compact_lookup = self.sharded and staged_heads == expected_local_heads
-        if local_lookup is None:
-            local_lookup = bool(policy.decode.engram_local_lookup) if policy is not None else False
-        self.local_lookup = bool(local_lookup and self.sharded and not self.compact_lookup and 24 % tables.shard.world_size == 0)
-        self.direct_local = self.local_lookup or self.compact_lookup
+        self.direct_local = self.compact_lookup
 
         local_cols = 6144 // tables.shard.world_size
         dma_ag_runtime = (
@@ -2879,28 +2874,21 @@ class PreparedEngram:
                 coordinator=coordinator, name=name + ".lookup.readiness",
             )
         )
-        if self.local_lookup:
-            self.lookup = PreparedEngramLookupLocal(
-                tables.inputs[layer], tokens, metadata.live_counts[:1],
-                layer=layer, geometry=tables.geometry, shard=tables.shard,
-                session=session, name=name + ".lookup", barrier=barrier,
-            ).functional(session=session)
-        else:
-            if self.compact_lookup:
-                if local.shape[0] == tokens:
-                    lookup_output = local
-                elif examples is not None:
-                    lookup_output = declaration_tensor(examples, "engram.compact_local", (tokens, local_cols), torch.bfloat16, device)
-                else:
-                    lookup_output = torch.empty((tokens, local_cols), dtype=torch.bfloat16, device=device)
+        if self.compact_lookup:
+            if local.shape[0] == tokens:
+                lookup_output = local
+            elif examples is not None:
+                lookup_output = declaration_tensor(examples, "engram.compact_local", (tokens, local_cols), torch.bfloat16, device)
             else:
-                lookup_output = gathered
-            self.lookup = PreparedEngramLookup(
-                tables.inputs[layer], lookup_output, metadata.live_counts[:1],
-                layer=layer, token_map=tables.token_map, geometry=tables.geometry,
-                session=session, name=name + ".lookup", barrier=barrier,
-                world_size=tables.shard.world_size,
-            ).functional(session=session)
+                lookup_output = torch.empty((tokens, local_cols), dtype=torch.bfloat16, device=device)
+        else:
+            lookup_output = gathered
+        self.lookup = PreparedEngramLookup(
+            tables.inputs[layer], lookup_output, metadata.live_counts[:1],
+            layer=layer, token_map=tables.token_map, geometry=tables.geometry,
+            session=session, name=name + ".lookup", barrier=barrier,
+            world_size=tables.shard.world_size,
+        ).functional(session=session)
 
         self.world_size = tables.shard.world_size
         self.local_cols = local_cols
@@ -3620,14 +3608,6 @@ class PreparedEngram:
                 wait.timings.timestamps, wait.timings.frame, barrier_input, barrier_output,
                 wait.interval, wait.handle, lookup.table_rows, lookup.handle,
             )
-        elif self.local_lookup:
-            from ignition.components.engram import _lookup_local
-
-            _lookup_local(
-                anchor, lookup.weights, lookup.scales, lookup.hashes, count, lookup.rank_tensor, local,
-                wait.timings.timestamps, wait.timings.frame, barrier_input, barrier_output,
-                wait.interval, wait.handle, lookup.handle, lookup.world, lookup.table_rows,
-            )
         else:
             from ignition.components.engram import _lookup
 
@@ -3748,8 +3728,6 @@ class PreparedEngram:
         lookup = self.lookup
         if lookup is None or lookup.scales.dtype != torch.uint8 or lookup.scales.shape[-1] != 8:
             return False
-        if isinstance(lookup, PreparedEngramLookupLocal):
-            return True
         if isinstance(lookup, PreparedEngramLookup) and getattr(lookup, "plan", None) is None:
             return int(lookup.hashes.shape[1]) == 24 // self.world_size
         return False
@@ -3762,10 +3740,10 @@ class PreparedEngram:
         lookup = self.lookup
         chunk_rows = int(end) - int(begin)
         local_heads = 24 // self.world_size
-        strided_rank = isinstance(lookup, PreparedEngramLookupLocal)
-        staged_heads = 24 if strided_rank else int(lookup.hashes.shape[1])
+        strided_rank = False
+        staged_heads = int(lookup.hashes.shape[1])
         count = metadata.live_counts[:1]
-        rank_tensor = lookup.rank_tensor if strided_rank else count
+        rank_tensor = count
         out = torch.empty((self.world_size, chunk_rows, self.local_cols), dtype=torch.bfloat16, device=source.device)
         a2a_st = int(self.a2a_shard_rows or self.shard_rows)
         asym_r = (
