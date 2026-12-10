@@ -1807,11 +1807,11 @@ def test_parallel_draft_supports_early_engram_publish_gated_on_decoder(monkeypat
 
     r_legacy = _make_round(_LegacyDecoder())
     assert r_legacy.supports_early_engram_publish is False
-    assert not hasattr(r_legacy, "vocab_fused_summary")
+    assert r_legacy.vocab_fused_summary is True
 
     r_new = _make_round(_NewDecoder())
     assert r_new.supports_early_engram_publish is True
-    assert not hasattr(r_new, "vocab_fused_summary")
+    assert r_new.vocab_fused_summary is True
 
     r_prop_only = _make_round(_NewDecoder(), proposal_only=True)
     assert r_prop_only.supports_early_engram_publish is False

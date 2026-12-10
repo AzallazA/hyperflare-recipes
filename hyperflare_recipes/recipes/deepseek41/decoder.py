@@ -2661,7 +2661,7 @@ class PreparedDecoderBoundary:
                 norm_eps=text["rms_norm_eps"],
                 hc_eps=text["hc_eps"],
                 sinkhorn_iters=text["hc_sinkhorn_iters"],
-                **({"in_place_post_pre": True} if carry and s >= POST_PRE_INPLACE_MIN_TOKENS else {}),
+                **({"in_place_post_pre": True} if carry and s >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
             ).functional()
             if not self.shard_csa1:
                 if self.is_asym_row_shard:
@@ -2756,7 +2756,7 @@ class PreparedDecoderBoundary:
                 norm_eps=text["rms_norm_eps"],
                 hc_eps=text["hc_eps"],
                 sinkhorn_iters=text["hc_sinkhorn_iters"],
-                **({"in_place_post_pre": True} if carry and s >= POST_PRE_INPLACE_MIN_TOKENS else {}),
+                **({"in_place_post_pre": True} if carry and s >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
             ).functional()
             if packing is None:
                 global_kv_source = source.attention_hc.normalized[:s]
@@ -2811,7 +2811,7 @@ class PreparedDecoderBoundary:
                 norm_eps=text["rms_norm_eps"],
                 hc_eps=text["hc_eps"],
                 sinkhorn_iters=text["hc_sinkhorn_iters"],
-                **({"in_place_post_pre": True} if carry and source.residual.shape[0] >= POST_PRE_INPLACE_MIN_TOKENS else {}),
+                **({"in_place_post_pre": True} if carry and source.residual.shape[0] >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
             ).functional()
         gkv_name = f"{name}.r{shard.rank}.global_kv" if self.is_asym_row_shard else name + ".global_kv"
         self.global_kv = PreparedGlobalKV(
@@ -3727,7 +3727,7 @@ class PreparedLayer:
                 workspace=workspace,
                 pre_mix=s.pre_mix[:st],
                 pre_out=s.attn_mix[:st],
-                **({"in_place_post_pre": True} if carry and st >= POST_PRE_INPLACE_MIN_TOKENS else {}),
+                **({"in_place_post_pre": True} if carry and st >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
                 **attn_hc_mxfp8_kw,
                 **options,
             )
@@ -3746,7 +3746,7 @@ class PreparedLayer:
                 workspace=workspace,
                 pre_mix=s.pre_mix[:h],
                 pre_out=s.attn_mix[:h],
-                **({"in_place_post_pre": True} if carry and h >= POST_PRE_INPLACE_MIN_TOKENS else {}),
+                **({"in_place_post_pre": True} if carry and h >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
                 **options,
             )
         elif self.split_mhc:
@@ -3780,7 +3780,7 @@ class PreparedLayer:
                     workspace=workspace,
                     pre_mix=s.pre_mix,
                     pre_out=s.attn_mix,
-                    **({"in_place_post_pre": True} if carry and tokens >= POST_PRE_INPLACE_MIN_TOKENS else {}),
+                    **({"in_place_post_pre": True} if carry and tokens >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
                     **options,
                 )
             )
