@@ -1,0 +1,319 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU unit tests for pure-GPU zero-ABI Triton HostRowGather and MemoryPlacementPolicy validation."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+import torch
+
+from hyperflare_recipes.components.host_embedding import (
+    DEFAULT_HOST_EMBED_MAX_CTAS,
+    HostRowGather,
+    device_noise_row,
+    sharded_gather_grid_size,
+)
+from hyperflare_recipes.recipes.deepseek41.tp3_policy import (
+    EMBED_TOKENS_BYTES,
+    MARKOV_EMBED_BYTES,
+    VISION_ARENA_BYTES,
+    VISION_TOWER_BYTES,
+    DeepSeek41TP3Policy,
+    MemoryPlacementPolicy,
+)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
+def test_host_row_gather_call_and_run_into_cpu(dtype: torch.dtype, ids_dtype: torch.dtype):
+    gen = torch.Generator().manual_seed(2026)
+    vocab, hidden = 32, 16
+    # Test padded row stride (stride(0) > width, stride(1) == 1) as well as contiguous rows.
+    backing = torch.randn((vocab, hidden + 4), generator=gen, dtype=dtype)
+    table = backing[:, :hidden]
+    assert table.stride(1) == 1 and table.stride(0) == hidden + 4
+
+    gather = HostRowGather(table, rows=8, max_ctas=64)
+    assert gather.noise_row is None
+    assert gather.max_ctas == 64
+
+    # Include negative, in-range, boundary, and out-of-range (e.g. vision sentinel) token IDs.
+    ids = torch.tensor([-5, 0, 3, 17, 31, 32, 129280, 9], dtype=ids_dtype)
+    clamped = ids.long().clamp(0, vocab - 1)
+    expected_full = table[clamped]
+
+    # Full gather (num_rows=None) via __call__ and run_into.
+    out_call = gather(ids)
+    assert out_call.shape == (8, hidden)
+    assert out_call.dtype == dtype
+    assert out_call.is_contiguous()
+    assert torch.equal(out_call, expected_full)
+
+    dst = torch.full((8, hidden), -7.0, dtype=dtype)
+    returned = gather.run_into(ids, None, dst)
+    assert returned is dst
+    assert torch.equal(dst, expected_full)
+
+    # Partial live count: active rows match, inactive rows are strictly zeroed.
+    for live_val, eff_live in ((-3, 0), (0, 0), (5, 5), (8, 8), (99, 8)):
+        num_rows = torch.tensor([live_val], dtype=torch.int32)
+        out_masked = gather(ids, num_rows)
+        dst_masked = torch.full((8, hidden), 42.0, dtype=dtype)
+        assert gather.run_into(ids, num_rows, dst_masked) is dst_masked
+
+        expected = torch.zeros((8, hidden), dtype=dtype)
+        if eff_live > 0:
+            expected[:eff_live] = expected_full[:eff_live]
+        assert torch.equal(out_masked, expected)
+        assert torch.equal(dst_masked, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_host_row_gather_noise_token_cpu(dtype: torch.dtype):
+    gen = torch.Generator().manual_seed(77)
+    vocab, hidden = 24, 12
+    table = torch.randn((vocab, hidden), generator=gen, dtype=dtype)
+    noise_token = 7
+
+    noise_copy = device_noise_row(table, noise_token)
+    assert noise_copy.shape == (1, hidden)
+    assert noise_copy.dtype == dtype
+    assert noise_copy.is_contiguous()
+    assert torch.equal(noise_copy[0], table[noise_token])
+
+    gather = HostRowGather(table, rows=6, noise_token=noise_token)
+    assert gather.noise_row is not None
+    assert gather.noise_row.shape == (1, hidden)
+    saved_noise = gather.noise_row[0].clone()
+
+    # Mutating table[noise_token] after init proves __call__ and run_into read noise_row, not table.
+    table[noise_token].fill_(123.0)
+
+    ids = torch.tensor([1, noise_token, 4, noise_token, 9, noise_token], dtype=torch.int32)
+    live = torch.tensor([4], dtype=torch.int32)
+
+    out_call = gather(ids, live)
+    dst = torch.full((6, hidden), -1.0, dtype=dtype)
+    assert gather.run_into(ids, live, dst) is dst
+
+    for out in (out_call, dst):
+        assert torch.equal(out[0], table[1])
+        assert torch.equal(out[1], saved_noise)
+        assert torch.equal(out[2], table[4])
+        assert torch.equal(out[3], saved_noise)
+        assert torch.count_nonzero(out[4:]) == 0
+
+
+@pytest.mark.parametrize("streams", [1, 4])
+@pytest.mark.parametrize("world", [1, 2, 3])
+@pytest.mark.parametrize("live", [0, 1, 5, 11, 12, 17, 24, 99])
+def test_host_row_gather_sharded_cpu(streams: int, world: int, live: int):
+    token_capacity = 24
+    half = token_capacity // 2
+    shard_tokens = half // world
+    vocab, hidden = 37, 16
+    table = (torch.arange(vocab * hidden, dtype=torch.float32).reshape(vocab, hidden) * 0.25).to(torch.bfloat16)
+
+    # Include negative, in-range, boundary, and out-of-range/vision sentinel token IDs.
+    tokens = torch.tensor(
+        [
+            -5, 0, 1, 36, 37, 999999, 12, 3, -1, 18, 22, 35,
+            7, 8, 9, 10, 40, 11, -100, 14, 15, 16, 17, 36,
+        ],
+        dtype=torch.int64,
+    )
+    live_t = torch.tensor([live], dtype=torch.int32)
+    gather = HostRowGather(table, rows=token_capacity, max_ctas=128)
+
+    for rank in range(world):
+        offset_a = rank * shard_tokens
+        offset_b = half + rank * shard_tokens
+        off_a_t = torch.tensor([offset_a], dtype=torch.int32)
+        off_b_t = torch.tensor([offset_b], dtype=torch.int32)
+
+        out_a, out_b = gather.gather_sharded(tokens, live_t, off_a_t, off_b_t, shard_tokens, streams=streams)
+        expected_shape = (shard_tokens, hidden) if streams == 1 else (shard_tokens, streams, hidden)
+        assert out_a.shape == expected_shape
+        assert out_b.shape == expected_shape
+        assert out_a.dtype == table.dtype and out_b.dtype == table.dtype
+
+        for base, got in ((offset_a, out_a), (offset_b, out_b)):
+            expected_rows = []
+            for local in range(shard_tokens):
+                g = base + local
+                if 0 <= g < min(max(live, 0), token_capacity):
+                    tid = int(tokens[g].clamp(0, vocab - 1).item())
+                    expected_rows.append(table[tid])
+                else:
+                    expected_rows.append(torch.zeros((hidden,), dtype=table.dtype))
+            expected_2d = torch.stack(expected_rows, dim=0)
+            if streams == 1:
+                assert torch.equal(got, expected_2d)
+            else:
+                for s in range(streams):
+                    assert torch.equal(got[:, s, :], expected_2d)
+
+    # Verify num_rows=None gathers full capacity and negative offset rows zero-fill cleanly.
+    out_a_full, out_b_full = gather.gather_sharded(
+        tokens,
+        None,
+        torch.tensor([-2], dtype=torch.int32),
+        torch.tensor([half], dtype=torch.int32),
+        shard_tokens,
+        streams=streams,
+    )
+    if streams == 1:
+        assert torch.count_nonzero(out_a_full[: min(2, shard_tokens)]) == 0
+        if shard_tokens > 2:
+            assert torch.equal(out_a_full[2], table[tokens[0].clamp(0, vocab - 1)])
+        assert torch.equal(out_b_full[0], table[tokens[half].clamp(0, vocab - 1)])
+    else:
+        assert torch.count_nonzero(out_a_full[: min(2, shard_tokens)]) == 0
+        if shard_tokens > 2:
+            assert torch.equal(out_a_full[2, 3, :], table[tokens[0].clamp(0, vocab - 1)])
+        assert torch.equal(out_b_full[0, 3, :], table[tokens[half].clamp(0, vocab - 1)])
+
+
+def test_sharded_gather_grid_size_bounds():
+    assert DEFAULT_HOST_EMBED_MAX_CTAS == 128
+    assert sharded_gather_grid_size(12, max_ctas=128) == 24
+    assert sharded_gather_grid_size(64, max_ctas=128) == 128
+    assert sharded_gather_grid_size(3072, max_ctas=DEFAULT_HOST_EMBED_MAX_CTAS) == DEFAULT_HOST_EMBED_MAX_CTAS
+    assert sharded_gather_grid_size(3072, max_ctas=0) == 6144
+    assert sharded_gather_grid_size(8, max_ctas=-1) == 16
+
+
+def test_host_row_gather_validation_errors():
+    table = torch.zeros((16, 8), dtype=torch.bfloat16)
+
+    # Bad table geometry / strides.
+    with pytest.raises(ValueError, match="table_rows"):
+        HostRowGather(torch.zeros((8,), dtype=torch.bfloat16), rows=2)
+    with pytest.raises(ValueError, match="table_rows"):
+        HostRowGather(torch.zeros((2, 4, 8), dtype=torch.bfloat16), rows=2)
+    with pytest.raises(ValueError, match="table_rows"):
+        HostRowGather(table.t(), rows=2)
+
+    # Unsupported table dtypes.
+    with pytest.raises(TypeError, match="BF16 or FP32"):
+        HostRowGather(torch.zeros((16, 8), dtype=torch.float16), rows=2)
+    with pytest.raises(TypeError, match="BF16 or FP32"):
+        HostRowGather(torch.zeros((16, 8), dtype=torch.int32), rows=2)
+
+    # Invalid row capacity.
+    with pytest.raises(ValueError, match="row capacity"):
+        HostRowGather(table, rows=0)
+    with pytest.raises(ValueError, match="row capacity"):
+        HostRowGather(table, rows=-4)
+    with pytest.raises(ValueError, match="row capacity"):
+        HostRowGather(table, rows=True)
+
+    # Invalid noise_token bounds.
+    with pytest.raises(ValueError, match="noise token"):
+        HostRowGather(table, rows=4, noise_token=-1)
+    with pytest.raises(ValueError, match="noise token"):
+        HostRowGather(table, rows=4, noise_token=16)
+
+    gather = HostRowGather(table, rows=4)
+    good_ids = torch.zeros((4,), dtype=torch.int32)
+    good_out = torch.empty((4, 8), dtype=torch.bfloat16)
+    off = torch.tensor([0], dtype=torch.int32)
+
+    # Invalid ids in __call__, run_into, and gather_sharded.
+    for bad_ids in (
+        torch.zeros((2, 2), dtype=torch.int32),
+        torch.zeros((3,), dtype=torch.int32),
+        torch.zeros((4,), dtype=torch.float32),
+    ):
+        with pytest.raises(ValueError, match="flat Int32/Int64 ids"):
+            gather(bad_ids)
+        with pytest.raises(ValueError, match="flat Int32/Int64 ids"):
+            gather.run_into(bad_ids, None, good_out)
+        with pytest.raises(ValueError, match="flat Int32/Int64 ids"):
+            gather.gather_sharded(bad_ids, None, off, off, shard_tokens=2, streams=1)
+
+    # Invalid output buffer in run_into.
+    with pytest.raises(ValueError, match="contiguous"):
+        gather.run_into(good_ids, None, torch.empty((3, 8), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="contiguous"):
+        gather.run_into(good_ids, None, torch.empty((4, 8), dtype=torch.float32))
+    with pytest.raises(ValueError, match="contiguous"):
+        gather.run_into(good_ids, None, torch.empty((4, 16), dtype=torch.bfloat16)[:, :8])
+
+    # Invalid streams in gather_sharded.
+    for bad_streams in (0, 2, 8):
+        with pytest.raises(ValueError, match="streams"):
+            gather.gather_sharded(good_ids, None, off, off, shard_tokens=2, streams=bad_streams)
+
+
+def test_memory_placement_policy_host_embed_validation_and_tp3_defaults():
+    default = MemoryPlacementPolicy()
+    assert default.embed_host is False
+    assert default.embed_rows is False
+    assert default.host_embed_max_ctas == DEFAULT_HOST_EMBED_MAX_CTAS
+    assert default.shard_host_embed is False
+    assert default.vision_stage_copy == "kernel"
+    assert default.host_offload_bytes == 0
+
+    # Validation invariants.
+    with pytest.raises(ValueError, match="embed_rows requires embed_host=True"):
+        MemoryPlacementPolicy(embed_rows=True)
+    with pytest.raises(ValueError, match="shard_host_embed requires embed_rows=True"):
+        MemoryPlacementPolicy(embed_host=True, shard_host_embed=True)
+    with pytest.raises(ValueError, match="host_embed_max_ctas must be positive"):
+        MemoryPlacementPolicy(host_embed_max_ctas=0)
+    with pytest.raises(ValueError, match="host_embed_max_ctas must be positive"):
+        MemoryPlacementPolicy(host_embed_max_ctas=-8)
+    with pytest.raises(ValueError, match="vision_stage_copy"):
+        MemoryPlacementPolicy(vision_stage_copy="invalid")
+
+    # Valid combinations.
+    valid = MemoryPlacementPolicy(
+        embed_host=True,
+        embed_rows=True,
+        host_embed_max_ctas=64,
+        shard_host_embed=True,
+    )
+    assert valid.host_offload_bytes == EMBED_TOKENS_BYTES
+
+    # TP=3 resident resolution enables zero-ABI pure-GPU Triton HostRowGather and kernel vision staging.
+    pol_rs = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=18432,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        packed_prefill=True,
+        vocabulary_parallel_sampling=True,
+    )
+    assert pol_rs.memory.embed_host is True
+    assert pol_rs.memory.embed_rows is True
+    assert pol_rs.memory.host_embed_max_ctas == DEFAULT_HOST_EMBED_MAX_CTAS
+    assert pol_rs.memory.shard_host_embed is True
+    assert pol_rs.memory.vision_stage_copy == "kernel"
+    assert pol_rs.decode.overlap_host_embed is True
+    assert pol_rs.memory.host_offload_bytes == (
+        EMBED_TOKENS_BYTES + MARKOV_EMBED_BYTES + VISION_TOWER_BYTES + VISION_ARENA_BYTES
+    )
+
+    # Without row_shard_prefill, shard_host_embed turns off while embed_host/embed_rows remain enabled.
+    pol_no_rs = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=4096,
+        row_shard_prefill=False,
+        row_shard_attention=False,
+    )
+    assert pol_no_rs.memory.embed_host is True
+    assert pol_no_rs.memory.embed_rows is True
+    assert pol_no_rs.memory.shard_host_embed is False
+    assert pol_no_rs.memory.vision_stage_copy == "kernel"
+
+    # embed_host participates in target weight layout fingerprinting and non-legacy detection.
+    legacy = DeepSeek41TP3Policy.resolve(world_size=4, prefill_chunk_size=16384)
+    assert legacy.has_non_legacy_target_weight_layout() is False
+    with_embed = replace(legacy, memory=replace(legacy.memory, embed_host=True, embed_rows=True))
+    assert with_embed.has_non_legacy_target_weight_layout() is True
+    assert with_embed.target_weight_layout_fingerprint() != legacy.target_weight_layout_fingerprint()

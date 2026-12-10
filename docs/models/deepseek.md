@@ -80,9 +80,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   placement/schedule/fusion policies derived from hardware topology and explicit
   CLI flags:
   - *SM120 TP3 all-resident (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
-    reclaims VRAM via zero-replication attention weight gather, host-staged
-    vision/Markov/Engram staging, and per-layer staged compilation so
-    all 384 routed experts fit resident without offload.
+    reclaims VRAM via zero-replication attention weight gather, host-mapped
+    embeddings (`HostRowGather`), host-staged vision/Markov/Engram staging, and
+    per-layer staged compilation so all 384 routed experts fit resident without
+    offload.
   - *SM120 TP4 high-concurrency (text serving qualified at TP4; higher concurrency and packed-prefill / vocabulary-parallel combinations tracked in [docs/TODO.txt](../TODO.txt)):*
     supports up to C=64 with packed prefill and vocabulary-parallel sampling.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*

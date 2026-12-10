@@ -17,13 +17,6 @@ from hyperflare_recipes.components.weights import (
     fp4_down_staging_bytes,
     transient_storage_context,
 )
-
-
-def _park_on_host(host_allocator, name, tensor):
-    """Copy a loaded device tensor into device-visible mapped host memory."""
-    region = host_allocator(name, tuple(tensor.shape), tensor.dtype).device_view
-    region.copy_(tensor)
-    return region
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
@@ -80,6 +73,13 @@ def main_projection_partition(hidden_size: int, shard, *, block_size: int = 32):
     if shard.world_size > 1 and hidden_size % (shard.world_size * alignment) == 0:
         return shard.partition(hidden_size, alignment=alignment)
     return None
+
+
+def _park_on_host(host_allocator, name, tensor):
+    """Copy a loaded device tensor into device-visible mapped host memory."""
+    region = host_allocator(name, tuple(tensor.shape), tensor.dtype).device_view
+    region.copy_(tensor)
+    return region
 
 
 def _parking_pool():
@@ -170,6 +170,7 @@ class ModelWeights:
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
         mem = None if policy is None else policy.memory
+        park_embedding = bool(mem is not None and mem.embed_host and host_allocator is not None)
         park_vision = bool(mem is not None and mem.vision_host and host_allocator is not None)
         park_markov = host_allocator if (mem is not None and mem.markov_embed_host and host_allocator is not None) else None
         zero_rep_attention = bool(mem is not None and mem.zero_rep_attention)
@@ -185,7 +186,14 @@ class ModelWeights:
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
                                  peers=peers) as loader:
-            embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
+            if park_embedding:
+                with _parking_pool():
+                    embedding = _park_on_host(
+                        host_allocator, "embed.weight", loader.load_tensor("embed.weight", temporary=True),
+                    )
+                norm = loader.load_tensor("norm.weight")
+            else:
+                embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             if config.vision is not None and park_vision:
                 vision = {}
                 with _parking_pool():
@@ -200,7 +208,7 @@ class ModelWeights:
                         vision[name] = loader.load_tensor(name, temporary=False)
             else:
                 vision = None
-            if park_vision and torch.device(device).type == "cuda":
+            if (park_embedding or park_vision) and torch.device(device).type == "cuda":
                 torch.cuda.empty_cache()
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))

@@ -85,6 +85,7 @@ from .decoder import (
     _collapse_and_normalize,
     _mean_four_streams_bf16,
     allocate_mma_pads,
+    initial_mix,
 )
 from .draft_feedback import concatenate_stream_means
 from .engram import _engram_order_after
@@ -1230,6 +1231,32 @@ def _run_decoder_prologue_and_l0(
     else:
         release_anchor = None
 
+    host_rows_task = (
+        getattr(decoder, "_host_rows_task", None)
+        if not getattr(decoder, "row_shard_dma", False)
+        else None
+    )
+    host_embed_pending = None
+    if host_rows_task is not None:
+        embed_tokens = (
+            metadata.token_ids.clamp(0, decoder.weights.embedding.shape[0] - 1)
+            if decoder.vision is not None
+            else metadata.token_ids
+        )
+        embed_live = metadata.live_counts[:1]
+        host_embed_out = torch.empty(
+            (decoder.host_rows.rows, decoder.weights.embedding.shape[1]),
+            dtype=decoder.weights.embedding.dtype,
+            device=dev,
+        )
+        launch_anchor = (
+            release_anchor
+            if isinstance(release_anchor, torch.Tensor)
+            else (raw_history if isinstance(raw_history, torch.Tensor) else embed_tokens)
+        )
+        host_rows_task.launch(launch_anchor, [embed_tokens, embed_live], [host_embed_out])
+        host_embed_pending = (embed_tokens, embed_live, host_embed_out)
+
     hoisted_l0_engram = None
     layer0 = decoder.layers[0]
     if getattr(decoder, "hoist_decode_l1_engram", False) and decoder.mode in ("decode", "verify"):
@@ -1245,7 +1272,11 @@ def _run_decoder_prologue_and_l0(
                 if isinstance(release_anchor, torch.Tensor)
                 else (raw_history if isinstance(raw_history, torch.Tensor) else metadata.token_ids)
             )
-            l0_tokens = int(metadata.token_ids.shape[0])
+            l0_tokens = (
+                int(decoder.host_rows.rows)
+                if getattr(decoder, "host_rows", None) is not None and hasattr(decoder.host_rows, "rows")
+                else int(metadata.token_ids.shape[0])
+            )
             if getattr(layer0, "engram_side", None) is not None:
                 hoisted_l0_engram = layer0.engram_side.start_side(engram_anchor, metadata, tokens=l0_tokens)
             elif getattr(layer0, "engram_side_post_megakernel", None) is not None:
@@ -1258,20 +1289,43 @@ def _run_decoder_prologue_and_l0(
                 )
 
     has_image_mask = any(layer.has_image_mask for layer in decoder.layers)
-    incoming, pre_mix = _unpack_embed_incoming(decoder, metadata)
+    if host_embed_pending is None:
+        incoming, pre_mix = _unpack_embed_incoming(decoder, metadata)
     emit_fused_aux = bool(
         dev.type == "cuda"
         and decoder.mode in ("decode", "verify")
         and isinstance(decoder.window_metadata, AttentionIndices)
     )
     if emit_fused_aux:
+        emit_pre_mix = bool(
+            host_embed_pending is not None
+            and host_embed_pending[2].shape[0] == metadata.positions.numel()
+        )
         indices = decoder.window_metadata(
             metadata,
             emit_image_mask=has_image_mask,
-            emit_pre_mix=False,
+            emit_pre_mix=emit_pre_mix,
         )
     else:
         indices = decoder.window_metadata(metadata)
+
+    if host_embed_pending is not None:
+        embed_tokens, embed_live, host_embed_out = host_embed_pending
+        pre_mix = (
+            indices.pre_mix
+            if (isinstance(indices, AttentionGeometry) and indices.pre_mix is not None)
+            else initial_mix(host_embed_out.shape[0], dev, functional=decoder.glue_pass2)
+        )
+        join_dep = (
+            indices.window_lengths
+            if isinstance(indices, AttentionGeometry)
+            else (raw_history if isinstance(raw_history, torch.Tensor) else pre_mix)
+        )
+        host_rows_task.join(join_dep, [embed_tokens, embed_live], [host_embed_out])
+        if decoder.vision is not None:
+            decoder.vision.inject(metadata, host_embed_out)
+        residual = host_embed_out[:, None, :].expand(-1, 4, -1).contiguous()
+        incoming = (residual,)
 
     staging = decoder.allocate_staging(dev)
     image_mask = (
@@ -3356,6 +3410,7 @@ def _build_verify_or_packed_stages(
             len(mma_pad_specs),
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
+            getattr(decoder, "_host_rows_task", None) is not None,
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
             len(verify_r2_comp_layers),
@@ -3408,6 +3463,7 @@ def _build_verify_or_packed_stages(
             len(mma_pad_specs),
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
+            getattr(decoder, "_host_rows_task", None) is not None,
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
             len(verify_r2_comp_layers),
@@ -3549,6 +3605,7 @@ def _build_verify_or_packed_stages(
         geom_layout.has_image_mask,
         len(mma_pad_specs),
         bool(getattr(decoder, "defer_l15_engram_publish", False)),
+        getattr(decoder, "_host_rows_task", None) is not None,
         bool(getattr(decoder, "concatenated_feedback", False)),
         bool(getattr(decoder, "fused_feedback", False)),
         len(verify_r2_comp_layers),
@@ -4304,6 +4361,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 getattr(decoder.table_requests, "lookahead_inputs", None) is not None,
                 getattr(decoder, "vision", None) is not None,
                 bool(getattr(decoder, "defer_l15_engram_publish", False)),
+                getattr(decoder, "_host_rows_task", None) is not None,
                 bool(getattr(decoder, "concatenated_feedback", False)),
                 bool(getattr(decoder, "fused_feedback", False)),
                 _layer_structural_signature(enc_layers[0], in_mode="single", out_mode=l0_out_mode),
@@ -4490,6 +4548,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             getattr(decoder, "vision", None) is not None,
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
+            getattr(decoder, "_host_rows_task", None) is not None,
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
             _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),

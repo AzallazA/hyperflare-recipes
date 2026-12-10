@@ -30,6 +30,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, ClassVar
 
 # DeepSeek-V4.1 physical byte sizes for host-offload planner accounting.
+EMBED_TOKENS_BYTES = 129_280 * 5120 * 2  # 1,323,827,200 B (~1.233 GiB BF16)
 MARKOV_EMBED_BYTES = 129_280 * 256 * 2  # 66,191,360 B (~63.1 MiB BF16)
 VISION_TOWER_BYTES = 970_506_240  # ~925.5 MiB BF16 (32 ViT blocks + patch + norm + aligner)
 VISION_ARENA_BYTES = 4 * 4096 * 5120 * 2  # 167,772,160 B (160 MiB at max_images=4)
@@ -206,10 +207,16 @@ def compute_row_shard_splits(
 class MemoryPlacementPolicy:
     """Typed memory placement, host-offload, VRAM reclaim, and VMM pool policy."""
 
+    # Host-mapped embedding table (-1.233 GiB/rank) via pure GPU Triton HostRowGather.
+    embed_host: bool = False
+    embed_rows: bool = False
+    host_embed_max_ctas: int = 128
+    shard_host_embed: bool = False
+
     # Host-mapped vision tower with per-block VRAM staging + host image feature arena.
     vision_host: bool = False
     vision_stage: bool = False
-    vision_stage_copy: str = "memcpy"
+    vision_stage_copy: str = "kernel"
     vision_arena_host: bool = False
     shared_vision_slab: bool = False
 
@@ -256,6 +263,12 @@ class MemoryPlacementPolicy:
             raise ValueError(f"vision_stage_copy must be 'memcpy' or 'kernel', got {self.vision_stage_copy!r}")
         if self.markov_stage_rows and not self.markov_embed_host:
             raise ValueError("markov_stage_rows requires markov_embed_host=True")
+        if self.embed_rows and not self.embed_host:
+            raise ValueError("embed_rows requires embed_host=True")
+        if self.shard_host_embed and not self.embed_rows:
+            raise ValueError("shard_host_embed requires embed_rows=True")
+        if self.host_embed_max_ctas <= 0:
+            raise ValueError(f"host_embed_max_ctas must be positive, got {self.host_embed_max_ctas!r}")
         if self.scratch_pool_split not in (0, 8):
             raise ValueError(f"scratch_pool_split must be 0 or 8, got {self.scratch_pool_split!r}")
         if self.indexer_bench_mib <= 0:
@@ -265,6 +278,8 @@ class MemoryPlacementPolicy:
     def host_offload_bytes(self) -> int:
         """Per-rank weight/arena bytes offloaded to mapped host RAM for planner accounting."""
         total = 0
+        if self.embed_host:
+            total += EMBED_TOKENS_BYTES
         if self.markov_embed_host:
             total += MARKOV_EMBED_BYTES
         if self.vision_host or self.vision_stage:
@@ -425,6 +440,7 @@ class DecodeFusionPolicy:
     index_side_stream: bool = False
     dsa_r2_hoist_kva: bool = False
     context_side_stream: bool = False
+    overlap_host_embed: bool = False
     defer_aux_mhc: bool = False
 
     # Sampling, draft-head activation, & verification kernel tuning.
@@ -522,6 +538,7 @@ class DeepSeek41TP3Policy:
     """Unified typed policy governing DeepSeek-V4.1 memory, prefill, and decode behavior."""
 
     _LEGACY_TARGET_WEIGHT_FIELDS: ClassVar[dict[str, Any]] = {
+        "embed_host": False,
         "vision_host": False,
         "zero_rep_attention": False,
         "rep_wob": False,
@@ -594,9 +611,13 @@ class DeepSeek41TP3Policy:
             use_rs = bool(row_shard_prefill and stream_overlap)
 
             memory = MemoryPlacementPolicy(
+                embed_host=True,
+                embed_rows=True,
+                host_embed_max_ctas=128,
+                shard_host_embed=use_rs,
                 vision_host=True,
                 vision_stage=True,
-                vision_stage_copy="memcpy",
+                vision_stage_copy="kernel",
                 vision_arena_host=True,
                 shared_vision_slab=True,
                 markov_embed_host=use_dspark_markov,
@@ -735,6 +756,7 @@ class DeepSeek41TP3Policy:
                 index_side_stream=True,
                 dsa_r2_hoist_kva=True,
                 context_side_stream=use_dspark_markov,
+                overlap_host_embed=True,
                 defer_aux_mhc=True,
                 vocab_fused_summary=use_vp,
                 deferred_vocab_norm=use_vp,
@@ -1106,6 +1128,7 @@ class DeepSeek41TP3Policy:
     def target_weight_fingerprint_fields(self) -> dict[str, Any]:
         """Return TP-invariant target-weight-layout fields for ``--reuse-weights`` & LCM combine checks."""
         return {
+            "embed_host": self.memory.embed_host,
             "vision_host": self.memory.vision_host,
             "zero_rep_attention": self.memory.zero_rep_attention,
             "rep_wob": self.memory.rep_wob,
