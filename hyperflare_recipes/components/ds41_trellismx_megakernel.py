@@ -45,21 +45,39 @@ from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
-from b12x.moe.persistent import (
-    LAYER_HIDDEN as TRELLISMX_LAYER_HIDDEN,
-    LAYER_MAX_ROWS as TRELLISMX_LAYER_MAX_ROWS,
-    TRELLISMX_SUPPORTED_INTERS as TRELLISMX_LAYER_SUPPORTED_INTERS,
-    TRELLISMX_SUPPORTED_OA as TRELLISMX_LAYER_SUPPORTED_OA,
-    TRELLISMX_SUPPORTED_WORLD_SIZES as TRELLISMX_LAYER_SUPPORTED_WORLD_SIZES,
-    compile_trellismx_post_ffn,
-    compile_trellismx_pre_ffn,
-    default_trellismx_oa_for_intermediate,
-    launch_trellismx_post_ffn,
-    launch_trellismx_pre_ffn,
-    pack_peer_ptrs_tensor,
-    resolve_layer_max_rows as resolve_trellismx_layer_max_rows,
-    trellismx_persistent_layer_workspace_nbytes as trellismx_layer_workspace_nbytes,
-)
+try:
+    from b12x.moe.persistent import (
+        LAYER_HIDDEN as TRELLISMX_LAYER_HIDDEN,
+        LAYER_MAX_ROWS as TRELLISMX_LAYER_MAX_ROWS,
+        TRELLISMX_SUPPORTED_INTERS as TRELLISMX_LAYER_SUPPORTED_INTERS,
+        TRELLISMX_SUPPORTED_OA as TRELLISMX_LAYER_SUPPORTED_OA,
+        TRELLISMX_SUPPORTED_WORLD_SIZES as TRELLISMX_LAYER_SUPPORTED_WORLD_SIZES,
+        compile_trellismx_post_ffn,
+        compile_trellismx_pre_ffn,
+        default_trellismx_oa_for_intermediate,
+        launch_trellismx_post_ffn,
+        launch_trellismx_pre_ffn,
+        pack_peer_ptrs_tensor,
+        resolve_layer_max_rows as resolve_trellismx_layer_max_rows,
+        trellismx_persistent_layer_workspace_nbytes as trellismx_layer_workspace_nbytes,
+    )
+
+    _HAS_TRELLISMX_PERSISTENT_LAYER = True
+except ImportError:
+    _HAS_TRELLISMX_PERSISTENT_LAYER = False
+    TRELLISMX_LAYER_HIDDEN = 5120
+    TRELLISMX_LAYER_MAX_ROWS = 96
+    TRELLISMX_LAYER_SUPPORTED_INTERS = ()
+    TRELLISMX_LAYER_SUPPORTED_OA = ()
+    TRELLISMX_LAYER_SUPPORTED_WORLD_SIZES = ()
+    compile_trellismx_post_ffn = None
+    compile_trellismx_pre_ffn = None
+    default_trellismx_oa_for_intermediate = None
+    launch_trellismx_post_ffn = None
+    launch_trellismx_pre_ffn = None
+    pack_peer_ptrs_tensor = None
+    resolve_trellismx_layer_max_rows = None
+    trellismx_layer_workspace_nbytes = None
 
 
 _HANDLES = itertools.count(1)
@@ -69,7 +87,7 @@ _LOGGED_ACTIVATIONS: set[tuple] = set()
 
 def has_trellismx_persistent_layer() -> bool:
     """Return True when ``b12x.moe.persistent`` provides the TrellisMX Pre/Post-FFN persistent megakernels."""
-    return True
+    return _HAS_TRELLISMX_PERSISTENT_LAYER
 
 
 def supported_trellismx_layer_world_sizes() -> tuple[int, ...]:
