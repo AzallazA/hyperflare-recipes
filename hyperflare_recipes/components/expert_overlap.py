@@ -181,7 +181,7 @@ def _run_shared_expert(
                 streamk_workspace=sk_ws,
             )
         elif plans[-1] == 0:
-            project(gate_up, 1, projected)
+            raise ValueError("missing shared-expert activation plan")
         else:
             if activation == "relu2":
                 torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])

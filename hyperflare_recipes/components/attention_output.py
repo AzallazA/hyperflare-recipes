@@ -10,10 +10,10 @@ import torch
 from b12x.gemm import wo_projection
 from b12x.preparation import PreparedCall, plan_from_handle
 
-from hyperflare_recipes.fixtures.resources import candidate_inputs, restore_seed
+from hyperflare_recipes.fixtures.resources import restore_seed
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
-from ignition.preparation.tuning import declare, register_finalizer
+from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 _WO_MICRO_CHUNK_MIN_ROWS = 3072
 
@@ -473,19 +473,34 @@ class PreparedGroupedOutputProjection:
                     owners=(*owners, weights, *prime_owners(workspace, scratch, binding)),
                 )
 
-            benchmark_inputs = candidate_inputs(
-                lambda: _WOBenchmarkInputs(
-                    plan_source,
-                    plan_output,
-                    positions=positions,
-                    cos_sin_cache=cos_sin_cache,
-                    rope_dim=self.rope_dim,
-                ),
-                session=session,
-            )
+            def _acquire_benchmark_inputs():
+                key = (
+                    "wo_projection",
+                    tuple(plan_source.shape),
+                    tuple(plan_source.stride()),
+                    plan_source.dtype,
+                    plan_source.device,
+                    tuple(plan_output.shape),
+                    tuple(plan_output.stride()),
+                    plan_output.dtype,
+                    None if positions is None else positions.dtype,
+                    None if cos_sin_cache is None else (tuple(cos_sin_cache.shape), cos_sin_cache.dtype),
+                    int(self.rope_dim),
+                )
+                return benchmark_resource(
+                    session,
+                    key,
+                    lambda: _WOBenchmarkInputs(
+                        plan_source,
+                        plan_output,
+                        positions=positions,
+                        cos_sin_cache=cos_sin_cache,
+                        rope_dim=self.rope_dim,
+                    ),
+                )
 
             def benchmark(state):
-                inputs = benchmark_inputs()
+                inputs = _acquire_benchmark_inputs()
                 return call(
                     state, inputs.values, inputs.pos, inputs.cs, inputs.out, produce=inputs.produce, owners=(inputs,)
                 )
@@ -517,13 +532,28 @@ class PreparedGroupedOutputProjection:
                     owners=(*owners, weights, *prime_owners(workspace, scratch, binding)),
                 )
 
-            benchmark_inputs = candidate_inputs(
-                lambda: _WOBenchmarkInputs(plain_source, plan_output),
-                session=session,
-            )
+            def _acquire_benchmark_inputs():
+                key = (
+                    "wo_projection",
+                    tuple(plain_source.shape),
+                    tuple(plain_source.stride()),
+                    plain_source.dtype,
+                    plain_source.device,
+                    tuple(plan_output.shape),
+                    tuple(plan_output.stride()),
+                    plan_output.dtype,
+                    None,
+                    None,
+                    0,
+                )
+                return benchmark_resource(
+                    session,
+                    key,
+                    lambda: _WOBenchmarkInputs(plain_source, plan_output),
+                )
 
             def benchmark(state):
-                inputs = benchmark_inputs()
+                inputs = _acquire_benchmark_inputs()
                 return call(state, inputs.values, inputs.out, produce=inputs.produce, owners=(inputs,))
 
             declare(

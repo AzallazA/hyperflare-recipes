@@ -1971,6 +1971,11 @@ class PreparedChunkedAllReduce:
             else:
                 shape, stride, dtype = self.output_layout
                 output = torch.empty_strided((rows, *shape[1:]), stride, dtype=dtype, device=source.device)
+        if live_rows is None and any(
+            getattr(self.parts[idx], "dynamic_live_rows", False)
+            for idx in range(start_part, end_part)
+        ):
+            raise ValueError("PreparedChunkedAllReduce prepared with dynamic live_rows requires live_rows")
         prev = None
         for idx in range(start_part, end_part):
             begin, end = self.bounds[idx]
@@ -1983,8 +1988,6 @@ class PreparedChunkedAllReduce:
             if addend is not None:
                 part_kw["addend"] = addend[lo:hi]
             if getattr(part, "dynamic_live_rows", False):
-                if live_rows is None:
-                    raise ValueError("PreparedChunkedAllReduce prepared with dynamic live_rows requires live_rows")
                 part_rows = end - begin
                 part_live = (
                     live_rows.clamp(0, part_rows).to(torch.int32)

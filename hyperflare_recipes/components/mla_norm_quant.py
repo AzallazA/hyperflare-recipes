@@ -126,7 +126,6 @@ class PreparedMLANormQuant:
         self.write_qbf = bool(write_qbf)
         self.write_scale_rows = bool(write_scale_rows)
         self._split_k_write_scale_rows: dict[int, bool] = {}
-        self._split_k_write_scale_rows_uniform: bool | None = None
         for weight, width in zip(self.weights, (1280, 512), strict=True):
             if (weight.shape != (width,) or weight.dtype not in (torch.bfloat16, torch.float32)
                     or weight.device != projected.device or not weight.is_contiguous()):
@@ -311,8 +310,6 @@ class PreparedMLANormQuant:
             if not hasattr(self, "_split_k_write_scale_rows"):
                 self._split_k_write_scale_rows = {}
             self._split_k_write_scale_rows[id(projection)] = wsr
-            vals = set(self._split_k_write_scale_rows.values())
-            self._split_k_write_scale_rows_uniform = next(iter(vals)) if len(vals) == 1 else None
         return ok
 
     def project_and_normalize(self, projection, source, encoded_bases, *, mma_pads=None,
@@ -321,9 +318,12 @@ class PreparedMLANormQuant:
                               skip_q8=False):
         if swa_cache is None and not write_kv:
             raise ValueError("project_and_normalize requires write_kv=True when swa_cache is None")
-        wsr = getattr(self, "_split_k_write_scale_rows_uniform", None)
-        if wsr is None:
-            wsr = getattr(self, "_split_k_write_scale_rows", {}).get(id(projection), self.write_scale_rows)
+        split_k_wsr = getattr(self, "_split_k_write_scale_rows", None)
+        wsr = (
+            split_k_wsr[id(projection)]
+            if split_k_wsr is not None and id(projection) in split_k_wsr
+            else self.write_scale_rows
+        )
         query, kv, bases = self._allocate_outputs(source.device, mma_pads)
         shape, stride, dtype = projection.output_layout
         projected = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)

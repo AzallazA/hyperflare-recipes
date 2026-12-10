@@ -28,12 +28,19 @@ def supports_inplace_post_pre() -> bool:
     )
 
 
+def _mhc_bound_mxfp8_op():
+    op = getattr(mhc, "bound_mxfp8_op", None)
+    if op is not None:
+        return op
+    return getattr(torch.ops.b12x, "mhc_bound_mxfp8", None)
+
+
 def supports_finalize_mxfp8() -> bool:
     """Return True when the active b12x build exposes fused mHC finalize + MXFP8 quantization."""
     return bool(
         callable(getattr(mhc, "supports_fused_finalize_mxfp8", None))
         and hasattr(mhc, "post_pre_lagged_inplace_mxfp8")
-        and hasattr(torch.ops.b12x, "mhc_bound_mxfp8")
+        and _mhc_bound_mxfp8_op() is not None
     )
 
 
@@ -324,7 +331,7 @@ class PreparedMHC:
                     self.operation, *values, *parameters, **options, binding=binding, state=state
                 ),
                 produce=None if fixture is None else fixture.produce,
-                output=tuple(bind_args.values()),
+                output=(*bind_args.values(), *mxfp8_owners),
                 owners=(*prime_owners(workspace, storage, binding, *mxfp8_owners), fixture),
             )
 
@@ -532,7 +539,10 @@ class PreparedMHC:
             buffers = [partials, normalized, post, comb, output]
             if pre_out is not None:
                 buffers.append(pre_out)
-            torch.ops.b12x.mhc_bound_mxfp8(
+            bound_mxfp8 = _mhc_bound_mxfp8_op()
+            if bound_mxfp8 is None:
+                raise RuntimeError("installed b12x norm.mhc does not expose bound_mxfp8_op")
+            bound_mxfp8(
                 [*inputs, self.weights.fn, self.weights.scale, self.weights.base],
                 buffers,
                 self.weights.norm,

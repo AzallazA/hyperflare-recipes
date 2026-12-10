@@ -190,7 +190,7 @@ def register_dense_gemm_rope(
     lowering = blockscaled.dense_rope_lowering(plan)
     if (
         lowering is None
-        or getattr(lowering, "mma_tiler_mn", None) == (128, 256)
+        or tuple(getattr(lowering, "mma_tiler_mn", ()) or ()) == (128, 256)
         or not should_fuse_dense_rope(int(lowering.m), head_dim=head_dim, rope_dim=rope_dim)
     ):
         if key is not None:
@@ -407,6 +407,8 @@ def run_encoded_projection_rope(
         packed = weight.weight
         w_values = packed.values
         w_scales = mxfp8_scale_mma_storage(packed.scale_mma)
+        if not w_scales.is_contiguous():
+            raise ValueError("dense MXFP8 MMA scales must be contiguous in F8_128x4 layout")
     _mxfp8_encoded_projection_rope(
         values_base,
         mma_base,
@@ -421,37 +423,6 @@ def run_encoded_projection_rope(
         bool(rope_split),
     )
     return output
-
-
-def run_quantized_projection_accum(
-    projection,
-    source: torch.Tensor,
-    residual: torch.Tensor,
-    *,
-    weight=None,
-) -> torch.Tensor:
-    """Run a functional QuantizedProjection and fuse ``+ residual`` into its epilogue when available."""
-    shape, stride, dtype = projection.output_layout
-    output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-    workspace = torch.empty(
-        projection.workspace_nbytes, dtype=torch.uint8, device=source.device
-    )
-    if weight is None:
-        w_values, w_scales = projection.parts[0], projection.parts[1]
-    else:
-        w_values, w_scales = blockscaled.weight_parts(weight)[:2]
-    if blockscaled.run_quantized_dense_residual(
-        projection.plan,
-        source,
-        w_values,
-        w_scales,
-        residual,
-        output,
-        workspace,
-    ):
-        return output
-    partial = projection(source, weight=weight)
-    return residual + partial
 
 
 def _can_fuse_residual(residual: torch.Tensor, output: torch.Tensor) -> bool:
@@ -982,8 +953,12 @@ class PreparedFusedSwiGLUDown:
 
         def _finalize_preparation() -> None:
             decl_refs[:] = [None, None, None, None]
-            total_req = int(self.plan.memory_requirements().scratch_nbytes)
-            self.streamk_nbytes = max(total_req - bases_nbytes, 0)
+            prepared_state = getattr(getattr(self.plan, "_prepared", None), "state", None)
+            if prepared_state is not None:
+                self.streamk_nbytes = _sk_bytes_for(prepared_state)
+            else:
+                total_req = int(self.plan.memory_requirements().scratch_nbytes)
+                self.streamk_nbytes = max(total_req - bases_nbytes, 0)
             if self.output is None:
                 self.encoded_bases = None
                 self.streamk_workspace = None
@@ -1052,6 +1027,8 @@ class PreparedFusedSwiGLUDown:
         else:
             values, scale_rows, scale_mma = self.encoded_bases
             sk_ws = self.streamk_workspace
+        # Fused residual epilogue is only supported on the non-Stream-K kernel; when Stream-K
+        # is active (sk_ws is not None), run the Stream-K op and apply the residual add explicitly.
         if (
             residual is not None
             and self.supports_residual

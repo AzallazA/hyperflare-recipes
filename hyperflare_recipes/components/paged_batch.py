@@ -327,7 +327,7 @@ def pack_engram_metadata(
     *,
     token_capacity: int,
     capacity: int,
-    fuse_decode_prologue: bool = True,
+    fuse_decode_prologue: bool = False,
 ):
     """Build lightweight Engram metadata (token_ids, query_start_loc, state_rows, starts, lengths, live_counts)."""
     rows, cand_width = candidates.shape
@@ -617,7 +617,7 @@ class Metadata:
         rotary_offset=None,
         steering_scales=None,
         page_row_indices=None,
-        fuse_decode_prologue: bool = True,
+        fuse_decode_prologue: bool = False,
     ):
         """Return packed metadata with forward-local destinations."""
         rows, width = tokens.shape
@@ -864,7 +864,7 @@ class Metadata:
 class PreparedBatch:
     _has_steering: bool = False
     functional_validation: bool = False
-    fuse_decode_prologue: bool = True
+    fuse_decode_prologue: bool = False
 
     def __init__(
         self,
@@ -882,7 +882,7 @@ class PreparedBatch:
         page_tokens=PAGE_TOKENS,
         buffers=None,
         functional_validation: bool = False,
-        fuse_decode_prologue: bool = True,
+        fuse_decode_prologue: bool = False,
     ):
         self.inputs, self.requests, self.metadata, self.shard = inputs, requests, metadata, shard
         self.rows, self.tokens, self.mode = metadata.starts.numel(), metadata.token_ids.numel(), mode
@@ -1033,7 +1033,7 @@ class PreparedBatch:
             raise ValueError("dynamic prepared batch requires runtime inputs")
         r, t = self.requests, self.token_state
         device = r.generation.device
-        fuse_pro = bool(getattr(self, "fuse_decode_prologue", True))
+        fuse_pro = bool(getattr(self, "fuse_decode_prologue", False))
         can_fuse_status = bool(
             fuse_pro
             and device.type == "cuda"

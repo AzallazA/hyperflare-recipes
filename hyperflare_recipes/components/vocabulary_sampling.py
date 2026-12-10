@@ -2416,7 +2416,7 @@ class PreparedVocabularySoftmax:
         active_steps=None,
         score_block: int = DEFAULT_VERIFY_SCORE_BLOCK,
         markov_batched_opt: int = DEFAULT_MARKOV_BATCHED_OPT,
-        fused_summary: bool = True,
+        fused_summary: bool = False,
     ):
         sample = tokens is not None
         has_indices = sample_indices is not None

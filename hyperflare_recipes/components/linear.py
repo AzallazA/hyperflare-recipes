@@ -475,9 +475,6 @@ class QuantizedProjection:
         self.preparation_arena = workspace if isinstance(workspace, ScratchArena) else None
         self.encoded = self.quantizer_plan = None
         self.encoded_layout = None
-        from . import dense_epilogues
-
-        self._dense_residual_supported = bool(dense_epilogues.supports_dense_residual_epilogue())
         self.mxfp8_min_amax = mxfp8_min_amax
         self.strided_a = bool(strided_a)
         self.sm103 = sm103_projection.is_sm103(source.device)
@@ -519,6 +516,8 @@ class QuantizedProjection:
                                       allocate("scale_rows", row_shape, torch.uint8),
                                       allocate("scale_mma", mma_shape, torch.uint8))
                 self.encoded = mxfp8.dense_rows_from_bases(*self.encoded_bases)
+                # When skip_scale_rows is True, encoded.scale_rows stays zero-filled: rows >= 128
+                # MXFP8 dense GEMMs consume scale_mma exclusively and never read scale_rows.
                 quant_extra = {"write_scale_rows": False} if skip_scale_rows else {}
                 self.quantizer_plan = mxfp8.plan(mxfp8.query_from_call(
                     source, self.encoded.values, self.encoded.scale_rows, self.encoded.scale_mma,
@@ -691,30 +690,7 @@ class QuantizedProjection:
             self.parts = None
 
     def __call__(self, source: torch.Tensor, output: torch.Tensor | None = None,
-                 *, encoded_bases=None, prequantized: bool = False, weight=None,
-                 residual: torch.Tensor | None = None) -> torch.Tensor:
-        if residual is not None:
-            if (
-                output is None
-                and self.output is None
-                and not self.sm103
-                and getattr(self, "_dense_residual_supported", False)
-                and encoded_bases is None
-                and self.encoded is None
-                and self.encoded_layout is None
-                and self.bias is None
-                and self.activation_scale is None
-                and self.workspace_nbytes is not None
-                and residual.is_contiguous()
-                and tuple(residual.shape) == self.output_layout[0]
-                and residual.dtype == self.output_layout[2]
-                and residual.device == source.device
-            ):
-                from . import dense_epilogues
-
-                return dense_epilogues.run_quantized_projection_accum(
-                    self, source, residual, weight=weight
-                )
+                 *, encoded_bases=None, prequantized: bool = False, weight=None) -> torch.Tensor:
         if self.output is None:
             if self.workspace_nbytes is None:
                 raise RuntimeError("functional projection requires preparation before execution")
@@ -731,13 +707,10 @@ class QuantizedProjection:
                 and output.device.type != "meta" and self.bias.device.type != "meta"
                 and blockscaled.overlap(output, self.bias)):
             raise ValueError("projection output must not overlap bias")
-        result = self.run_into(
+        return self.run_into(
             source, output, workspace, encoded_bases=encoded_bases,
             prequantized=prequantized, weight=weight,
         )
-        if residual is not None:
-            return residual + result
-        return result
 
     def allocate(self, device):
         """Return a functional call's invocation-local buffers: ``(output, workspace, bases)``."""

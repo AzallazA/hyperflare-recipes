@@ -323,7 +323,7 @@ class PreparedPackedSpeculativeRound:
         self.fuse_decode_prologue = (
             bool(fuse_decode_prologue)
             if fuse_decode_prologue is not None
-            else (bool(decode_pol.fuse_decode_prologue) if decode_pol is not None else device.type == "cuda")
+            else (bool(decode_pol.fuse_decode_prologue) if decode_pol is not None else False)
         )
         self.early_engram_publish = (
             bool(early_engram_publish)

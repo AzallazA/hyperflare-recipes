@@ -106,10 +106,17 @@ class Task:
         _join(dependency, list(inputs), list(outputs), self.handle)
         return outputs
 
-    def wait_on(self, target_stream_handle: int, dependency, outputs):
-        """Traced: ``target_stream_handle`` waits for this task's completion event without stalling main stream."""
+    def wait_on(self, target_stream_handle: int, dependency, outputs, *, retire: bool = False):
+        """Traced: ``target_stream_handle`` waits for this task's completion event without stalling main stream.
+
+        By default (``retire=False``), this is a mid-flight cross-stream wait that must be followed by
+        a trailing :meth:`join` to retire the in-flight event. Pass ``retire=True`` for a terminal
+        handoff when no trailing ``join`` will follow.
+        """
+        if type(target_stream_handle) is not int or target_stream_handle < 0:
+            raise ValueError(f"side-stream wait_on requires a non-negative integer stream handle, got {target_stream_handle!r}")
         _check_disjoint(dependency, (), outputs, check_storage=not torch.compiler.is_compiling())
-        _wait_on(dependency, list(outputs), self.handle, target_stream_handle)
+        _wait_on(dependency, list(outputs), self.handle, target_stream_handle, bool(retire))
         return outputs
 
 
@@ -147,9 +154,9 @@ def _tensor_byte_span(tensor: torch.Tensor) -> tuple[object, object, object] | N
                 else:
                     lo_elem = lo_elem + delta
         elif statically_known_true(dim >= 0) and statically_known_true(stride >= 0):
-            hi_elem = hi_elem + (dim - 1) * stride
+            hi_elem = hi_elem + torch.sym_max(dim - 1, 0) * stride
         elif statically_known_true(dim >= 0) and statically_known_true(stride < 0):
-            lo_elem = lo_elem + (dim - 1) * stride
+            lo_elem = lo_elem + torch.sym_max(dim - 1, 0) * stride
         else:
             nbytes = storage.nbytes()
             hi_bytes = 1 if statically_known_true(nbytes <= 0) else nbytes
@@ -243,15 +250,28 @@ def _fake_join(dependency, inputs, outputs, handle):
 
 
 @torch.library.custom_op("flare::side_stream_wait_on", mutates_args=("outputs",))
-def _wait_on(dependency: torch.Tensor, outputs: list[torch.Tensor], handle: int, target_stream: int) -> None:
-    event = _EVENTS.get(handle)
+def _wait_on(
+    dependency: torch.Tensor,
+    outputs: list[torch.Tensor],
+    handle: int,
+    target_stream: int,
+    retire: bool = False,
+) -> None:
+    if target_stream < 0:
+        raise ValueError(f"side-stream wait_on requires a non-negative stream handle, got {target_stream}")
+    event = _EVENTS.pop(handle, None) if retire else _EVENTS.get(handle)
     if event is None:
         raise RuntimeError("side-stream wait_on without a preceding launch of the same task")
     _record("wait_on", handle)
-    if target_stream != 0 and dependency.is_cuda:
-        torch.cuda.ExternalStream(target_stream, device=dependency.device).wait_event(event)
+    if dependency.is_cuda:
+        if target_stream == 0:
+            torch.cuda.default_stream(dependency.device).wait_event(event)
+        else:
+            torch.cuda.ExternalStream(target_stream, device=dependency.device).wait_event(event)
 
 
 @_wait_on.register_fake
-def _fake_wait_on(dependency, outputs, handle, target_stream):
+def _fake_wait_on(dependency, outputs, handle, target_stream, retire=False):
+    if isinstance(target_stream, int) and target_stream < 0:
+        raise ValueError(f"side-stream wait_on requires a non-negative stream handle, got {target_stream}")
     _check_disjoint(dependency, (), outputs, check_storage=True)

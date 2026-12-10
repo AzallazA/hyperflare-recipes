@@ -148,17 +148,6 @@ def _b12x_moe_op_supports_preinit(op) -> bool:
     )
 
 
-def _b12x_dynamic_supports_strided_a() -> bool:
-    flag = getattr(fused_moe, "MOE_DYNAMIC_SUPPORTS_STRIDED_A", None)
-    if flag is not None:
-        return bool(flag)
-    try:
-        from b12x.moe.fused_moe._impl import _DynamicMoELaunch
-    except ImportError:
-        return False
-    return "a_row_stride_bytes" in inspect.signature(_DynamicMoELaunch.__call__).parameters
-
-
 def _is_trellismx_p8_experts(experts) -> bool:
     """Return True when ``experts`` is a resident TrellisMX P8 bundle."""
     if experts is None:
@@ -510,7 +499,7 @@ class PreparedRoutedExperts:
                  workspace: ScratchArena | torch.Tensor | None = None, router_plan=None,
                  a4_prefill=False, a4_prefill_terms: int | None = None, routing=None, router=None,
                  route_output=None, activation_mode=None, a_scales=None, reserve_sms: int = 0,
-                 skip_zero_scatter: bool = False, async_csf_decode: bool = True,
+                 skip_zero_scatter: bool = False, async_csf_decode: bool = False,
                  moe_asym_csf: bool = False):
         from b12x.moe.fused_moe import (
             materialize_scale_templates, prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out,
@@ -540,11 +529,19 @@ class PreparedRoutedExperts:
         self._async_csf_enabled = bool(async_csf_decode)
         self._moe_asym_csf_enabled = bool(moe_asym_csf)
         self.supports_preinit_scatter = False
-        self.supports_strided_a = False
         self.supports_w1_scale_reuse = False
         self.supports_async_csf_decode = False
         self.async_csf_reuses_across_halves = False
         self._async_csf_op = None
+        if (
+            self._async_csf_enabled
+            and experts.has_csf_blocks
+            and routing is None
+            and not self._op_accepts_skip_w1_csf
+        ):
+            raise RuntimeError(
+                "async_csf_decode=True requires b12x fused_moe skip_w1_csf_decode support (flashinfer#346)"
+            )
 
         materialize_scale_templates(experts)
         # b12x owns the final weight/scale planes after repacking. Classify those
@@ -712,7 +709,6 @@ class PreparedRoutedExperts:
             and bool(supports_prequant_a4(self.plan, tokens))
         )
         self.supports_preinit_scatter = False
-        self.supports_strided_a = False
         decodes_all_experts = tokens * int(getattr(self, "top_k", 0)) >= 16 * int(self.num_experts)
         plan_uses_asym_p2 = False
         if (
@@ -740,8 +736,25 @@ class PreparedRoutedExperts:
             or getattr(fused_moe, "MOE_SUPPORTS_SPLIT_SKIP_W1_CSF", False)
         )
         decoder_obj = getattr(getattr(self.experts, "_impl", self.experts), "nvfp4_csf", None)
+        async_csf_requested = bool(getattr(self, "_async_csf_enabled", False))
+        if (
+            async_csf_requested
+            and self.experts.has_csf_blocks
+            and len(self.scale_layouts) >= 1
+            and not self.integrated_routing
+            and decodes_all_experts
+            and (
+                not getattr(self, "_op_accepts_skip_w1_csf", False)
+                or not b12x_allows_skip_w1
+                or decoder_obj is None
+                or not callable(getattr(decoder_obj, "decode_all", None))
+            )
+        ):
+            raise RuntimeError(
+                "async_csf_decode=True requires b12x fused_moe skip_w1_csf_decode and split CSF decode support (flashinfer#346)"
+            )
         self.supports_async_csf_decode = bool(
-            getattr(self, "_async_csf_enabled", True)
+            async_csf_requested
             and self.experts.has_csf_blocks
             and decoder_obj is not None
             and callable(getattr(decoder_obj, "decode_all", None))
@@ -772,15 +785,14 @@ class PreparedRoutedExperts:
                 is_split_materialized = False
                 if is_dynamic:
                     split_check = getattr(fused_moe, "plan_uses_split_materialized_dynamic", None)
-                    if split_check is None:
-                        try:
-                            from b12x.moe.fused_moe._preparation import (
-                                _plan_uses_split_materialized_dynamic as split_check,
-                            )
-                        except ImportError:
-                            split_check = None
                     if split_check is not None:
                         is_split_materialized = bool(split_check(launch_plan, caps))
+                    else:
+                        is_split_materialized = any(
+                            getattr(getattr(launcher, "kernel", None), "split_phase_launch", 0) == 2
+                            and getattr(getattr(launcher, "kernel", None), "skip_zero_scatter", False)
+                            for launcher in getattr(variant, "launchers", ())
+                        )
                 if (
                     getattr(self, "_capacity_skip_zero_scatter", False)
                     and not self.grouped_output
@@ -789,11 +801,6 @@ class PreparedRoutedExperts:
                     and getattr(caps, "output_layout", "token") == "token"
                 ):
                     self.supports_preinit_scatter = True
-                self.supports_strided_a = bool(
-                    self.prequantized_input
-                    and is_split_materialized
-                    and _b12x_dynamic_supports_strided_a()
-                )
             elif (
                 getattr(self, "_is_trellismx_p8", False)
                 and getattr(self, "_capacity_skip_zero_scatter", False)

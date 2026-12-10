@@ -128,6 +128,78 @@ def test_side_streams_view_aliasing_and_overlapping_launch_rejection(monkeypatch
 
         with pytest.raises(Exception, match="alias|overlap|operand"):
             torch.compile(_compiled_wait_on_overlap, fullgraph=True, dynamic=False, backend="aot_eager")(x)
+
+        # wait_on(retire=False) keeps the event live for trailing join (preventing relaunch until join).
+        launch_impl(anchor, [x], [y], handle, 1234)
+        wait_on_impl = side_streams._wait_on._init_fn
+        wait_on_impl(anchor, [y], handle, 4321, False)
+        assert handle in side_streams._EVENTS
+        with pytest.raises(RuntimeError, match="still in flight"):
+            launch_impl(anchor, [x], [y], handle, 1234)
+        join_impl(anchor, [x], [y], handle)
+        assert handle not in side_streams._EVENTS
+
+        # wait_on(retire=True) retires the event for terminal handoff so subsequent launch succeeds cleanly.
+        launch_impl(anchor, [x], [y], handle, 1234)
+        wait_on_impl(anchor, [y], handle, 4321, True)
+        assert handle not in side_streams._EVENTS
+        with pytest.raises(RuntimeError, match="without a preceding launch"):
+            join_impl(anchor, [x], [y], handle)
+        launch_impl(anchor, [x], [y], handle, 1234)
+        join_impl(anchor, [x], [y], handle)
+
+        # target_stream == 0 on a CUDA dependency must synchronize default_stream (never silently skipped),
+        # and negative target_stream handles must fail fast (eager and under fullgraph compile).
+        waited: list[tuple[str, int, object]] = []
+
+        class _RecordingStream:
+            def __init__(self, kind: str, stream_id: int):
+                self.kind = kind
+                self.stream_id = stream_id
+
+            def wait_event(self, ev):
+                waited.append((self.kind, self.stream_id, ev))
+
+        monkeypatch.setattr(torch.cuda, "default_stream", lambda device=None: _RecordingStream("default", 0))
+        monkeypatch.setattr(torch.cuda, "ExternalStream", lambda s, device=None: _RecordingStream("external", s))
+
+        cuda_dep = SimpleNamespace(is_cuda=True, device=torch.device("cpu"))
+        ev0 = _FakeEvent()
+        side_streams._EVENTS[handle] = ev0
+        wait_on_impl(cuda_dep, [y], handle, 0, True)
+        assert waited == [("default", 0, ev0)]
+        assert handle not in side_streams._EVENTS
+
+        ev1 = _FakeEvent()
+        side_streams._EVENTS[handle] = ev1
+        wait_on_impl(cuda_dep, [y], handle, 777, True)
+        assert waited[-1] == ("external", 777, ev1)
+
+        with pytest.raises(ValueError, match="non-negative"):
+            task.wait_on(-1, anchor, (y,))
+        with pytest.raises(ValueError, match="non-negative"):
+            wait_on_impl(anchor, [y], handle, -1, False)
+        with pytest.raises(ValueError, match="non-negative"):
+            side_streams._fake_wait_on(anchor, [y], handle, -1, False)
     finally:
         side_streams._EVENTS.pop(handle, None)
         side_streams._TASKS.pop(handle, None)
+
+
+def test_side_streams_symbolic_zero_dim_byte_span_never_inverts():
+    """Symbolic dim >= 0 that may be 0 must clamp (dim - 1) at 0 instead of shrinking hi < lo."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv, statically_known_true
+    from hyperflare_recipes.components import side_streams
+
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        n = shape_env.create_unbacked_symint()
+        torch._check(n >= 0)
+        buf = torch.empty((n, 4), dtype=torch.float32)
+        span = side_streams._tensor_byte_span(buf)
+        assert span is not None
+        _, lo, hi = span
+        assert not statically_known_true(hi < lo)
+        # Overlapping view on the same symbolic buffer is still conservatively flagged as overlapping.
+        assert side_streams._spans_may_overlap(lo, hi, lo, hi)

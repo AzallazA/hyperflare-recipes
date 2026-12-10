@@ -28,7 +28,6 @@ from ignition.preparation.tuning import declare, register_finalizer
 _DSA_MERGE_STATE_LOCK = threading.Lock()
 _PERSISTENT_DSA_MERGE_STATE: WeakKeyDictionary = WeakKeyDictionary()
 _FALLBACK_DSA_MERGE_STATE: dict[tuple[str, int | None], torch.Tensor] = {}
-_PLAN_MERGE_STATES: dict[int, torch.Tensor] = {}
 _SESSION_INDEXERS: WeakKeyDictionary = WeakKeyDictionary()
 _STORAGE_INDEXERS: WeakKeyDictionary = WeakKeyDictionary()
 
@@ -540,8 +539,6 @@ def _select(
     query_start_loc: torch.Tensor | None = None,
     merge_state: torch.Tensor | None = None,
 ) -> None:
-    if merge_state is None:
-        merge_state = _PLAN_MERGE_STATES.get(handle)
     binding = _bind_mxfp4_plan(
         plan_from_handle(handle),
         scratch=scratch,
@@ -810,8 +807,6 @@ class PreparedMXFP4Indexer:
                 continue
             session_max = max(session_max, _state_needs_persistent_merge_state(other_state))
         self.merge_state = shared_dsa_merge_state(self._device, min_elements=session_max)
-        _PLAN_MERGE_STATES[self.plan.handle] = self.merge_state
-        weakref.finalize(self.plan, _PLAN_MERGE_STATES.pop, self.plan.handle, None)
         return self.merge_state
 
     def rebind(self):

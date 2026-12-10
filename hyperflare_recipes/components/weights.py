@@ -759,13 +759,6 @@ def _release_unused_contexts(device):
             driver.cuDevicePrimaryCtxReset_v2(handle)
 
 
-def _park_on_host(host_allocator, name, tensor):
-    """Copy a loaded device tensor into device-visible mapped host memory."""
-    region = host_allocator(name, tuple(tensor.shape), tensor.dtype).device_view
-    region.copy_(tensor)
-    return region
-
-
 class DirectWeightLoader:
     """Own b12x tensor views until direct transfers finish.
 

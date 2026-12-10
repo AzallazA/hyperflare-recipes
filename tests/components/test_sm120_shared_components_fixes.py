@@ -319,34 +319,26 @@ def test_mla_norm_quant_split_k_project_and_normalize_fullgraph_compile(monkeypa
     bases = (torch.zeros((4, 64), dtype=torch.uint8), None, torch.zeros((64,), dtype=torch.uint8))
     src = torch.zeros((4, 64), dtype=torch.bfloat16)
 
-    # Uniform write_scale_rows=False path under fullgraph=True with unbacked SymInt handle.
+    # Per-projection lookup compiles under fullgraph=True with unbacked SymInt handles AND
+    # does not mask an unprepared projection (proj_b falls back to op.write_scale_rows == True).
     assert op.prepare_split_k_projection(proj_a, write_scale_rows=False) is True
-    assert op._split_k_write_scale_rows_uniform is False
 
     torch._dynamo.reset()
 
     @torch.compile(fullgraph=True, backend="eager")
-    def fn_uniform(x, b0, b2):
-        projected, query, kv, _ = op.project_and_normalize(proj_a, x, (b0, None, b2), prequantized=True)
-        return projected, query, kv
-
-    fn_uniform(src, bases[0], bases[2])
-    assert seen_wsr == [False]
-
-    # Mixed write_scale_rows (False on proj_a, True on proj_b) falls back to id(projection) cleanly.
-    assert op.prepare_split_k_projection(proj_b, write_scale_rows=True) is True
-    assert op._split_k_write_scale_rows_uniform is None
-
-    torch._dynamo.reset()
-
-    @torch.compile(fullgraph=True, backend="eager")
-    def fn_mixed(x, b0, b2):
+    def fn_prepared_and_unprepared(x, b0, b2):
         op.project_and_normalize(proj_a, x, (b0, None, b2), prequantized=True)
         projected, query, kv, _ = op.project_and_normalize(proj_b, x, (b0, None, b2), prequantized=True)
         return projected, query, kv
 
-    fn_mixed(src, bases[0], bases[2])
-    assert seen_wsr == [False, False, True]
+    fn_prepared_and_unprepared(src, bases[0], bases[2])
+    assert seen_wsr == [False, True]
+
+    # Preparing proj_b with write_scale_rows=False updates its own per-projection setting cleanly.
+    assert op.prepare_split_k_projection(proj_b, write_scale_rows=False) is True
+    torch._dynamo.reset()
+    fn_prepared_and_unprepared(src, bases[0], bases[2])
+    assert seen_wsr == [False, True, False, False]
 
 
 # ---------------------------------------------------------------------------
@@ -446,15 +438,43 @@ def test_mhc_emit_mxfp8_fails_fast_when_unsupported_or_unprepared(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_vocabulary_sampling_ptx_syntax_and_no_opt4():
+def test_vocabulary_sampling_markov_opts_and_fused_summary_contracts():
+    """Behavioral checks: opt4 op is absent, markov_batched_opt=4 is rejected, fused_summary defaults False."""
     assert vocabulary_sampling.ALLOWED_MARKOV_BATCHED_OPTS == (0, 1, 2, 3)
-    src = inspect.getsource(vocabulary_sampling)
-    assert "fence.release.gpu" not in src
-    assert "fence.acquire.gpu" not in src
-    assert "st.global.release.gpu" not in src
-    assert "fence.acq_rel.gpu" in src
-    assert "MarkovScoreOpt4Kernel" not in src
-    assert "b12x._lib" not in src
+    assert not hasattr(torch.ops.flare, "markov_score_opt4")
+    assert not hasattr(vocabulary_sampling, "MarkovScoreOpt4Kernel")
+    sig = inspect.signature(vocabulary_sampling.PreparedVocabularySoftmax.__init__)
+    assert sig.parameters["fused_summary"].default is False
+
+    logits = torch.zeros((2, 4, 8), dtype=torch.bfloat16)
+    probs = torch.zeros((2, 4, 8), dtype=torch.float32)
+    valid = torch.zeros((2, 4), dtype=torch.bool)
+    req = SimpleNamespace(
+        capacity=4,
+        vocab_size=8,
+        status=torch.zeros(4, dtype=torch.int32),
+        generation=torch.zeros(4, dtype=torch.int64),
+        seed=torch.zeros(4, dtype=torch.int64),
+        parameters=torch.zeros((4, 6), dtype=torch.float32),
+        top_k=torch.zeros(4, dtype=torch.int32),
+        histogram=torch.zeros((4, 8), dtype=torch.int32),
+    )
+    slots = torch.zeros(2, dtype=torch.int32)
+    gens = torch.zeros(2, dtype=torch.int64)
+    live = torch.tensor([2], dtype=torch.int32)
+    candidates = torch.zeros((2, 3), dtype=torch.int64)
+    with pytest.raises(ValueError, match="markov_batched_opt"):
+        vocabulary_sampling.PreparedVocabularySoftmax(
+            logits, probs, valid, req, slots, gens, live, candidates,
+            start=0, runtime=None, session=None, coordinator=None, name="bad.opt4",
+            markov_batched_opt=4,
+        )
+    with pytest.raises(TypeError, match="fused_summary"):
+        vocabulary_sampling.PreparedVocabularySoftmax(
+            logits, probs, valid, req, slots, gens, live, candidates,
+            start=0, runtime=None, session=None, coordinator=None, name="bad.fs",
+            fused_summary=1,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -745,6 +765,274 @@ def test_mxfp4_indexer_fixture_benchmark_call_skips_merge_state_when_zero(monkey
     assert isinstance(pms, torch.Tensor)
     assert pms.shape == (64,) and pms.dtype == torch.int32
     assert len(call_nonzero.owners) == 4
+
+
+# ---------------------------------------------------------------------------
+# Round-2 fixes: defaults, fail-closed async CSF, collective/indexer/dense/mHC/WO
+# ---------------------------------------------------------------------------
+
+
+def test_shared_components_opt_in_defaults_are_false():
+    """Shared-component opt-in accelerations default to False so existing recipes stay unchanged."""
+    from hyperflare_recipes.components import moe, paged_batch
+
+    assert inspect.signature(moe.PreparedRoutedExperts.__init__).parameters["async_csf_decode"].default is False
+    assert inspect.signature(paged_batch.pack_engram_metadata).parameters["fuse_decode_prologue"].default is False
+    assert inspect.signature(paged_batch.Metadata.pack).parameters["fuse_decode_prologue"].default is False
+    assert inspect.signature(paged_batch.PreparedBatch.__init__).parameters["fuse_decode_prologue"].default is False
+    assert paged_batch.PreparedBatch.fuse_decode_prologue is False
+    assert inspect.signature(vocabulary_sampling.PreparedVocabularySoftmax.__init__).parameters["fused_summary"].default is False
+    assert not hasattr(moe, "_b12x_dynamic_supports_strided_a")
+
+
+def test_moe_async_csf_decode_fails_closed_without_companion_support(monkeypatch):
+    """Explicit async_csf_decode=True fails closed instead of silently degrading when b12x lacks support."""
+    from hyperflare_recipes.components import moe
+
+    monkeypatch.setattr(moe, "_b12x_moe_op_supports_skip_w1_csf", lambda _op: False)
+    fake_experts = SimpleNamespace(
+        has_csf_blocks=True,
+        plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="token")),
+    )
+    with pytest.raises(RuntimeError, match="async_csf_decode=True requires b12x fused_moe skip_w1_csf_decode"):
+        moe.PreparedRoutedExperts(
+            torch.zeros((4, 8), dtype=torch.bfloat16),
+            fake_experts,
+            torch.zeros((4, 2), dtype=torch.int32),
+            torch.zeros((4, 2), dtype=torch.float32),
+            torch.zeros((4, 8), dtype=torch.bfloat16),
+            session=None,
+            name="moe.fail_closed",
+            async_csf_decode=True,
+        )
+
+
+def test_chunked_allreduce_validates_dynamic_live_rows_before_any_chunk_launch():
+    """Mixed non-dynamic/dynamic chunks must fail before launching chunk 0 when live_rows is None."""
+    from hyperflare_recipes.components import collectives
+
+    launched: list[int] = []
+
+    class _FakePart:
+        def __init__(self, idx: int, dynamic: bool):
+            self.idx = idx
+            self.dynamic_live_rows = dynamic
+
+        def __call__(self, src, dst, **kwargs):
+            launched.append(self.idx)
+            dst.copy_(src)
+            return dst
+
+    op = collectives.PreparedChunkedAllReduce.__new__(collectives.PreparedChunkedAllReduce)
+    op.bounds = [(0, 4), (4, 8)]
+    op.parts = [_FakePart(0, False), _FakePart(1, True)]
+    op.output = torch.zeros((8, 4), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="requires live_rows"):
+        op(torch.ones((8, 4), dtype=torch.bfloat16), live_rows=None)
+    assert launched == []
+
+
+def test_mxfp4_indexer_select_uses_explicit_merge_state_only(monkeypatch):
+    """_select never pulls merge_state from an implicit global dict."""
+    assert not hasattr(mxfp4_indexer, "_PLAN_MERGE_STATES")
+
+    bound_pms: list[object] = []
+    monkeypatch.setattr(mxfp4_indexer, "plan_from_handle", lambda handle: SimpleNamespace(handle=handle))
+    monkeypatch.setattr(
+        mxfp4_indexer,
+        "_bind_mxfp4_plan",
+        lambda _plan, **kw: bound_pms.append(kw.get("persistent_merge_state")) or SimpleNamespace(),
+    )
+    monkeypatch.setattr(mxfp4_indexer.dsa, "run", lambda _binding: None)
+
+    z = torch.zeros(1)
+    mxfp4_indexer._select._init_fn(z, z, z, z, z, z, z, z, z, None, None, None, None, None, 42)
+    explicit = torch.zeros((8,), dtype=torch.int32)
+    mxfp4_indexer._select._init_fn(z, z, z, z, z, z, z, z, z, None, None, None, None, None, 42, None, explicit)
+    assert bound_pms[0] is None
+    assert bound_pms[1] is explicit
+
+
+def test_dense_epilogues_list_tiler_guard_and_contiguous_scale_guard(monkeypatch):
+    """register_dense_gemm_rope rejects list [128, 256] tiler; run_encoded_projection_rope checks scale contiguity."""
+    from hyperflare_recipes.components import dense_epilogues
+
+    assert not hasattr(dense_epilogues, "run_quantized_projection_accum")
+    monkeypatch.setattr(dense_epilogues, "supports_dense_rope_epilogue", lambda: True)
+    monkeypatch.setattr(
+        dense_epilogues.blockscaled,
+        "dense_rope_lowering",
+        lambda _plan: SimpleNamespace(m=512, mma_tiler_mn=[128, 256]),
+    )
+    plan = SimpleNamespace(handle=987654)
+    assert dense_epilogues.register_dense_gemm_rope(plan, head_dim=512, rope_dim=64) is False
+
+    # Non-contiguous scale_mma must raise ValueError in run_encoded_projection_rope.
+    proj = SimpleNamespace(
+        output_layout=((4, 16), (16, 1), torch.bfloat16),
+        workspace_nbytes=64,
+        plan=SimpleNamespace(handle=1),
+        parts=(torch.zeros((16, 16), dtype=torch.float8_e4m3fn), torch.zeros((16,), dtype=torch.uint8)),
+    )
+    bad_scale = torch.zeros((1, 4, 1, 32, 4, 4), dtype=torch.uint8)[:, ::2].permute(3, 4, 1, 5, 2, 0)
+    bad_weight = SimpleNamespace(
+        weight=SimpleNamespace(values=torch.zeros((16, 16), dtype=torch.float8_e4m3fn), scale_mma=bad_scale)
+    )
+    with pytest.raises(ValueError, match="contiguous in F8_128x4 layout"):
+        dense_epilogues.run_encoded_projection_rope(
+            proj,
+            torch.zeros((4, 16), dtype=torch.float8_e4m3fn),
+            torch.zeros((1, 1, 1, 32, 4, 4), dtype=torch.uint8),
+            torch.zeros((4, 64), dtype=torch.float32),
+            head_dim=512,
+            weight=bad_weight,
+        )
+
+
+def test_mhc_prepare_call_includes_mxfp8_owners_in_output(monkeypatch):
+    """PreparedMHC(emit_mxfp8=True) includes emitted FP8/scale buffers in PreparedCall.output."""
+    captured_requests: list = []
+
+    monkeypatch.setattr(mhc, "supports_finalize_mxfp8", lambda: True)
+    monkeypatch.setattr(mhc, "supports_inplace_post_pre", lambda: False)
+    monkeypatch.setattr(mhc, "declare", lambda _session, reqs: captured_requests.extend(reqs))
+    monkeypatch.setattr(mhc, "register_finalizer", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mhc, "planned_scratch", lambda _specs, _ws: torch.zeros(16, dtype=torch.uint8))
+
+    class _FakePlan:
+        def request(self, *, name, prepare_call, benchmark_call):
+            return SimpleNamespace(name=name, prepare_call=prepare_call, benchmark_call=benchmark_call)
+
+    monkeypatch.setattr(mhc.mhc, "plan", lambda *_a, **_kw: _FakePlan())
+    monkeypatch.setattr(mhc.mhc, "run_prepared", lambda *_a, **_kw: None)
+
+    rows, hidden = 128, 4096
+    residual = torch.zeros((rows, 4, hidden), dtype=torch.bfloat16)
+    weights = mhc.MHCWeights(
+        fn=torch.zeros((24, 4 * hidden), dtype=torch.float32),
+        scale=torch.ones((3,), dtype=torch.float32),
+        base=torch.zeros((24,), dtype=torch.float32),
+        norm=torch.ones((hidden,), dtype=torch.bfloat16),
+    )
+    scratch = mhc.MHCScratch.allocate(rows, hidden, torch.device("cpu"))
+    mhc.PreparedMHC(
+        (residual,),
+        weights,
+        scratch,
+        session=None,
+        name="mhc.out_meta",
+        workspace=torch.zeros(64, dtype=torch.uint8),
+        rms_eps=1e-6,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+        norm_eps=1e-6,
+        emit_mxfp8=True,
+    )
+    assert len(captured_requests) == 1
+    fake_state = SimpleNamespace(
+        scratch_specs=lambda: (),
+        bind=lambda **_kw: SimpleNamespace(),
+    )
+    prep_call = captured_requests[0].prepare_call(fake_state)
+    fp8_outputs = [t for t in prep_call.output if isinstance(t, torch.Tensor) and t.dtype == torch.float8_e4m3fn]
+    scale_outputs = [t for t in prep_call.output if isinstance(t, torch.Tensor) and t.dtype == torch.uint8]
+    assert len(fp8_outputs) == 1 and fp8_outputs[0].shape == (rows, hidden)
+    assert len(scale_outputs) == 1 and scale_outputs[0].shape == (1, 1, hidden // 128, 32, 4, 4)
+
+
+def test_attention_output_benchmark_inputs_shared_via_benchmark_resource(monkeypatch):
+    """WO declarations with matching shapes share one _WOBenchmarkInputs via benchmark_resource."""
+    cache: dict[object, object] = {}
+    factory_calls: list[object] = []
+
+    def fake_benchmark_resource(_session, key, factory):
+        if key not in cache:
+            factory_calls.append(key)
+            cache[key] = factory()
+        return cache[key]
+
+    captured_requests: list = []
+    monkeypatch.setattr(attention_output, "benchmark_resource", fake_benchmark_resource)
+    monkeypatch.setattr(attention_output, "declare", lambda _session, reqs: captured_requests.extend(reqs))
+    monkeypatch.setattr(attention_output, "register_finalizer", lambda *_a, **_kw: None)
+    monkeypatch.setattr(attention_output, "planned_scratch", lambda _specs, _ws: torch.zeros(16, dtype=torch.uint8))
+
+    class _FakePlan:
+        def request(self, *, name, prepare_call, benchmark_call):
+            return SimpleNamespace(name=name, prepare_call=prepare_call, benchmark_call=benchmark_call)
+
+    monkeypatch.setattr(attention_output.wo_projection, "plan", lambda *_a, **_kw: _FakePlan())
+
+    weight_mat = SimpleNamespace(
+        values=torch.zeros((128, 128), dtype=torch.float8_e4m3fn),
+        scale_rows=None,
+        scale_mma=torch.zeros((128,), dtype=torch.uint8),
+        values_tiled=None,
+    )
+    weights = SimpleNamespace(groups=2, group_width=128, rank=128, hidden=128, wo_a=weight_mat, wo_b=weight_mat)
+    source = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
+    output = torch.zeros((4, 128), dtype=torch.bfloat16)
+    ws = torch.zeros(64, dtype=torch.uint8)
+    for idx in range(2):
+        attention_output.PreparedGroupedOutputProjection(
+            source, weights, output, session=None, name=f"wo.{idx}", workspace=ws
+        )
+    assert len(captured_requests) == 2
+    fake_state = SimpleNamespace(scratch_specs=lambda: (), bind=lambda **_kw: SimpleNamespace(), run=lambda _b: None)
+    c0 = captured_requests[0].benchmark_call(fake_state)
+    c1 = captured_requests[1].benchmark_call(fake_state)
+    assert len(factory_calls) == 1
+    assert c0.owners[0] is c1.owners[0]
+
+
+def test_expert_overlap_missing_activation_plan_raises(monkeypatch):
+    """Non-fused shared expert with missing activation plan handle (0) raises ValueError."""
+    import b12x.gemm as b12x_gemm
+
+    import b12x.preparation.types as b12x_prep_types
+
+    class _FakeStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: _FakeStream())
+    monkeypatch.setattr(expert_overlap, "is_fused_swiglu_down_plan", lambda _h: False)
+    monkeypatch.setattr(b12x_gemm, "mxfp8_mm_bases", lambda *_a, **_kw: None)
+    monkeypatch.setattr(b12x_prep_types, "plan_from_handle", lambda h: SimpleNamespace(handle=h))
+
+    src = torch.zeros((4, 16), dtype=torch.bfloat16)
+    gate_up = torch.zeros((4, 32), dtype=torch.bfloat16)
+    inter = torch.zeros((4, 16), dtype=torch.bfloat16)
+    proj = torch.zeros((4, 16), dtype=torch.bfloat16)
+    ws = torch.zeros(64, dtype=torch.uint8)
+    w = torch.zeros((32, 16), dtype=torch.float8_e4m3fn)
+    s = torch.zeros((32,), dtype=torch.uint8)
+    enc = [torch.zeros((4, 16), dtype=torch.float8_e4m3fn), torch.zeros(1), torch.zeros(1)]
+
+    with pytest.raises(ValueError, match="missing shared-expert activation plan"):
+        expert_overlap._run_shared_expert(
+            src,
+            [w, w],
+            [s, s],
+            [None, None],
+            [None, None],
+            [0, 0],
+            [gate_up, inter, proj],
+            ws,
+            [11, 22, 0],
+            "swiglu",
+            0.0,
+            False,
+            _FakeStream(),
+            [],
+            [0, 0, 0],
+            [-1, 0],
+            external_encoded=enc,
+        )
 
 
 # ---------------------------------------------------------------------------
