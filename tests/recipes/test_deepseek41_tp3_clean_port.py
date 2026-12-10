@@ -1487,3 +1487,36 @@ def test_megakernels_reject_non_none_token_scale():
             obj.run_full_layer(dummy, dummy, dummy, dummy, dummy, None, angles=dummy, token_scale=torch.ones(4))
         with pytest.raises(ValueError, match="token_scale"):
             obj.run_post_norm(dummy, dummy, dummy, dummy, dummy, None, dummy, angles=dummy, token_scale=torch.ones(4))
+
+
+def test_release_preparation_session_owners_tight_tp3_and_default():
+    """tight_tp3_resident releases BOTH tuning owners and example owners; default releases example owners."""
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _release_preparation_session_owners
+
+    calls: list[str] = []
+
+    class _SessionWithExampleRelease:
+        def clear_tuning_owners(self):
+            calls.append("clear_tuning_owners")
+
+        def release_example_owners(self):
+            calls.append("release_example_owners")
+
+    class _SessionWithoutExampleRelease:
+        def clear_tuning_owners(self):
+            calls.append("clear_tuning_owners")
+
+    _release_preparation_session_owners(_SessionWithExampleRelease(), tight_tp3_resident=True)
+    assert calls == ["clear_tuning_owners", "release_example_owners"]
+
+    calls.clear()
+    _release_preparation_session_owners(_SessionWithExampleRelease(), tight_tp3_resident=False)
+    assert calls == ["release_example_owners"]
+
+    calls.clear()
+    _release_preparation_session_owners(_SessionWithoutExampleRelease(), tight_tp3_resident=True)
+    assert calls == ["clear_tuning_owners"]
+
+    calls.clear()
+    _release_preparation_session_owners(_SessionWithoutExampleRelease(), tight_tp3_resident=False)
+    assert calls == []
