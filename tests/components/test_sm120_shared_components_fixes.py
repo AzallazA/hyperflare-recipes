@@ -264,6 +264,91 @@ def test_mla_norm_quant_split_k_write_scale_rows_single_source_of_truth(monkeypa
     ]
 
 
+def test_mla_norm_quant_split_k_project_and_normalize_fullgraph_compile(monkeypatch):
+    """project_and_normalize compiles with fullgraph=True even when plan.handle is an unbacked SymInt."""
+    op = mla_norm_quant.PreparedMLANormQuant.__new__(mla_norm_quant.PreparedMLANormQuant)
+    op.device = torch.device("cpu")
+    op.write_scale_rows = True
+    op.plan = SimpleNamespace(handle=7)
+    op.weights = (torch.ones(1280), torch.ones(512))
+    op.layouts = (
+        ((4, 1280), torch.bfloat16),
+        ((4, 512), torch.bfloat16),
+        ((4, 1280), torch.float8_e4m3fn),
+        ((1, 4, 40), torch.uint8),
+        ((1, 1, 10, 32, 4, 4), torch.uint8),
+    )
+
+    from b12x.preparation import types as b12x_types
+
+    seen_wsr: list[bool] = []
+
+    def fake_run_reduce_norm(*_args, write_scale_rows, **_kwargs):
+        seen_wsr.append(bool(write_scale_rows))
+
+    monkeypatch.setattr(mla_norm_quant, "supports_reduce_norm", lambda: True)
+    monkeypatch.setattr(b12x_types, "require_prepared", lambda plan, *_a: plan)
+    monkeypatch.setattr(mla_norm_quant.mla_norm_mxfp8, "prepare_reduce_norm", lambda *_a, **_kw: True)
+    monkeypatch.setattr(mla_norm_quant.mla_norm_mxfp8, "run_reduce_norm", fake_run_reduce_norm)
+
+    class _Plan:
+        def __init__(self, handle_box: torch.Tensor):
+            self._box = handle_box
+
+        @property
+        def handle(self):
+            return self._box.item()
+
+    handle_box_a = torch.tensor(99, dtype=torch.int64)
+    handle_box_b = torch.tensor(101, dtype=torch.int64)
+    proj_a = SimpleNamespace(
+        plan=_Plan(handle_box_a),
+        output_layout=((4, 1792), (1792, 1), torch.bfloat16),
+        workspace_nbytes=64,
+        parts=(torch.zeros((1792, 64), dtype=torch.uint8), torch.zeros((64,), dtype=torch.uint8)),
+        quantizer_plan=None,
+    )
+    proj_b = SimpleNamespace(
+        plan=_Plan(handle_box_b),
+        output_layout=((4, 1792), (1792, 1), torch.bfloat16),
+        workspace_nbytes=64,
+        parts=(torch.zeros((1792, 64), dtype=torch.uint8), torch.zeros((64,), dtype=torch.uint8)),
+        quantizer_plan=None,
+    )
+
+    bases = (torch.zeros((4, 64), dtype=torch.uint8), None, torch.zeros((64,), dtype=torch.uint8))
+    src = torch.zeros((4, 64), dtype=torch.bfloat16)
+
+    # Uniform write_scale_rows=False path under fullgraph=True with unbacked SymInt handle.
+    assert op.prepare_split_k_projection(proj_a, write_scale_rows=False) is True
+    assert op._split_k_write_scale_rows_uniform is False
+
+    torch._dynamo.reset()
+
+    @torch.compile(fullgraph=True, backend="eager")
+    def fn_uniform(x, b0, b2):
+        projected, query, kv, _ = op.project_and_normalize(proj_a, x, (b0, None, b2), prequantized=True)
+        return projected, query, kv
+
+    fn_uniform(src, bases[0], bases[2])
+    assert seen_wsr == [False]
+
+    # Mixed write_scale_rows (False on proj_a, True on proj_b) falls back to id(projection) cleanly.
+    assert op.prepare_split_k_projection(proj_b, write_scale_rows=True) is True
+    assert op._split_k_write_scale_rows_uniform is None
+
+    torch._dynamo.reset()
+
+    @torch.compile(fullgraph=True, backend="eager")
+    def fn_mixed(x, b0, b2):
+        op.project_and_normalize(proj_a, x, (b0, None, b2), prequantized=True)
+        projected, query, kv, _ = op.project_and_normalize(proj_b, x, (b0, None, b2), prequantized=True)
+        return projected, query, kv
+
+    fn_mixed(src, bases[0], bases[2])
+    assert seen_wsr == [False, False, True]
+
+
 # ---------------------------------------------------------------------------
 # Blocker #3: attention_output.py micro-chunked WO guards
 # ---------------------------------------------------------------------------
