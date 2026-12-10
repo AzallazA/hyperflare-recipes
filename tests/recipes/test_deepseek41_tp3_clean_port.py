@@ -242,7 +242,6 @@ def test_tp4_resident_16k_c64_policy_defaults():
     assert d.engram2_stage1_layer == 10
     assert d.engram2_stage2_layer == 13
     assert d.l0_engram_post_megakernel is True
-    assert d.engram_local_lookup is True
     assert d.engram_low_prio_mode == "after_q_b"
     assert d.index_side_stream is True
     assert d.dsa_r2_hoist_kva is True
@@ -339,7 +338,6 @@ def test_trellismx_resident_and_offload_policies_tp123():
     assert pol_tp3.decode.engram2_stage1_layer == 10
     assert pol_tp3.decode.engram2_stage2_layer == 13
     assert pol_tp3.decode.l0_engram_post_megakernel is True
-    assert pol_tp3.decode.engram_local_lookup is True
     assert pol_tp3.decode.engram_low_prio_mode == "after_q_b"
     assert pol_tp3.decode.index_side_stream is True
     assert pol_tp3.decode.dsa_r2_hoist_kva is True
@@ -411,7 +409,6 @@ def test_trellismx_resident_and_offload_policies_tp123():
     assert pol_tp1_off.decode.hoist_decode_l1_engram is False
     assert pol_tp1_off.decode.engram_side_split is False
     assert pol_tp1_off.decode.engram2_dsa_overlap is False
-    assert pol_tp1_off.decode.engram_local_lookup is False
 
     pol_tp2_off = DeepSeek41TP3Policy.resolve(
         world_size=2,

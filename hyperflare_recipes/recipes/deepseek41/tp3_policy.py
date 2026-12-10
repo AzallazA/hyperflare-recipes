@@ -421,7 +421,6 @@ class DecodeFusionPolicy:
     engram2_stage1_layer: int | None = None
     engram2_stage2_layer: int | None = None
     l0_engram_post_megakernel: bool = False
-    engram_local_lookup: bool = False
     engram_low_prio_mode: str = "after_q_b"  # "off" | "after_q_b" | "stream_only"
     index_side_stream: bool = False
     dsa_r2_hoist_kva: bool = False
@@ -732,7 +731,6 @@ class DeepSeek41TP3Policy:
                 engram2_stage1_layer=10,
                 engram2_stage2_layer=13,
                 l0_engram_post_megakernel=True,
-                engram_local_lookup=True,
                 engram_low_prio_mode="after_q_b",
                 index_side_stream=True,
                 dsa_r2_hoist_kva=True,
@@ -848,7 +846,6 @@ class DeepSeek41TP3Policy:
                 engram2_stage1_layer=10,
                 engram2_stage2_layer=13,
                 l0_engram_post_megakernel=True,
-                engram_local_lookup=True,
                 engram_low_prio_mode="after_q_b",
                 index_side_stream=True,
                 dsa_r2_hoist_kva=True,
@@ -974,7 +971,6 @@ class DeepSeek41TP3Policy:
                 engram2_stage1_layer=10,
                 engram2_stage2_layer=13,
                 l0_engram_post_megakernel=True,
-                engram_local_lookup=True,
                 engram_low_prio_mode="after_q_b",
                 index_side_stream=True,
                 dsa_r2_hoist_kva=True,
@@ -1056,7 +1052,6 @@ class DeepSeek41TP3Policy:
                 engram2_stage1_layer=10 if sharded else None,
                 engram2_stage2_layer=13 if sharded else None,
                 l0_engram_post_megakernel=sharded,
-                engram_local_lookup=sharded,
                 engram_low_prio_mode="after_q_b",
                 index_side_stream=True,
                 dsa_r2_hoist_kva=True,

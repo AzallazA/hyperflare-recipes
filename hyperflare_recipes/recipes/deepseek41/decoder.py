@@ -3581,7 +3581,6 @@ class PreparedLayer:
                 coordinator=coordinator,
                 examples=examples,
                 defer_reduce_functional=defer_engram_reduce,
-                local_lookup=bool(decode_pol.engram_local_lookup and mode in ("decode", "verify")),
                 row_shard=engram_row_shard,
                 min_gather_chunks=engram_min_gather_chunks,
                 policy=self.policy,
@@ -8958,15 +8957,13 @@ class PreparedLayer:
                 if supports_split:
                     wait_ready = not st_e.get("readiness_waited", False)
                     if not wait_ready and stream_handle is not None:
-                        from .engram import PreparedEngramLookupLocal
-
                         lookup = eng_obj.lookup
                         chunk_rows = int(ee) - int(be)
                         local_heads = 24 // eng_obj.world_size
-                        strided_rank = isinstance(lookup, PreparedEngramLookupLocal)
-                        staged_heads = 24 if strided_rank else int(lookup.hashes.shape[1])
+                        strided_rank = False
+                        staged_heads = int(lookup.hashes.shape[1])
                         count = metadata.live_counts[:1]
-                        rank_tensor = lookup.rank_tensor if strided_rank else count
+                        rank_tensor = count
                         eng_src = torch.empty(
                             (eng_obj.world_size, chunk_rows, eng_obj.local_cols),
                             dtype=torch.bfloat16,
