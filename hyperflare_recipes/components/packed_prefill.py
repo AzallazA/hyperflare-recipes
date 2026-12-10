@@ -17,11 +17,6 @@ SMALL_BATCH_PACKED_PREFILL_CANDIDATES: tuple[tuple[int, int, int], ...] = (
     (2, 128, 256),
 )
 
-# Max packed prefill tokens when row-sharded DMA handles larger chunks without needing an
-# all-reduce capable DMA runtime (keeps shapes to (4, 128, 512), (8, 128, 1024), (16, 128, 1024)
-# so PCIe oneshot stays at 1024 rows and pool0 grows by +0 MiB).
-NON_AR_PACKED_PREFILL_MAX_TOKENS = 1024
-
 
 def has_terminal_prefill_op() -> bool:
     """Return whether the installed Ignition protobuf schema declares `TERMINAL_PREFILL`."""
@@ -44,7 +39,6 @@ def packed_prefill_shapes(
     max_active: int,
     request_capacity: int,
     prefill_chunk_size: int,
-    max_tokens: int | None = None,
     candidates: tuple[tuple[int, int, int], ...] = DEFAULT_PACKED_PREFILL_CANDIDATES,
     small_batch_candidates: tuple[tuple[int, int, int], ...] = SMALL_BATCH_PACKED_PREFILL_CANDIDATES,
 ) -> tuple[tuple[int, int, int], ...]:
@@ -52,12 +46,11 @@ def packed_prefill_shapes(
     if not enabled or max_active < 2:
         return ()
     max_batch = min(max_active, request_capacity)
-    token_limit = prefill_chunk_size if max_tokens is None else min(prefill_chunk_size, int(max_tokens))
     selected = small_batch_candidates if max_batch < 4 else candidates
     return tuple(
         (batch, width, packed)
         for batch, width, packed in selected
-        if batch <= max_batch and packed <= token_limit
+        if batch <= max_batch and packed <= prefill_chunk_size
     )
 
 

@@ -90,9 +90,6 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         )
         self.retain_linear_scale_rows = bool(retain_linear_scale_rows)
 
-    def _shared_column_reads(self):
-        return None
-
     @property
     def block_size(self):
         shape = self.config.quantization["weight_block_size"]
@@ -136,57 +133,6 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         column_ranges = tuple(column_ranges)
         if not column_ranges:
             raise ValueError("a projection requires at least one input-column range")
-        shared = self._shared_column_reads() if rows is None and len(column_ranges) > 1 else None
-        if shared is not None:
-            self._require_open()
-            weight, scale = self._sources[f"{prefix}.weight"], self._sources[f"{prefix}.scale"]
-            block = self.block_size
-            if weight.dtype != torch.float8_e4m3fn or weight.ndim != 2:
-                raise ValueError(f"{prefix}: expected native FP8 dense weights")
-            n, k = weight.shape
-            if scale.dtype != torch.float8_e8m0fnu:
-                raise ValueError(f"{prefix}: expected UE8M0 scales")
-            if scale.shape == ((n + block - 1) // block, (k + block - 1) // block):
-                rblk, cblk = block, block
-            elif scale.shape == (n, (k + 31) // 32):
-                rblk, cblk = 1, 32
-            else:
-                raise ValueError(
-                    f"{prefix}: expected UE8M0 scales for ({block},{block}) or (1,32) blocks, got {scale.shape}"
-                )
-            parts = []
-            ranges = []
-            read_ranges = []
-            outs = []
-            padded_k = -(-k // cblk) * cblk
-            for columns in column_ranges:
-                c0, c1 = _aligned_range(columns, padded_k, cblk)
-                values = torch.empty((n, c1 - c0), dtype=weight.dtype, device=self.device)
-                scales = torch.empty(
-                    (-(-n // rblk), -(-(c1 - c0) // cblk)),
-                    dtype=torch.uint8,
-                    device=self.device,
-                )
-                c_first = min(c0, k)
-                c_last = min(c1, k)
-                if c1 > k:
-                    values[:, c_last - c0:].zero_()
-                    scales.fill_(127)
-                ranges.append((c0, c1))
-                read_ranges.append((c_first, c_last))
-                outs.append(values if c1 <= k else values[:, :c_last - c_first])
-                parts.append((values, scales, rblk, cblk))
-            shared.read_column_ranges(self, weight, read_ranges, outs)
-            for (c0, c1), (_, scales, _, _) in zip(ranges, parts, strict=True):
-                sr = -(-n // rblk)
-                nc = max(0, min(c1, k) - c0)
-                sc = -(-nc // cblk)
-                if sr and sc:
-                    self._copy(scales[:sr, :sc], scale[:sr, c0 // cblk:c0 // cblk + sc].view(torch.uint8))
-            packed = self._pack_blocks(parts, dim=1, temporary=contiguous_pair)
-            if contiguous_pair:
-                return replace(packed, weight=_pack_mxfp8_pair_persistent(packed.weight))
-            return packed
         parts = [
             self._dense_blocks(
                 prefix,
@@ -253,20 +199,7 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         if nr != r1 - r0 or nc != c1 - c0:
             values.zero_()
             scales.fill_(127)
-        shared = (
-            self._shared_column_reads()
-            if rows is None and columns is not None and r0 == 0 and nr == n
-            else None
-        )
-        if shared is not None:
-            c_first = min(c0, k)
-            c_last = min(c1, k)
-            shared.read_columns(self, weight, (c_first, c_last), values[:nr, :c_last - c_first])
-            if nr and nc:
-                sr, sc = -(-nr // rblk), -(-nc // cblk)
-                self._copy(scales[:sr, :sc], scale[r0 // rblk:r0 // rblk + sr,
-                                                 c0 // cblk:c0 // cblk + sc].view(torch.uint8))
-        elif nr and nc:
+        if nr and nc:
             sr, sc = -(-nr // rblk), -(-nc // cblk)
             self._copy(values[:nr, :nc], weight[r0:r0 + nr, c0:c0 + nc])
             self._copy(scales[:sr, :sc], scale[r0 // rblk:r0 // rblk + sr,
@@ -328,24 +261,32 @@ class BlockFP8WeightLoader(DirectWeightLoader):
 
     def load_attention_wo_b(self, prefix, groups, *, pad=False, retain_scale_rows: bool = False):
         """Pack ONLY full/sliced ``wo_b`` MXFP8 rows (``scale_mma`` only, 41.25 MiB/layer on DS41)."""
-        from b12x.gemm._shared.wo_mxfp8 import pack_fp8_block_scaled_weight_mxfp8
+        from b12x.gemm.blockscaled import pack_mxfp8_linear_weight
 
-        b, sb, rb, cb = self._dense_blocks(prefix + ".wo_b", columns=groups, pad=pad, temporary=False)
-        self._session.flush()
         c = self.config.text
         num_groups = (groups[1] - groups[0]) // c["o_lora_rank"]
         rank = c["o_lora_rank"]
         hidden = c["hidden_size"]
-        wo_b = pack_fp8_block_scaled_weight_mxfp8(
-            b,
-            sb.view(torch.float8_e8m0fnu),
-            m=hidden,
-            k=num_groups * rank,
-            num_groups=1,
-            block_size=(rb, cb),
-            allocate=_wo_allocate(tiled=False, retain_scale_rows=retain_scale_rows),
+        k = num_groups * rank
+        k_alignment = 64 if k % 128 != 0 else 128
+        b, sb, rb, cb = self._dense_blocks(
+            prefix + ".wo_b",
+            columns=groups,
+            pad=pad,
+            temporary=False,
+            k_alignment=k_alignment,
         )
-        wo_b = replace(wo_b, values_tiled=None)
-        if not retain_scale_rows:
-            wo_b = replace(wo_b, scale_rows=None)
-        return wo_b
+        self._session.flush()
+        if tuple(b.shape) != (hidden, k):
+            raise ValueError(f"{prefix}.wo_b: expected shape {(hidden, k)}, got {tuple(b.shape)}")
+        expanded_sb = sb.repeat_interleave(rb, dim=0).repeat_interleave(cb // 32, dim=1)
+        if retain_scale_rows:
+            expanded_sb = persistent_copy(expanded_sb)
+        packed = pack_mxfp8_linear_weight(
+            b,
+            expanded_sb.view(torch.float8_e8m0fnu),
+            allocate=persistent_empty,
+            k_alignment=k_alignment,
+            retain_scale_rows=bool(retain_scale_rows),
+        )
+        return packed.weight

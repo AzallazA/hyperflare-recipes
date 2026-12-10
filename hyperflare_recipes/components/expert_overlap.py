@@ -13,6 +13,7 @@ import torch
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.dense_epilogues import (
+    _mxfp8_activation_bases_nbytes,
     allocate_mxfp8_activation_bases,
     is_fused_swiglu_down_plan,
     mxfp8_bases_from_byte_buffer,
@@ -21,6 +22,35 @@ from hyperflare_recipes.components.dense_epilogues import (
 from hyperflare_recipes.components.linear import QuantizedProjection
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
+
+
+def _fused_swiglu_down_scratch_layout(projection) -> tuple[int, int]:
+    """Return ``(bases_nbytes, streamk_nbytes)`` for a prepared fused SwiGLU-down projection."""
+    bases_nbytes = int(getattr(projection, "_bases_nbytes", 0))
+    if bases_nbytes <= 0:
+        bases_nbytes = _mxfp8_activation_bases_nbytes(projection.encoded_layout)
+    total_req = int(projection.plan.memory_requirements().scratch_nbytes)
+    sk_nbytes = max(int(getattr(projection, "streamk_nbytes", 0)), max(total_req - bases_nbytes, 0))
+    if sk_nbytes > 0:
+        sk_nbytes = ((sk_nbytes + 3) // 4) * 4
+    return bases_nbytes, sk_nbytes
+
+
+def _carve_streamk_workspace(
+    workspace: torch.Tensor, offset: int, nbytes: int
+) -> torch.Tensor | None:
+    """Slice disjoint float32 Stream-K scratch at ``[offset, offset + aligned_nbytes)``."""
+    if nbytes <= 0:
+        return None
+    aligned_nbytes = ((int(nbytes) + 3) // 4) * 4
+    if offset < 0 or offset % 4 != 0:
+        raise ValueError(f"Stream-K workspace offset must be a non-negative multiple of 4, got {offset}")
+    if workspace.nbytes < offset + aligned_nbytes:
+        raise ValueError(
+            f"shared-expert workspace ({workspace.nbytes} B) is smaller than "
+            f"bases ({offset} B) + Stream-K scratch ({aligned_nbytes} B)"
+        )
+    return workspace.narrow(0, offset, aligned_nbytes).view(torch.float32)
 
 
 def _run_shared_expert(
@@ -41,6 +71,8 @@ def _run_shared_expert(
     encoding_offsets,
     quantizers,
     external_encoded=(),
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
 ):
     from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
 
@@ -135,11 +167,7 @@ def _run_shared_expert(
         project(source, 0, gate_up)
         if is_fused_swiglu_down_plan(plans[1]):
             bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
-            sk_ws = (
-                workspace.narrow(0, 0, (workspace.numel() // 4) * 4).view(torch.float32)
-                if workspace.numel() >= 4
-                else None
-            )
+            sk_ws = _carve_streamk_workspace(workspace, streamk_offset, streamk_nbytes)
             run_fused_swiglu_down(
                 gate_up,
                 bases[0],
@@ -183,6 +211,8 @@ def _start_shared_expert(
     encoded: list[torch.Tensor],
     encoding_offsets: list[int],
     quantizers: list[int],
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
 ) -> None:
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
@@ -205,6 +235,8 @@ def _start_shared_expert(
             encoded,
             encoding_offsets,
             quantizers,
+            streamk_offset=streamk_offset,
+            streamk_nbytes=streamk_nbytes,
         )
 
 
@@ -227,6 +259,8 @@ def _fake_start_shared_expert(
     encoded,
     encoding_offsets,
     quantizers,
+    streamk_offset=0,
+    streamk_nbytes=0,
 ):
     pass
 
@@ -251,6 +285,8 @@ def _join_shared_expert(
     encoded: list[torch.Tensor],
     encoding_offsets: list[int],
     quantizers: list[int],
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
 ) -> None:
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
@@ -272,6 +308,8 @@ def _join_shared_expert(
             encoded,
             encoding_offsets,
             quantizers,
+            streamk_offset=streamk_offset,
+            streamk_nbytes=streamk_nbytes,
         )
     main.wait_stream(auxiliary)
 
@@ -296,6 +334,8 @@ def _fake_join_shared_expert(
     encoded,
     encoding_offsets,
     quantizers,
+    streamk_offset=0,
+    streamk_nbytes=0,
 ):
     pass
 
@@ -320,6 +360,8 @@ def _start_shared_expert_preencoded(
     encoded: list[torch.Tensor],
     encoding_offsets: list[int],
     quantizers: list[int],
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
 ) -> None:
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
@@ -343,6 +385,8 @@ def _start_shared_expert_preencoded(
             encoding_offsets,
             quantizers,
             external_encoded=external_encoded,
+            streamk_offset=streamk_offset,
+            streamk_nbytes=streamk_nbytes,
         )
 
 
@@ -366,6 +410,8 @@ def _fake_start_shared_expert_preencoded(
     encoded,
     encoding_offsets,
     quantizers,
+    streamk_offset=0,
+    streamk_nbytes=0,
 ):
     pass
 
@@ -391,6 +437,8 @@ def _join_shared_expert_preencoded(
     encoded: list[torch.Tensor],
     encoding_offsets: list[int],
     quantizers: list[int],
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
 ) -> None:
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
@@ -413,6 +461,8 @@ def _join_shared_expert_preencoded(
             encoding_offsets,
             quantizers,
             external_encoded=external_encoded,
+            streamk_offset=streamk_offset,
+            streamk_nbytes=streamk_nbytes,
         )
     main.wait_stream(auxiliary)
 
@@ -438,6 +488,8 @@ def _fake_join_shared_expert_preencoded(
     encoded,
     encoding_offsets,
     quantizers,
+    streamk_offset=0,
+    streamk_nbytes=0,
 ):
     pass
 
@@ -479,6 +531,9 @@ class PendingSharedExpert:
 
 class ConcurrentSharedExpert:
     """Fork a prepared SwiGLU or ReLU-squared MLP and join before consumption."""
+
+    streamk_offset: int = 0
+    streamk_nbytes: int = 0
 
     def __init__(
         self,
@@ -547,6 +602,8 @@ class ConcurrentSharedExpert:
         self.stream_handle = self.stream.cuda_stream
         self.quantizers = [0] * len(self.projections)
         self.fused_down_layout = None
+        self.streamk_offset = 0
+        self.streamk_nbytes = 0
         register_finalizer(session, partial(self.refresh, self.parallel_plans, workspace), workspace=workspace)
 
     def functional(self, *, session):
@@ -566,6 +623,8 @@ class ConcurrentSharedExpert:
 
         self.encoded_layouts = []
         self.encoding_offsets = [0]
+        self.streamk_offset = 0
+        self.streamk_nbytes = 0
         sizes = []
         for index, projection in enumerate(self.projections):
             if isinstance(projection, BlockFP8Projection):
@@ -583,7 +642,10 @@ class ConcurrentSharedExpert:
                 self.fused_down_layout = (len(self.encoded_layouts), projection.encoded_layout)
                 self.encoded_layouts.extend(projection.encoded_layout)
                 self.weights[index], self.scales[index] = projection.parts[:2]
-                sizes.append(int(getattr(projection, "streamk_nbytes", 0)))
+                _, sk_nbytes = _fused_swiglu_down_scratch_layout(projection)
+                self.streamk_offset = 0
+                self.streamk_nbytes = sk_nbytes
+                sizes.append(sk_nbytes)
             else:
                 layout = getattr(projection, "encoded_layout", None)
                 if layout is not None:
@@ -622,8 +684,23 @@ class ConcurrentSharedExpert:
     def refresh(self, parallel_plans, arena):
         main_bytes = max(plan.memory_requirements().scratch_nbytes for plan in parallel_plans)
         shared_bytes = max(projection.plan.memory_requirements().scratch_nbytes for projection in self.projections)
+        bases_nbytes = 0
+        sk_nbytes = 0
+        for projection in self.projections:
+            if getattr(projection, "is_fused_swiglu_down", False):
+                proj_bases, proj_sk = _fused_swiglu_down_scratch_layout(projection)
+                bases_nbytes = proj_bases
+                sk_nbytes = proj_sk
+                shared_bytes = max(shared_bytes, proj_bases + proj_sk)
         _, self.workspace = arena.views(((main_bytes,), torch.uint8), ((shared_bytes,), torch.uint8))
         if self.outputs is not None:
+            self.streamk_offset = bases_nbytes if sk_nbytes > 0 else 0
+            self.streamk_nbytes = sk_nbytes
+            if sk_nbytes > 0 and self.workspace.nbytes < bases_nbytes + sk_nbytes:
+                raise ValueError(
+                    f"shared-expert workspace ({self.workspace.nbytes} B) is smaller than "
+                    f"bases ({bases_nbytes} B) + Stream-K scratch ({sk_nbytes} B)"
+                )
             refreshed = []
             for projection in self.projections:
                 if getattr(projection, "is_fused_swiglu_down", False):
@@ -653,6 +730,8 @@ class ConcurrentSharedExpert:
                 )
             ext_enc = list(encoded_bases) if encoded_bases is not None else []
             pending = PendingSharedExpert(source, outputs, workspace, encoded, ext_enc)
+            sk_offset = int(getattr(self, "streamk_offset", 0))
+            sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
             if ext_enc:
                 _start_shared_expert_preencoded(
                     source,
@@ -673,6 +752,8 @@ class ConcurrentSharedExpert:
                     encoded,
                     self.encoding_offsets,
                     self.quantizers,
+                    sk_offset,
+                    sk_nbytes,
                 )
             else:
                 _start_shared_expert(
@@ -693,11 +774,15 @@ class ConcurrentSharedExpert:
                     encoded,
                     self.encoding_offsets,
                     self.quantizers,
+                    sk_offset,
+                    sk_nbytes,
                 )
             order_barrier(source, [outputs[2]])
             for anchor in anchors:
                 order_barrier(anchor, [outputs[2]])
             return pending
+        sk_offset = int(getattr(self, "streamk_offset", 0))
+        sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
         _start_shared_expert(
             source,
             self.weights,
@@ -716,6 +801,8 @@ class ConcurrentSharedExpert:
             self.bound_encoded,
             self.encoding_offsets,
             self.quantizers,
+            sk_offset,
+            sk_nbytes,
         )
         order_barrier(source, [self.outputs[2]])
         for anchor in anchors:
@@ -726,6 +813,8 @@ class ConcurrentSharedExpert:
 
         if isinstance(routed, WeightedGroupSource):
             routed = routed.values
+        sk_offset = int(getattr(self, "streamk_offset", 0))
+        sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
         if self.outputs is None:
             pending = source
             if pending.external_encoded:
@@ -749,6 +838,8 @@ class ConcurrentSharedExpert:
                     pending.encoded,
                     self.encoding_offsets,
                     self.quantizers,
+                    sk_offset,
+                    sk_nbytes,
                 )
             else:
                 _join_shared_expert(
@@ -770,6 +861,8 @@ class ConcurrentSharedExpert:
                     pending.encoded,
                     self.encoding_offsets,
                     self.quantizers,
+                    sk_offset,
+                    sk_nbytes,
                 )
             return pending.outputs[2]
         _join_shared_expert(
@@ -791,6 +884,8 @@ class ConcurrentSharedExpert:
             self.bound_encoded,
             self.encoding_offsets,
             self.quantizers,
+            sk_offset,
+            sk_nbytes,
         )
         return self.mlp.down_projection.output
 

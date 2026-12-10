@@ -181,6 +181,46 @@ def _context_kv_norm_rope_kernel(
 
 
 @triton.jit
+def _draft_kv_write_3l_kernel(
+    NormalizedAll, Slots,
+    Cache0, Cache1, Cache2,
+    NORM_STAGE_STRIDE, NORM_ROW_STRIDE,
+    CACHE_STRIDE0: tl.constexpr, CACHE_STRIDE1: tl.constexpr, CACHE_STRIDE2: tl.constexpr,
+    SLOT_CAP0: tl.constexpr, SLOT_CAP1: tl.constexpr, SLOT_CAP2: tl.constexpr,
+):
+    """Quantize pre-normalized/RoPE'd 3-layer draft KV [3, tokens, 512] into DSV41 FP8 SWA caches."""
+    row = tl.program_id(0).to(tl.int64)
+    layer = tl.program_id(1)
+    slot = tl.load(Slots + row).to(tl.int64)
+    cap = tl.where(layer == 0, SLOT_CAP0, tl.where(layer == 1, SLOT_CAP1, SLOT_CAP2))
+    if (slot < 0) | (slot >= cap):
+        return
+    page = slot // 128
+    off = (slot - page * 128) * 528
+    dst = tl.where(
+        layer == 0,
+        Cache0 + page * CACHE_STRIDE0 + off,
+        tl.where(layer == 1, Cache1 + page * CACHE_STRIDE1 + off, Cache2 + page * CACHE_STRIDE2 + off),
+    )
+    g = tl.arange(0, 16)[:, None]
+    l = tl.arange(0, 32)[None, :]
+    cols = g * 32 + l
+    src = NormalizedAll + layer.to(tl.int64) * NORM_STAGE_STRIDE + row * NORM_ROW_STRIDE
+    v = tl.load(src + cols).to(tl.float32)
+    g_amax = tl.max(tl.abs(v), axis=1)
+    raw_scale = tl.maximum(g_amax, 1e-4) * (1.0 / 448.0)
+    raw_bits = raw_scale.to(tl.uint32, bitcast=True)
+    rounded_bits = tl.where((raw_bits & 0x007FFFFF) != 0, (raw_bits + 0x00800000) & 0x7F800000, raw_bits)
+    scale = rounded_bits.to(tl.float32, bitcast=True)
+    scale_byte = ((rounded_bits >> 23) & 0xFF).to(tl.uint8)
+    inv_scale = 1.0 / scale
+    q = (v * inv_scale[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    g_1d = tl.arange(0, 16)
+    tl.store(dst + cols, q)
+    tl.store(dst + 512 + g_1d, scale_byte)
+
+
+@triton.jit
 def _draft_kv_commit_3l_kernel(
     KV, Weights, Angles, Slots,
     Positions, Requests, Starts, Counts, StateRows,
@@ -666,8 +706,7 @@ class PreparedContext:
         )
         self._overlap_supported = (
             not self.compact
-            and not self.fused_commit
-            and self.fused_stage_norm_rope
+            and (self.fused_stage_norm_rope or self.fused_commit)
             and padded_hidden == hidden
             and self.stream_handle is not None
             and isinstance(self._main_proj_op, QuantizedProjection)
@@ -842,8 +881,9 @@ class PreparedContext:
         device = auxiliary.device
         buffers = [torch.empty(shape, dtype=dtype, device=device) for shape, dtype in self._overlap_buffer_layouts]
         workspace_buf = torch.empty((self._overlap_workspace_nbytes,), dtype=torch.uint8, device=device)
+        num_layers = len(self.draft_windows) if self.fused_commit else len(self.stages)
         normalized_all = torch.empty(
-            (len(self.stages), auxiliary.shape[0], 512), dtype=torch.bfloat16, device=device
+            (num_layers, auxiliary.shape[0], 512), dtype=torch.bfloat16, device=device
         )
         gather_handles = [-1 if part.single else part.handle for part in self._gather_parts]
         _start_dspark_context(
@@ -853,7 +893,7 @@ class PreparedContext:
             self.norm.weight, self.norm.eps, self.plans[1], self.norm.zero_centered,
             self._kv_weights[0], self._kv_weights[1], self._kv_gain, self._kv_act_scale,
             self._kv_scale_kind, self.plans[2],
-            self.kv_norm_weights, self.rotary.frequencies[False], len(self.stages), self.eps,
+            self.kv_norm_weights, self.rotary.frequencies[False], num_layers, self.eps,
             gather_handles, self._gather_starts, self._gather_ends,
             buffers, workspace_buf, normalized_all, self.stream_handle,
         )
@@ -949,6 +989,16 @@ class PreparedContext:
         count = counts[m.requests]
         live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
         slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
+        if self.fused_commit:
+            w0, w1, w2 = self.draft_windows
+            torch.library.wrap_triton(_draft_kv_write_3l_kernel)[(normalized_all.shape[1], 3)](
+                normalized_all, slots, w0, w1, w2,
+                normalized_all.stride(0), normalized_all.stride(1),
+                w0.stride(0), w1.stride(0), w2.stride(0),
+                w0.shape[0] * 128, w1.shape[0] * 128, w2.shape[0] * 128,
+                num_warps=4,
+            )
+            return
         for index, (_, writer) in enumerate(self.stages):
             writer(normalized_all[index], slots)
 

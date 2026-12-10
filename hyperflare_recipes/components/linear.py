@@ -289,17 +289,9 @@ class UnquantizedProjection:
         """Allocate a dedicated per-instance pre-zeroed persistent flags buffer for split-K TC-GEMV."""
         if self.dense or self.persistent_flags is not None or not self._gemv_supports_flags:
             return
-        try:
-            from b12x.preparation.types import require_prepared
-            from ignition.preparation.persistent import persistent_zeros
-        except ImportError:
-            return
-        try:
-            from b12x.gemm.bf16_gemv._tensor_core import bf16_tc_gemv_persistent_flags_enabled
-        except ImportError:
-            bf16_tc_gemv_persistent_flags_enabled = None
-        if bf16_tc_gemv_persistent_flags_enabled is not None and not bf16_tc_gemv_persistent_flags_enabled():
-            return
+        from b12x.preparation.types import require_prepared
+        from ignition.preparation.persistent import persistent_zeros
+
         state = require_prepared(self.plan, "gemm.bf16_gemv", self._device)
         nbytes = int(getattr(state, "persistent_flags_bytes", 0))
         if nbytes <= 0:

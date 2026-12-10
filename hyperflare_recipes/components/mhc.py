@@ -8,7 +8,6 @@ from dataclasses import dataclass
 
 import torch
 from b12x.norm import mhc
-from b12x.norm.mhc import _impl, _ops
 from b12x.preparation import PreparedCall
 from b12x.preparation.types import require_prepared
 
@@ -23,18 +22,18 @@ POST_PRE_INPLACE_MIN_TOKENS = 128
 def supports_inplace_post_pre() -> bool:
     """Return True when the active b12x build exposes in-place post_pre mHC custom ops."""
     return bool(
-        callable(getattr(_impl, "supports_inplace_post_pre", None))
-        and hasattr(_ops, "post_pre_lagged_inplace")
-        and hasattr(_ops, "post_pre_inplace")
+        callable(getattr(mhc, "supports_inplace_post_pre", None))
+        and hasattr(mhc, "post_pre_lagged_inplace")
+        and hasattr(mhc, "post_pre_inplace")
     )
 
 
 def supports_finalize_mxfp8() -> bool:
     """Return True when the active b12x build exposes fused mHC finalize + MXFP8 quantization."""
     return bool(
-        callable(getattr(_impl, "supports_fused_finalize_mxfp8", None))
-        and hasattr(_ops, "_bound_mxfp8")
-        and hasattr(_ops, "post_pre_lagged_inplace_mxfp8")
+        callable(getattr(mhc, "supports_fused_finalize_mxfp8", None))
+        and hasattr(mhc, "post_pre_lagged_inplace_mxfp8")
+        and hasattr(torch.ops.b12x, "mhc_bound_mxfp8")
     )
 
 
@@ -181,7 +180,9 @@ class PreparedMHC:
                     f"in_place_post_pre requires tokens >= {POST_PRE_INPLACE_MIN_TOKENS}, got {tokens}"
                 )
             self.in_place_post_pre = bool(in_place_post_pre) and can_inplace_post_pre
-        self.emit_mxfp8 = bool(emit_mxfp8 and supports_finalize_mxfp8())
+        if emit_mxfp8 and not supports_finalize_mxfp8():
+            raise ValueError("installed b12x norm.mhc does not support emit_mxfp8")
+        self.emit_mxfp8 = bool(emit_mxfp8)
         self.write_bf16 = bool(write_bf16)
         self.mxfp8_min_amax = float(mxfp8_min_amax)
         self._mxfp8_device = residual.device
@@ -286,7 +287,7 @@ class PreparedMHC:
             },
         )
         parameters = (weights.fn, weights.scale, weights.base)
-        supports_inplace_fn = getattr(_impl, "supports_inplace_post_pre", None)
+        supports_inplace_fn = getattr(mhc, "supports_inplace_post_pre", None)
 
         def call(state, values, buffers, fixture=None):
             storage = planned_scratch(state.scratch_specs(), workspace)
@@ -306,13 +307,25 @@ class PreparedMHC:
             options = dict(declaration_options)
             if fixture is not None and pre_mix is not None:
                 options["pre_mix"] = fixture.pre_mix
+            mxfp8_owners = ()
+            if fixture is None and self.emit_mxfp8:
+                fp8_val_shape, fp8_smma_shape = mxfp8_dense_shapes(tokens, hidden)
+                fp8_vals = torch.empty(fp8_val_shape, dtype=torch.float8_e4m3fn, device=residual.device)
+                fp8_smma = torch.zeros(fp8_smma_shape, dtype=torch.uint8, device=residual.device)
+                options.update(
+                    fp8_values=fp8_vals,
+                    fp8_scale_mma=fp8_smma,
+                    write_bf16=self.write_bf16,
+                    min_amax=self.mxfp8_min_amax,
+                )
+                mxfp8_owners = (fp8_vals, fp8_smma)
             return PreparedCall(
                 run=lambda: mhc.run_prepared(
                     self.operation, *values, *parameters, **options, binding=binding, state=state
                 ),
                 produce=None if fixture is None else fixture.produce,
                 output=tuple(bind_args.values()),
-                owners=(*prime_owners(workspace, storage, binding), fixture),
+                owners=(*prime_owners(workspace, storage, binding, *mxfp8_owners), fixture),
             )
 
         benchmark_inputs = candidate_inputs(
@@ -340,49 +353,8 @@ class PreparedMHC:
     def _finalize_plan(self):
         state = require_prepared(self.plan, "norm.mhc")
         self._partial_shape = tuple(int(dim) for dim in state.partial_shape)
-        supports_inplace_fn = getattr(_impl, "supports_inplace_post_pre", None)
+        supports_inplace_fn = getattr(mhc, "supports_inplace_post_pre", None)
         self._supports_inplace_post_pre = bool(callable(supports_inplace_fn) and supports_inplace_fn(state))
-        if self.emit_mxfp8 and self._mxfp8_device.type == "cuda":
-            self._finalize_mxfp8(state)
-
-    def _finalize_mxfp8(self, state=None):
-        if state is None:
-            state = require_prepared(self.plan, "norm.mhc")
-        supports_fused = getattr(_impl, "supports_fused_finalize_mxfp8", None)
-        if callable(supports_fused) and supports_fused(state):
-            from b12x.norm.mhc import _fused_tf32
-
-            _fused_tf32.prepare_finalize_mxfp8(
-                ordinal=int(self._mxfp8_device.index or 0),
-                hidden=self.hidden,
-                norm_dtype=self.weights.norm.dtype,
-                rms_eps=float(self.options["rms_eps"]),
-                hc_eps=float(self.options["hc_eps"]),
-                norm_eps=float(self.options["norm_eps"]),
-                sinkhorn_iters=int(self.options["sinkhorn_iters"]),
-                k_splits=int(state.config.projection_k_splits),
-                write_bf16=self.write_bf16,
-                min_amax=self.mxfp8_min_amax,
-            )
-        else:
-            from b12x._lib.compile_plan import load_programs
-            from b12x._lib.quant.mxfp8_rows import (
-                _get_compiled_mxfp8_rows_quant,
-                mxfp8_rows_quant_launch_options,
-            )
-
-            subgroup_width, threads = mxfp8_rows_quant_launch_options(self.tokens, "linear")
-            compiled = _get_compiled_mxfp8_rows_quant(
-                self.hidden,
-                torch.bfloat16,
-                subgroup_width,
-                threads,
-                "linear",
-                self.mxfp8_min_amax,
-                write_scale_rows=False,
-                device_ordinal=int(self._mxfp8_device.index or 0),
-            )
-            load_programs(compiled)
 
     def functional(self):
         self.scratch = None
@@ -423,6 +395,17 @@ class PreparedMHC:
         eff_emit_mxfp8 = self.emit_mxfp8 if emit_mxfp8 is None else bool(emit_mxfp8)
         eff_write_bf16 = self.write_bf16 if write_bf16 is None else bool(write_bf16)
         eff_min_amax = self.mxfp8_min_amax if min_amax is None else float(min_amax)
+        if eff_emit_mxfp8:
+            if not supports_finalize_mxfp8():
+                raise RuntimeError("installed b12x norm.mhc does not support emit_mxfp8")
+            if not self.emit_mxfp8:
+                raise ValueError(
+                    "emit_mxfp8=True / run_with_mxfp8() requires PreparedMHC(..., emit_mxfp8=True) at preparation time"
+                )
+            if eff_write_bf16 != self.write_bf16 or eff_min_amax != self.mxfp8_min_amax:
+                raise ValueError(
+                    "emit_mxfp8 write_bf16 and min_amax must match PreparedMHC preparation options"
+                )
         if self.composed is not None:
             if eff_emit_mxfp8:
                 raise ValueError("emit_mxfp8 is not supported on ComposedMHC")
@@ -476,7 +459,7 @@ class PreparedMHC:
         if partial_shape is None or supports_inplace is None:
             state = require_prepared(self.plan, "norm.mhc")
             partial_shape = tuple(int(dim) for dim in state.partial_shape)
-            supports_inplace_fn = getattr(_impl, "supports_inplace_post_pre", None)
+            supports_inplace_fn = getattr(mhc, "supports_inplace_post_pre", None)
             supports_inplace = bool(callable(supports_inplace_fn) and supports_inplace_fn(state))
         partials = torch.empty((tokens, *partial_shape), dtype=torch.float32, device=residual.device)
         normalized = torch.empty((tokens, hidden), dtype=residual.dtype, device=residual.device)
@@ -493,7 +476,7 @@ class PreparedMHC:
         sinkhorn_iters = int(self.options["sinkhorn_iters"])
         norm_eps = float(self.options["norm_eps"])
 
-        if eff_emit_mxfp8 and supports_finalize_mxfp8():
+        if eff_emit_mxfp8:
             if tokens < POST_PRE_INPLACE_MIN_TOKENS and not getattr(self, "_allow_short_mxfp8_chunk", False):
                 raise ValueError(
                     f"emit_mxfp8 is prefill-only (requires tokens >= {POST_PRE_INPLACE_MIN_TOKENS}), got {tokens}"
@@ -506,7 +489,7 @@ class PreparedMHC:
                 if pre_out is None:
                     raise ValueError("lagged mHC requires pre_out")
                 x, res, prev_post, prev_comb = inputs
-                _ops.post_pre_lagged_inplace_mxfp8(
+                mhc.post_pre_lagged_inplace_mxfp8(
                     x,
                     res,
                     prev_post,
@@ -549,7 +532,7 @@ class PreparedMHC:
             buffers = [partials, normalized, post, comb, output]
             if pre_out is not None:
                 buffers.append(pre_out)
-            _ops._bound_mxfp8(
+            torch.ops.b12x.mhc_bound_mxfp8(
                 [*inputs, self.weights.fn, self.weights.scale, self.weights.base],
                 buffers,
                 self.weights.norm,
@@ -581,7 +564,7 @@ class PreparedMHC:
             if pre_mix is not None:
                 if pre_out is None:
                     raise ValueError("lagged mHC requires pre_out")
-                _ops.post_pre_lagged_inplace(
+                mhc.post_pre_lagged_inplace(
                     x,
                     res,
                     prev_post,
@@ -605,7 +588,7 @@ class PreparedMHC:
                     norm_eps,
                 )
             else:
-                _ops.post_pre_inplace(
+                mhc.post_pre_inplace(
                     x,
                     res,
                     prev_post,

@@ -28,6 +28,7 @@ from ignition.preparation.tuning import declare, register_finalizer
 _DSA_MERGE_STATE_LOCK = threading.Lock()
 _PERSISTENT_DSA_MERGE_STATE: WeakKeyDictionary = WeakKeyDictionary()
 _FALLBACK_DSA_MERGE_STATE: dict[tuple[str, int | None], torch.Tensor] = {}
+_PLAN_MERGE_STATES: dict[int, torch.Tensor] = {}
 _SESSION_INDEXERS: WeakKeyDictionary = WeakKeyDictionary()
 _STORAGE_INDEXERS: WeakKeyDictionary = WeakKeyDictionary()
 
@@ -75,16 +76,6 @@ def _dsa_bind_supports_persistent_merge_state() -> bool:
 
 
 @cache
-def _mxfp4_state_bind_supports_persistent_merge_state() -> bool:
-    try:
-        from b12x.attention.dsa_indexer._mxfp4_preparation import MXFP4PreparedState
-
-        return "persistent_merge_state" in inspect.signature(MXFP4PreparedState.bind).parameters
-    except Exception:
-        return False
-
-
-@cache
 def _dsa_caps_persistent_merge_state_field() -> str | None:
     fields = getattr(dsa.Caps, "__dataclass_fields__", None) or {}
     for candidate in ("persistent_merge_state", "external_merge_state"):
@@ -94,7 +85,7 @@ def _dsa_caps_persistent_merge_state_field() -> str | None:
 
 
 def _state_supports_persistent_merge_state(state=None) -> bool:
-    if _dsa_bind_supports_persistent_merge_state() or _mxfp4_state_bind_supports_persistent_merge_state():
+    if _dsa_bind_supports_persistent_merge_state():
         return True
     if state is not None:
         try:
@@ -547,6 +538,8 @@ def _select(
     query_start_loc: torch.Tensor | None = None,
     merge_state: torch.Tensor | None = None,
 ) -> None:
+    if merge_state is None:
+        merge_state = _PLAN_MERGE_STATES.get(handle)
     binding = _bind_mxfp4_plan(
         plan_from_handle(handle),
         scratch=scratch,
@@ -815,6 +808,8 @@ class PreparedMXFP4Indexer:
                 continue
             session_max = max(session_max, _state_needs_persistent_merge_state(other_state))
         self.merge_state = shared_dsa_merge_state(self._device, min_elements=session_max)
+        _PLAN_MERGE_STATES[self.plan.handle] = self.merge_state
+        weakref.finalize(self.plan, _PLAN_MERGE_STATES.pop, self.plan.handle, None)
         return self.merge_state
 
     def rebind(self):

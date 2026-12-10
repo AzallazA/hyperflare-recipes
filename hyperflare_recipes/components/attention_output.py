@@ -327,7 +327,7 @@ class PreparedGroupedOutputProjection:
         cos_sin_cache=None,
         prequantized=False,
         prequantized_input=False,
-        wo_micro_chunk: bool = True,
+        wo_micro_chunk: bool = False,
     ):
         self.weights, self.output, self.workspace = weights, output, workspace
         self.prequantized = bool(prequantized)
@@ -428,14 +428,9 @@ class PreparedGroupedOutputProjection:
         for tensor in self.operands:
             record_numeric_tensor(tensor)
 
-        def _state_scratch_specs(state):
-            if hasattr(state, "scratch_specs"):
-                return state.scratch_specs()
-            return state._scratch_state.scratch_specs()
-
         if self.prequantized:
             def call(state, rows, out, *, produce=None, owners=(), prime=()):
-                scratch = planned_scratch(_state_scratch_specs(state), workspace)
+                scratch = planned_scratch(state.scratch_specs(), workspace)
                 return PreparedCall(
                     run=lambda: state.run_prequantized(x_q=rows, weights=weights, scratch=scratch, out=out),
                     output=out, produce=produce,
@@ -459,7 +454,7 @@ class PreparedGroupedOutputProjection:
                 benchmark_call=benchmark),))
         elif self._fused_inv_rope:
             def call(state, values, pos, cs, out, *, produce=None, owners=()):
-                scratch = planned_scratch(_state_scratch_specs(state), workspace)
+                scratch = planned_scratch(state.scratch_specs(), workspace)
                 binding = state.bind_inv_rope(
                     o=values,
                     positions=pos,
@@ -513,7 +508,7 @@ class PreparedGroupedOutputProjection:
             )
 
             def call(state, values, out, *, produce=None, owners=()):
-                scratch = planned_scratch(_state_scratch_specs(state), workspace)
+                scratch = planned_scratch(state.scratch_specs(), workspace)
                 binding = state.bind(source_tgd=values, weights=weights, scratch=scratch, out=out)
                 return PreparedCall(
                     run=lambda: state.run(binding),
@@ -559,11 +554,13 @@ class PreparedGroupedOutputProjection:
 
     def supports_split_wo_ab(self, *, prequantized: bool | None = None) -> bool:
         use_preq = self.prequantized_input if prequantized is None else bool(prequantized)
+        if getattr(self, "micro_chunks", 1) != 1:
+            return False
         if not supports_wo_split_ab():
             return False
         if use_preq:
             return True
-        if getattr(self, "micro_chunks", 1) != 1 or not hasattr(wo_projection, "run_wo_b"):
+        if not hasattr(wo_projection, "run_wo_b"):
             return False
         if self._fused_inv_rope:
             return hasattr(wo_projection, "run_inv_rope_wo_a")
@@ -572,6 +569,11 @@ class PreparedGroupedOutputProjection:
         return hasattr(wo_projection, "run_wo_a")
 
     def run_prequantized_split(self, scratch, *, wo_a, finish_wo_b_fn, pad_rows=None):
+        if getattr(self, "micro_chunks", 1) != 1:
+            raise ValueError(
+                f"run_prequantized_split requires micro_chunks == 1 (wo_micro_chunk=False), "
+                f"got micro_chunks={self.micro_chunks}"
+            )
         output = self.output
         if output is None:
             shape, stride, dtype = self.output_layout
@@ -589,6 +591,11 @@ class PreparedGroupedOutputProjection:
         return _run_prequantized_scratch_wo_b(wo_a_dep, wo_b, out=output, scratch=scratch, rows=rows, plan=self.plan)
 
     def run_split(self, source, *, wo_a, finish_wo_b_fn, positions=None, cos_sin_cache=None, pad_rows=None):
+        if getattr(self, "micro_chunks", 1) != 1:
+            raise ValueError(
+                f"run_split requires micro_chunks == 1 (wo_micro_chunk=False), "
+                f"got micro_chunks={self.micro_chunks}"
+            )
         output, scratch = self.output, self.scratch
         if scratch is None:
             scratch, = (torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in self.scratch_layout)
@@ -613,6 +620,11 @@ class PreparedGroupedOutputProjection:
         return output
 
     def run_prequantized(self, scratch, *, pad_rows=None, weights=None):
+        if getattr(self, "micro_chunks", 1) != 1:
+            raise ValueError(
+                f"run_prequantized requires micro_chunks == 1 (wo_micro_chunk=False), "
+                f"got micro_chunks={self.micro_chunks}"
+            )
         w = self.weights if weights is None else weights
         output = self.output
         if output is None:
@@ -662,35 +674,45 @@ class PreparedGroupedOutputProjection:
             wo_projection.run_prequantized_out(source, w, out=output, scratch=scratch, plan=self.plan)
             return output
         chunks = getattr(self, "micro_chunks", 1)
-        if chunks > 1 and source.shape[0] % chunks == 0:
-            step = source.shape[0] // chunks
-            if self._fused_inv_rope:
-                pos = self.positions if positions is None else positions
-                cs = self.cos_sin_cache if cos_sin_cache is None else cos_sin_cache
-                for chunk_idx in range(chunks):
-                    begin = chunk_idx * step
-                    end = begin + step
-                    wo_projection.run_inv_rope_out(
-                        source[begin:end],
-                        pos[begin:end],
-                        cs,
-                        w,
-                        out=output[begin:end],
-                        scratch=scratch,
-                        plan=self.plan,
+        if chunks > 1:
+            if source.shape[0] % chunks == 0:
+                step = source.shape[0] // chunks
+                if step > self.micro_rows:
+                    raise ValueError(
+                        f"micro-chunked WO projection chunk rows ({step}) exceed planned micro_rows ({self.micro_rows})"
                     )
-            else:
-                for chunk_idx in range(chunks):
-                    begin = chunk_idx * step
-                    end = begin + step
-                    wo_projection.run_out(
-                        source[begin:end],
-                        w,
-                        out=output[begin:end],
-                        scratch=scratch,
-                        plan=self.plan,
-                    )
-            return output
+                if self._fused_inv_rope:
+                    pos = self.positions if positions is None else positions
+                    cs = self.cos_sin_cache if cos_sin_cache is None else cos_sin_cache
+                    for chunk_idx in range(chunks):
+                        begin = chunk_idx * step
+                        end = begin + step
+                        wo_projection.run_inv_rope_out(
+                            source[begin:end],
+                            pos[begin:end],
+                            cs,
+                            w,
+                            out=output[begin:end],
+                            scratch=scratch,
+                            plan=self.plan,
+                        )
+                else:
+                    for chunk_idx in range(chunks):
+                        begin = chunk_idx * step
+                        end = begin + step
+                        wo_projection.run_out(
+                            source[begin:end],
+                            w,
+                            out=output[begin:end],
+                            scratch=scratch,
+                            plan=self.plan,
+                        )
+                return output
+            if source.shape[0] > self.micro_rows:
+                raise ValueError(
+                    f"micro-chunked WO projection (micro_chunks={chunks}, micro_rows={self.micro_rows}) "
+                    f"cannot execute {source.shape[0]} rows without divisibility by {chunks}"
+                )
         if self._fused_inv_rope:
             pos = self.positions if positions is None else positions
             cs = self.cos_sin_cache if cos_sin_cache is None else cos_sin_cache

@@ -149,14 +149,14 @@ def _b12x_moe_op_supports_preinit(op) -> bool:
 
 
 def _b12x_dynamic_supports_strided_a() -> bool:
+    flag = getattr(fused_moe, "MOE_DYNAMIC_SUPPORTS_STRIDED_A", None)
+    if flag is not None:
+        return bool(flag)
     try:
         from b12x.moe.fused_moe._impl import _DynamicMoELaunch
-    except Exception:
+    except ImportError:
         return False
-    try:
-        return "a_row_stride_bytes" in inspect.signature(_DynamicMoELaunch.__call__).parameters
-    except (TypeError, ValueError):
-        return False
+    return "a_row_stride_bytes" in inspect.signature(_DynamicMoELaunch.__call__).parameters
 
 
 def _is_trellismx_p8_experts(experts) -> bool:
@@ -167,39 +167,29 @@ def _is_trellismx_p8_experts(experts) -> bool:
         return True
     try:
         from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
-
-        return trellismx_p8_attachment(experts) is not None
-    except Exception:
+    except ImportError:
         return False
+    return trellismx_p8_attachment(experts) is not None
 
 
 def _b12x_p8_supports_skip_zero_scatter() -> bool:
     """Feature gate for b12x TrellisMX P8 ``skip_zero_scatter`` / pre-init scatter support."""
     if bool(getattr(fused_moe, "P8_SUPPORTS_SKIP_ZERO_SCATTER", False)):
         return True
-    try:
-        from b12x.moe.fused_moe import trellismx_p8 as _p8_mod
-    except Exception:
-        return False
-    if bool(getattr(_p8_mod, "P8_SUPPORTS_SKIP_ZERO_SCATTER", False)):
-        return True
-    bind_args = getattr(_p8_mod, "_BIND_ARGUMENTS", ())
-    return "skip_zero_scatter" in bind_args and "pre_phase2_event" in bind_args
+    caps_fields = getattr(fused_moe.Caps, "__dataclass_fields__", None)
+    return bool(
+        isinstance(caps_fields, dict)
+        and "skip_zero_scatter" in caps_fields
+        and _b12x_moe_op_supports_preinit(fused_moe.prepared_moe_out)
+    )
 
 
 def _b12x_p8_supports_reserve_sms() -> bool:
     """Feature gate for b12x TrellisMX P8 SM reservation support."""
     if bool(getattr(fused_moe, "P8_SUPPORTS_RESERVE_SMS", False)):
         return True
-    try:
-        from b12x.moe.fused_moe import trellismx_p8 as _p8_mod
-    except Exception:
-        return False
-    if bool(getattr(_p8_mod, "P8_SUPPORTS_RESERVE_SMS", False)):
-        return True
-    query_cls = getattr(_p8_mod, "TrellisMxP8Query", None)
-    fields_map = getattr(query_cls, "__dataclass_fields__", None)
-    return isinstance(fields_map, dict) and "reserve_sms" in fields_map
+    caps_fields = getattr(fused_moe.Caps, "__dataclass_fields__", None)
+    return isinstance(caps_fields, dict) and "reserve_sms" in caps_fields
 
 
 def _p8_state_supports_skip_zero_scatter(variant, state) -> bool:
@@ -735,16 +725,13 @@ class PreparedRoutedExperts:
             and hasattr(fused_moe, "uses_asym_csf_phase2")
             and getattr(self.plan, "_prepared", None) is not None
         ):
-            try:
-                plan_uses_asym_p2 = bool(
-                    fused_moe.uses_asym_csf_phase2(
-                        self.plan,
-                        num_tokens=tokens,
-                        a4_prefill=self.precision.get("a4_prefill"),
-                    )
+            plan_uses_asym_p2 = bool(
+                fused_moe.uses_asym_csf_phase2(
+                    self.plan,
+                    num_tokens=tokens,
+                    a4_prefill=self.precision.get("a4_prefill"),
                 )
-            except Exception:
-                plan_uses_asym_p2 = False
+            )
         self.supports_w1_scale_reuse = bool(getattr(self, "_moe_asym_csf_enabled", False) and plan_uses_asym_p2)
         binding_uses_split_csf = bool(not plan_uses_asym_p2 and len(self.scale_layouts) == 2)
         b12x_allows_skip_w1 = bool(
@@ -784,12 +771,16 @@ class PreparedRoutedExperts:
                 is_dynamic = getattr(launch_plan, "implementation", None) == "dynamic"
                 is_split_materialized = False
                 if is_dynamic:
-                    try:
-                        from b12x.moe.fused_moe._preparation import _plan_uses_split_materialized_dynamic
-
-                        is_split_materialized = bool(_plan_uses_split_materialized_dynamic(launch_plan, caps))
-                    except Exception:
-                        is_split_materialized = False
+                    split_check = getattr(fused_moe, "plan_uses_split_materialized_dynamic", None)
+                    if split_check is None:
+                        try:
+                            from b12x.moe.fused_moe._preparation import (
+                                _plan_uses_split_materialized_dynamic as split_check,
+                            )
+                        except ImportError:
+                            split_check = None
+                    if split_check is not None:
+                        is_split_materialized = bool(split_check(launch_plan, caps))
                 if (
                     getattr(self, "_capacity_skip_zero_scatter", False)
                     and not self.grouped_output

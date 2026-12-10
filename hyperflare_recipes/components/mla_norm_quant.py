@@ -116,6 +116,8 @@ class PreparedMLANormQuant:
             raise ValueError("MLA normalization kv_rope_dim and fuse_kv_rope are mutually exclusive")
         if kv_rope_dim > 0 and not self.supports_kv_rope():
             raise ValueError("installed b12x mla_norm_mxfp8 does not support fused KV RoPE")
+        if fuse_kv_rope and not self.supports_fuse_kv_rope():
+            raise ValueError("installed b12x mla_norm_mxfp8 does not support fuse_kv_rope")
         self.kv_rope_dim = kv_rope_dim
         self.weights, self.query, self.kv = tuple(weights), query, kv
         self.device = projected.device
@@ -123,6 +125,7 @@ class PreparedMLANormQuant:
         self.split_angles = bool(split_angles) if self.fuse_kv_rope else False
         self.write_qbf = bool(write_qbf)
         self.write_scale_rows = bool(write_scale_rows)
+        self._split_k_write_scale_rows: dict[int, bool] = {}
         for weight, width in zip(self.weights, (1280, 512), strict=True):
             if (weight.shape != (width,) or weight.dtype not in (torch.bfloat16, torch.float32)
                     or weight.device != projected.device or not weight.is_contiguous()):
@@ -265,7 +268,10 @@ class PreparedMLANormQuant:
     @property
     def padded_mma_layout(self):
         """Functional: the q_b activation's MMA-scale layout when its tiles have padding rows, else None."""
-        return padded_mma_layout(self.layouts[2:])
+        layouts = getattr(self, "layouts", None)
+        if layouts is None:
+            return None
+        return padded_mma_layout(layouts[2:])
 
     def _allocate_outputs(self, device, mma_pads):
         (query_shape, query_dtype), (kv_shape, kv_dtype), *encoded = self.layouts
@@ -278,6 +284,8 @@ class PreparedMLANormQuant:
                                    fuse_kv_rope=False, split_angles=False, write_scale_rows=None,
                                    fuse_swa_write=False, swa_page_size=128, swa_slot_dtype=torch.int64,
                                    write_kv=True, skip_q8=False):
+        if not fuse_swa_write and not write_kv:
+            raise ValueError("split-K MLA reduce-norm requires write_kv=True when fuse_swa_write=False")
         if not supports_reduce_norm():
             return False
         from b12x.preparation.types import require_prepared
@@ -285,7 +293,7 @@ class PreparedMLANormQuant:
         gemm = require_prepared(projection.plan, "gemm.mm", self.device)
         normalization = require_prepared(self.plan, "quantization.mla_norm_mxfp8", self.device)
         wsr = self.write_scale_rows if write_scale_rows is None else bool(write_scale_rows)
-        return bool(mla_norm_mxfp8.prepare_reduce_norm(
+        ok = bool(mla_norm_mxfp8.prepare_reduce_norm(
             gemm, normalization,
             write_projected=write_projected,
             write_qbf=write_qbf,
@@ -298,11 +306,19 @@ class PreparedMLANormQuant:
             write_kv=write_kv,
             skip_q8=skip_q8,
         ))
+        if ok:
+            if not hasattr(self, "_split_k_write_scale_rows"):
+                self._split_k_write_scale_rows = {}
+            self._split_k_write_scale_rows[projection.plan.handle] = wsr
+        return ok
 
     def project_and_normalize(self, projection, source, encoded_bases, *, mma_pads=None,
                               angles=None, write_projected=False, write_qbf=True, prequantized=False,
                               swa_cache=None, swa_slots=None, swa_page_size=128, write_kv=True,
                               skip_q8=False):
+        if swa_cache is None and not write_kv:
+            raise ValueError("project_and_normalize requires write_kv=True when swa_cache is None")
+        wsr = getattr(self, "_split_k_write_scale_rows", {}).get(projection.plan.handle, self.write_scale_rows)
         query, kv, bases = self._allocate_outputs(source.device, mma_pads)
         shape, stride, dtype = projection.output_layout
         projected = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
@@ -315,14 +331,14 @@ class PreparedMLANormQuant:
                 *self.weights, projected, workspace, query, kv, *bases, swa_cache, swa_slots,
                 projection.plan.handle, self.plan.handle, swa_page_size=swa_page_size,
                 angles=angles, write_projected=write_projected, write_qbf=write_qbf,
-                write_scale_rows=self.write_scale_rows, write_kv=write_kv, skip_q8=skip_q8,
+                write_scale_rows=wsr, write_kv=write_kv, skip_q8=skip_q8,
             )
         else:
             mla_norm_mxfp8.run_reduce_norm(
                 encoded_bases[0], encoded_bases[2], projection.parts[0], projection.parts[1],
                 *self.weights, projected, workspace, query, kv, *bases, projection.plan.handle, self.plan.handle,
                 angles=angles, write_projected=write_projected, write_qbf=write_qbf,
-                write_scale_rows=self.write_scale_rows, skip_q8=skip_q8,
+                write_scale_rows=wsr, skip_q8=skip_q8,
             )
         return projected, query, kv, bases
 
@@ -330,11 +346,21 @@ class PreparedMLANormQuant:
         if self.kv_rope_dim > 0:
             if cos is None or sin is None:
                 raise ValueError("MLA normalization with fused KV RoPE requires cos and sin tensors")
+            if angles is not None:
+                raise ValueError("MLA normalization angles cannot be combined with kv_rope_dim > 0")
             rope_kwargs = {"cos": cos, "sin": sin}
+        elif self.fuse_kv_rope:
+            if cos is not None or sin is not None:
+                raise ValueError("MLA normalization cos/sin requires kv_rope_dim > 0")
+            if angles is None:
+                raise ValueError("MLA normalization with fuse_kv_rope=True requires angles tensor")
+            rope_kwargs = {"angles": angles}
         else:
             if cos is not None or sin is not None:
                 raise ValueError("MLA normalization cos/sin requires kv_rope_dim > 0")
-            rope_kwargs = {"angles": angles} if (self.fuse_kv_rope or angles is not None) else {}
+            if angles is not None:
+                raise ValueError("MLA normalization angles requires fuse_kv_rope=True")
+            rope_kwargs = {}
         if self.query is None:
             query, kv, bases = self._allocate_outputs(projected.device, mma_pads)
             mla_norm_mxfp8.run(projected, *self.weights, query, kv, *bases, plan=self.plan, **rope_kwargs)

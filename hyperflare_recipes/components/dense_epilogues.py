@@ -431,26 +431,25 @@ def run_quantized_projection_accum(
     weight=None,
 ) -> torch.Tensor:
     """Run a functional QuantizedProjection and fuse ``+ residual`` into its epilogue when available."""
-    if hasattr(blockscaled, "run_quantized_dense_residual"):
-        shape, stride, dtype = projection.output_layout
-        output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-        workspace = torch.empty(
-            projection.workspace_nbytes, dtype=torch.uint8, device=source.device
-        )
-        if weight is None:
-            w_values, w_scales = projection.parts[0], projection.parts[1]
-        else:
-            w_values, w_scales = blockscaled.weight_parts(weight)[:2]
-        if blockscaled.run_quantized_dense_residual(
-            projection.plan,
-            source,
-            w_values,
-            w_scales,
-            residual,
-            output,
-            workspace,
-        ):
-            return output
+    shape, stride, dtype = projection.output_layout
+    output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+    workspace = torch.empty(
+        projection.workspace_nbytes, dtype=torch.uint8, device=source.device
+    )
+    if weight is None:
+        w_values, w_scales = projection.parts[0], projection.parts[1]
+    else:
+        w_values, w_scales = blockscaled.weight_parts(weight)[:2]
+    if blockscaled.run_quantized_dense_residual(
+        projection.plan,
+        source,
+        w_values,
+        w_scales,
+        residual,
+        output,
+        workspace,
+    ):
+        return output
     partial = projection(source, weight=weight)
     return residual + partial
 
@@ -810,12 +809,10 @@ class PreparedFusedSwiGLUDown:
             if tensor is not None:
                 record_numeric_tensor(tensor)
 
-        val_shape, row_shape, mma_shape = dense_rows_storage_shapes_aligned(
+        val_shape, _, mma_shape = dense_rows_storage_shapes_aligned(
             self.rows, self.padded_k, k_alignment=self.k_alignment
         )
-        write_scale_rows = False
-        if not write_scale_rows:
-            row_shape = (1, 1)
+        row_shape = (1, 1)
         self.encoded_layout = (
             (val_shape, torch.float8_e4m3fn),
             (row_shape, torch.uint8),
@@ -843,7 +840,7 @@ class PreparedFusedSwiGLUDown:
             swiglu_alpha=float(swiglu_alpha),
             swiglu_beta=float(swiglu_beta),
             residual_capable=self.supports_residual,
-            write_scale_rows=write_scale_rows,
+            write_scale_rows=False,
         )
         self.plan = blockscaled.plan_swiglu_down(
             query, device=device, scratch_bytes=bases_nbytes

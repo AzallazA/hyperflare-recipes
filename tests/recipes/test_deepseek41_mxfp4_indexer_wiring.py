@@ -844,7 +844,11 @@ def test_mxfp4_sm120_parity_and_scratch_accounting_cuda():
         hier_512_1m_bytes = h1m_sel.plan.memory_requirements().scratch_nbytes
         assert dense_bytes <= 20 * 1024 * 1024, f"dense M={dense_rows} scratch too large: {dense_bytes}"
         assert hier_512_256k_bytes <= 40 * 1024 * 1024, f"hier M=512 256K scratch bloated: {hier_512_256k_bytes}"
-        assert hier_512_1m_bytes <= 16 * 1024 * 1024, f"hier M=512 1M scratch bloated: {hier_512_1m_bytes}"
+        # Direct multi-query hierarchical 1M path uses bounded <=128 MiB uint16 block-max scratch
+        # (+ metadata, <=140 MiB total); streaming fallback stays <=16 MiB.
+        h1m_direct_mq = getattr(getattr(getattr(h1m_sel.plan, "_prepared", None), "state", None), "multiquery_hierarchical", None) is not None
+        h1m_limit = (140 if h1m_direct_mq else 16) * 1024 * 1024
+        assert hier_512_1m_bytes <= h1m_limit, f"hier M=512 1M scratch bloated: {hier_512_1m_bytes}"
 
         # Populate caches and verify parity for dense, hier M=512 (256K & 1M), and B1_W8.
         dense_keys = (torch.randn((dense_vis_pages * dense_ps, 128), dtype=torch.bfloat16, device=device, generator=gen) * 0.2).contiguous()

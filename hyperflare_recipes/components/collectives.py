@@ -1129,19 +1129,6 @@ class PreparedReduceScatter:
         _OWNERS[self.handle] = self
 
     @staticmethod
-    def supports_piece_slice(runtime) -> bool:
-        """True when `runtime` is a PCIe DMA channel whose `reduce_scatter` accepts `piece_slice`."""
-        if runtime is None or not _dma(runtime):
-            return False
-        reduce_scatter = getattr(runtime, "reduce_scatter", None)
-        if not callable(reduce_scatter):
-            return False
-        try:
-            return "piece_slice" in inspect.signature(reduce_scatter).parameters
-        except (TypeError, ValueError):
-            return False
-
-    @staticmethod
     def fits(runtime, source, output):
         """True when this runtime can split `source`'s rows into the shard `output` holds."""
         if runtime is None or not row_shard_surfaces(runtime) or source.ndim < 1:

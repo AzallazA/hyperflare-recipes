@@ -112,10 +112,12 @@ class PreparedVocabularyProjection:
         max_rows = None if runtime is None else getattr(runtime, "max_batch_size", None)
         if max_rows is None or self.gather_rows <= max_rows:
             self.gather_chunk = self.gather_rows
-        elif self.gather_rows % max_rows == 0:
-            self.gather_chunk = max_rows
+            self.gather_remainder = 0
         else:
-            self.gather_chunk = 1
+            if max_rows < 1:
+                raise ValueError("vocabulary gather runtime max_batch_size must be positive")
+            self.gather_chunk = max_rows
+            self.gather_remainder = self.gather_rows % max_rows
         self.gathered = output[:self.gather_rows] if columns == output.shape[1] else (
             torch.empty((self.gather_rows, columns), dtype=output.dtype, device=output.device) if buffers is None
             else buffers.zeros((self.gather_rows, columns), output.dtype))
@@ -126,6 +128,19 @@ class PreparedVocabularyProjection:
         )
         self.gather = PreparedAllGather(local_output[:self.gather_chunk], gather_dst, runtime=runtime,
             session=session, coordinator=coordinator, name=f"{name}.gather")
+        if self.gather_remainder:
+            tail_start = self.gather_rows - self.gather_remainder
+            tail_dst = torch.empty((self.gather_remainder, columns), dtype=output.dtype, device=output.device)
+            self.gather_tail = PreparedAllGather(
+                local_output[tail_start:self.gather_rows],
+                tail_dst,
+                runtime=runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name}.gather.tail",
+            )
+        else:
+            self.gather_tail = None
         self.output = output
         self.padded = columns != output.shape[1]
 
@@ -139,6 +154,8 @@ class PreparedVocabularyProjection:
             self.output = None
             if not self.local_only:
                 self.gather.functional(session=session)
+                if self.gather_tail is not None:
+                    self.gather_tail.functional(session=session)
                 self.gathered = None
         return self
 
@@ -151,13 +168,14 @@ class PreparedVocabularyProjection:
             if self.gather_chunk >= self.gather_rows:
                 gathered = self.gather(projected[:self.gather_rows])
             else:
-                gathered = torch.cat(
-                    [
-                        self.gather(projected[start:start + self.gather_chunk])
-                        for start in range(0, self.gather_rows, self.gather_chunk)
-                    ],
-                    dim=0,
-                )
+                full_end = self.gather_rows - self.gather_remainder
+                chunks = [
+                    self.gather(projected[start:start + self.gather_chunk])
+                    for start in range(0, full_end, self.gather_chunk)
+                ]
+                if self.gather_remainder:
+                    chunks.append(self.gather_tail(projected[full_end:self.gather_rows]))
+                gathered = torch.cat(chunks, dim=0)
             if row_indices is None and not self.padded:
                 return gathered
             shape, stride, dtype = self.output_layout
@@ -173,9 +191,13 @@ class PreparedVocabularyProjection:
         if self.gather_chunk >= self.gather_rows:
             gathered = self.gather(projected[:self.gather_rows])
         else:
-            for start in range(0, self.gather_rows, self.gather_chunk):
+            full_end = self.gather_rows - self.gather_remainder
+            for start in range(0, full_end, self.gather_chunk):
                 chunk = self.gather(projected[start:start + self.gather_chunk])
                 self.gathered[start:start + self.gather_chunk].copy_(chunk)
+            if self.gather_remainder:
+                tail = self.gather_tail(projected[full_end:self.gather_rows])
+                self.gathered[full_end:self.gather_rows].copy_(tail)
             gathered = self.gathered
         if row_indices is not None:
             # Indexed reads materialize before the overlapping destination write.

@@ -26,25 +26,12 @@ from ignition.preparation.tuning import declare, register_finalizer
 
 def supports_prefill_mg_q_angles() -> bool:
     """Return True when native b12x prefill MLA exposes fused Q-RoPE via q_angles."""
-    if getattr(mla, "MLA_PREFILL_MG_SUPPORTS_Q_ANGLES", False):
-        return True
-    try:
-        from b12x.attention._shared.mla import prefill_mg
-    except ImportError:
-        return False
-    return bool(getattr(prefill_mg, "MLA_PREFILL_MG_SUPPORTS_Q_ANGLES", False))
+    return bool(getattr(mla, "MLA_PREFILL_MG_SUPPORTS_Q_ANGLES", False))
 
 
 def supports_prefill_mg_mxfp8_inv_rope_out() -> bool:
     """Return True when native b12x prefill MLA exposes fused inv-RoPE MXFP8 output for WO."""
-    has_flag = bool(getattr(mla, "MLA_PREFILL_MG_SUPPORTS_MXFP8_INV_ROPE_OUT", False))
-    if not has_flag:
-        try:
-            from b12x.attention._shared.mla import prefill_mg
-        except ImportError:
-            return False
-        has_flag = bool(getattr(prefill_mg, "MLA_PREFILL_MG_SUPPORTS_MXFP8_INV_ROPE_OUT", False))
-    if not has_flag:
+    if not getattr(mla, "MLA_PREFILL_MG_SUPPORTS_MXFP8_INV_ROPE_OUT", False):
         return False
     return "mxfp8_inv_rope_heads_per_group" in inspect.signature(mla.invocation_from_tensors).parameters
 
@@ -59,11 +46,10 @@ def _mla_bind_accepts_q_angles() -> bool:
 
 
 def _mla_forward_accepts_q_angles() -> bool:
-    try:
-        from b12x.attention._shared.mla.compressed_api import compressed_sparse_mla_decode_forward
-    except ImportError:
-        return False
-    return "q_angles" in inspect.signature(compressed_sparse_mla_decode_forward).parameters
+    return (
+        _mla_bind_accepts_q_angles()
+        and "q_angles_present" in inspect.signature(mla.invocation_from_tensors).parameters
+    )
 
 
 def state_uses_q_rope(state) -> bool:

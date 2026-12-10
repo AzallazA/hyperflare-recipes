@@ -110,11 +110,17 @@ def _apply_validation_agreement_kernel(
 def _pack_confidence_and_valid_kernel(
     Conf,
     Active,
+    Slots,
+    PrefixLimits,
+    Submitted,
     Send,
     CONF_STRIDE,
     B: tl.constexpr,
     D: tl.constexpr,
+    SLOT_OFFSET: tl.constexpr,
+    PL_OFFSET: tl.constexpr,
     SV_OFFSET: tl.constexpr,
+    SUB_OFFSET: tl.constexpr,
     BLOCK_B: tl.constexpr,
 ):
     row = tl.arange(0, BLOCK_B)
@@ -125,7 +131,15 @@ def _pack_confidence_and_valid_kernel(
         v = tl.load(Conf + row * CONF_STRIDE + c, mask=in_b, other=0.0)
         ok &= (v >= 0.0) & (v <= 1.0)
         tl.store(send_f32 + row * D + c, v, mask=in_b)
+    slot = tl.load(Slots + row, mask=in_b, other=-1).to(tl.int64)
+    send_i64 = Send.to(tl.pointer_type(tl.int64))
+    tl.store(send_i64 + (SLOT_OFFSET // 8) + row, slot, mask=in_b)
+    pl = tl.load(PrefixLimits + row, mask=in_b, other=0).to(tl.int32)
+    send_i32 = Send.to(tl.pointer_type(tl.int32))
+    tl.store(send_i32 + (PL_OFFSET // 4) + row, pl, mask=in_b)
+    sub = tl.load(Submitted + row, mask=in_b, other=0) != 0
     tl.store(Send + SV_OFFSET + row, ok.to(tl.uint8), mask=in_b)
+    tl.store(Send + SUB_OFFSET + row, sub.to(tl.uint8), mask=in_b)
 
 
 @triton.jit
@@ -140,7 +154,10 @@ def _unpack_and_publish_confidence_kernel(
     D: tl.constexpr,
     CAP: tl.constexpr,
     OUT_D: tl.constexpr,
+    SLOT_OFFSET: tl.constexpr,
+    PL_OFFSET: tl.constexpr,
     SV_OFFSET: tl.constexpr,
+    SUB_OFFSET: tl.constexpr,
     ROW_BYTES: tl.constexpr,
     WORLD: tl.constexpr,
     BLOCK_CAP: tl.constexpr,
@@ -152,7 +169,11 @@ def _unpack_and_publish_confidence_kernel(
     frame = tl.load(Frame).to(tl.int64)
     frame_base = ConfFrameOut + frame * (CAP * OUT_D)
     recv_f32 = Received.to(tl.pointer_type(tl.float32))
+    recv_i64 = Received.to(tl.pointer_type(tl.int64))
+    recv_i32 = Received.to(tl.pointer_type(tl.int32))
     ROW_FLOATS: tl.constexpr = ROW_BYTES // 4
+    ROW_I64: tl.constexpr = ROW_BYTES // 8
+    ROW_I32: tl.constexpr = ROW_BYTES // 4
     for c in tl.static_range(OUT_D):
         if c < D:
             f_off = row * D + c
@@ -163,13 +184,33 @@ def _unpack_and_publish_confidence_kernel(
             tl.store(frame_base + row * OUT_D + c, tl.where(in_b, masked, 0.0), mask=in_cap)
         else:
             tl.store(frame_base + row * OUT_D + c, 0.0, mask=in_cap)
+    # Rank 0 baseline for cohort agreement across slots, prefix_limits, and submitted.
+    slot_off = (SLOT_OFFSET // 8) + row
+    slot_idx0 = (slot_off // ROW_I64) * (ROW_I64 * WORLD) + (slot_off % ROW_I64)
+    slot0 = tl.load(recv_i64 + slot_idx0, mask=in_b, other=-1)
+    pl_off = (PL_OFFSET // 4) + row
+    pl_idx0 = (pl_off // ROW_I32) * (ROW_I32 * WORLD) + (pl_off % ROW_I32)
+    pl0 = tl.load(recv_i32 + pl_idx0, mask=in_b, other=0)
+    sub_off = SUB_OFFSET + row
+    sub_idx0 = (sub_off // ROW_BYTES) * (ROW_BYTES * WORLD) + (sub_off % ROW_BYTES)
+    sub0 = tl.load(Received + sub_idx0, mask=in_b, other=0) != 0
     sv_acc = tl.full((BLOCK_CAP,), 1, tl.int32)
+    mismatch = tl.zeros((BLOCK_CAP,), dtype=tl.int32)
     for r in tl.static_range(WORLD):
         b_off = SV_OFFSET + row
         b_idx = (b_off // ROW_BYTES) * (ROW_BYTES * WORLD) + r * ROW_BYTES + (b_off % ROW_BYTES)
         sv_r = tl.load(Received + b_idx, mask=in_b, other=0)
         sv_acc &= (sv_r != 0).to(tl.int32)
-    tl.store(ValidOut + row, sv_acc != 0, mask=in_b)
+        sub_idx_r = (sub_off // ROW_BYTES) * (ROW_BYTES * WORLD) + r * ROW_BYTES + (sub_off % ROW_BYTES)
+        sub_r = tl.load(Received + sub_idx_r, mask=in_b, other=0) != 0
+        pl_idx_r = (pl_off // ROW_I32) * (ROW_I32 * WORLD) + r * ROW_I32 + (pl_off % ROW_I32)
+        pl_r = tl.load(recv_i32 + pl_idx_r, mask=in_b, other=0)
+        slot_idx_r = (slot_off // ROW_I64) * (ROW_I64 * WORLD) + r * ROW_I64 + (slot_off % ROW_I64)
+        slot_r = tl.load(recv_i64 + slot_idx_r, mask=in_b, other=-1)
+        row_bad = in_b & ((sub_r != sub0) | (sub0 & ((pl_r != pl0) | (slot_r != slot0))))
+        mismatch |= row_bad.to(tl.int32)
+    all_agree = tl.sum(mismatch, 0) == 0
+    tl.store(ValidOut + row, (sv_acc != 0) & all_agree, mask=in_b)
 
 
 @triton.jit
@@ -327,7 +368,15 @@ class PreparedPackedSpeculativeRound:
                     name=name + ".allocation_validation",
                 ).functional(session=o.session)
         elif runtime is not None and device.type == "cuda" and not self._can_defer_early_prefetch:
-            offsets, size = packed_broadcast_layout((((b, depth), torch.float32), ((b,), torch.bool)))
+            offsets, size = packed_broadcast_layout(
+                (
+                    ((b, depth), torch.float32),
+                    ((b,), torch.int64),
+                    ((b,), torch.int32),
+                    ((b,), torch.bool),
+                    ((b,), torch.bool),
+                )
+            )
             columns = (
                 (size + 15) // 16 * 8
                 if _roce(runtime)
@@ -336,10 +385,13 @@ class PreparedPackedSpeculativeRound:
             row_bytes = columns * 2
             rows = (size + row_bytes - 1) // row_bytes
             fits = (size <= runtime.max_gather_bytes) if _roce(runtime) else (rows <= runtime.max_batch_size)
-            if fits and row_bytes % 4 == 0:
+            if fits and row_bytes % 8 == 0:
                 self.fused_gather = True
                 self.send_shape = (rows, row_bytes)
-                self.sv_offset = offsets[1]
+                self.slot_offset = offsets[1]
+                self.pl_offset = offsets[2]
+                self.sv_offset = offsets[3]
+                self.sub_offset = offsets[4]
                 self.row_bytes = row_bytes
                 send = torch.zeros(self.send_shape, dtype=torch.uint8, device=device)
                 received = torch.zeros((rows, row_bytes * runtime.world_size), dtype=torch.uint8, device=device)
@@ -521,11 +573,17 @@ class PreparedPackedSpeculativeRound:
             torch.library.wrap_triton(_pack_confidence_and_valid_kernel)[(1,)](
                 confidence,
                 proposal.active,
+                slots,
+                prefix_lim,
+                submitted,
                 send,
                 confidence.stride(0),
                 B=batch,
                 D=depth,
+                SLOT_OFFSET=self.slot_offset,
+                PL_OFFSET=self.pl_offset,
                 SV_OFFSET=self.sv_offset,
+                SUB_OFFSET=self.sub_offset,
                 BLOCK_B=triton.next_power_of_2(batch),
                 num_warps=4,
             )
@@ -543,7 +601,10 @@ class PreparedPackedSpeculativeRound:
                 D=depth,
                 CAP=cap,
                 OUT_D=out_d,
+                SLOT_OFFSET=self.slot_offset,
+                PL_OFFSET=self.pl_offset,
                 SV_OFFSET=self.sv_offset,
+                SUB_OFFSET=self.sub_offset,
                 ROW_BYTES=self.row_bytes,
                 WORLD=self.world,
                 BLOCK_CAP=block_cap,
@@ -553,6 +614,7 @@ class PreparedPackedSpeculativeRound:
             admitted = self.allocator(
                 confidence, slots, submitted, source_valid, self.prefix_limits[:batch], o.inputs.query_lengths[:batch]
             )
+            prepublished_raw_history = self._maybe_publish_early_engram(proposal, admitted, row_slots, q_lengths)
         elif self.broadcast is None:
             if slots.is_cuda and can_fuse_prologue:
                 masked_conf = torch.empty((batch, depth), dtype=torch.float32, device=slots.device)
