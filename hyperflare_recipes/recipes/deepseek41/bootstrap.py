@@ -1179,6 +1179,14 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
     return collective, prefill, vocabulary, result, draft_vocabulary
 
 
+def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) -> None:
+    """Release tuning and example owners before retiring preparation scratch pools."""
+    if tight_tp3_resident:
+        session.clear_tuning_owners()
+    if hasattr(session, "release_example_owners"):
+        session.release_example_owners()
+
+
 def _release_dynamic_regions(core_storage, unbacked_dynamic):
     """Unmap VMM backing for dynamic KV/state regions while preserving their virtual reservations."""
     for region in core_storage.dynamic_regions:
@@ -2897,10 +2905,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             examples.clear()
             vision_max = vision_storage = None
             prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
-            if tight_tp3_resident:
-                session.clear_tuning_owners()
-            elif hasattr(session, "release_example_owners"):
-                session.release_example_owners()
+            _release_preparation_session_owners(session, tight_tp3_resident=tight_tp3_resident)
             arena.release_preparation()
             release_unused()
             torch.cuda.empty_cache()
