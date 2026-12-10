@@ -7,16 +7,23 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
+import sys
 
 import torch
 
-from hyperflare_recipes.components.weights import MLPWeights
+from hyperflare_recipes.components.weights import (
+    MLPWeights,
+    SharedColumnReads,
+    _park_on_host,
+    fp4_down_staging_bytes,
+    transient_storage_context,
+)
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
-from ignition.preparation.persistent import persistent_copy, allocated_tensor_bytes
+from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
 
 from .config import ModelConfig, row_shard_attention_encoder_layers
 from .steering import SteeringSidecar
@@ -69,6 +76,25 @@ def main_projection_partition(hidden_size: int, shard, *, block_size: int = 32):
     return None
 
 
+def _parking_pool():
+    """Isolated transient pool for device copies parked on mapped host RAM right after loading."""
+    return transient_storage_context(active_core_storage())
+
+
+def vision_host_parked(vision: dict, host_regions) -> bool:
+    """Whether every vision/aligner tensor lives in one of the package's mapped host regions."""
+    spans = [(region.address, region.address + region.extent) for region in host_regions if not region.closed]
+    tensors = [tensor for name, tensor in vision.items() if name.startswith(("vision.", "aligner."))]
+    return bool(tensors) and all(any(start <= tensor.data_ptr() < end for start, end in spans) for tensor in tensors)
+
+
+def _retain_wo_scale_rows() -> bool:
+    """Retain WO ``scale_rows`` only when ``b12x`` lacks fused inv-RoPE ``run_inv_rope_out``."""
+    from b12x.gemm import wo_projection
+
+    return not hasattr(wo_projection, "run_inv_rope_out")
+
+
 @weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'draft_head'))
 @dataclass(frozen=True)
 class DSparkWeights:
@@ -83,7 +109,8 @@ class DSparkWeights:
     draft_head: object | None = None
 
     @classmethod
-    def load(cls, loader, *, confidence=False, vocabulary_parallel_sampling=False, markov_head_quantization=None):
+    def load(cls, loader, *, confidence=False, vocabulary_parallel_sampling=False, markov_head_quantization=None,
+             park_markov_embedding=None):
         config = loader.config.draft
         last = f"mtp.{config.layers - 1}"
         markov_name = last + ".markov_head.head.weight"
@@ -91,13 +118,21 @@ class DSparkWeights:
         main_rows = main_projection_partition(
             loader.config.text["hidden_size"], loader.shard, block_size=loader.block_size
         )
+        embed_name = last + ".markov_head.embed.weight"
+        if park_markov_embedding is None:
+            markov_embedding = loader.load_tensor(embed_name)
+        else:
+            with _parking_pool():
+                markov_embedding = _park_on_host(
+                    park_markov_embedding, embed_name, loader.load_tensor(embed_name, temporary=True),
+                )
         return cls(tuple(loader.load_layer(i, draft=True) for i in range(config.layers)),
             loader.load_linear("mtp.0.main_proj", rows=main_rows),
             # Keep context_kv ([1536, 5120], ~8.1 MB weight read) replicated: TP4 would save
             # ~6.1 MB/rank (~3.7 us at 1.65 TB/s), less than a second AllGather (~4.5 us).
             loader.load_linear_group(tuple(f"mtp.{i}.attn.wkv" for i in range(config.layers))),
             loader.load_tensor("mtp.0.main_norm.weight"),
-            loader.load_tensor(last + ".norm.weight"), loader.load_tensor(last + ".markov_head.embed.weight"),
+            loader.load_tensor(last + ".norm.weight"), markov_embedding,
             loader.load_padded_tensor(markov_name, rows=loader.shard.padded_partition(129280, alignment=64),
                                       temporary=temporary) if vocabulary_parallel_sampling
             else loader.load_tensor(markov_name, temporary=temporary),
@@ -123,10 +158,15 @@ class ModelWeights:
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
-             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET):
+             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
+             host_allocator=None, policy=None, peers=None):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
+        mem = None if policy is None else policy.memory
+        park_vision = bool(mem is not None and mem.vision_host and host_allocator is not None)
+        park_markov = host_allocator if (mem is not None and mem.markov_embed_host and host_allocator is not None) else None
+        zero_rep_attention = bool(mem is not None and mem.zero_rep_attention)
         before = allocated_tensor_bytes(device)
         with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark,
                                  expert_scale_compression=expert_scale_compression,
@@ -134,13 +174,34 @@ class ModelWeights:
                                  tiered_packer=tiered_packer,
                                  share_expert_slabs=share_expert_slabs,
                                  lcm_shards=lcm_shards,
-                                 trellismx_source=trellismx_source) as loader:
+                                 trellismx_source=trellismx_source,
+                                 host_allocator=host_allocator,
+                                 policy=policy,
+                                 row_shard_attention=row_shard_attention,
+                                 peers=peers) as loader:
             embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
+            if config.vision is not None and park_vision:
+                vision = {}
+                with _parking_pool():
+                    for name in loader._sources:
+                        if name.startswith(("vision.", "aligner.")):
+                            tensor = loader.load_tensor(name, temporary=True)
+                            vision[name] = _park_on_host(host_allocator, name, tensor)
+                            del tensor
+                # Keep the three tiny 10 KiB sentinel vectors resident instead of allocating 2 MiB HostRegions each.
+                for name in loader._sources:
+                    if name.startswith("image_"):
+                        vision[name] = loader.load_tensor(name, temporary=False)
+            else:
+                vision = None
+            if park_vision and torch.device(device).type == "cuda":
+                torch.cuda.empty_cache()
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
             draft = DSparkWeights.load(loader, confidence=confidence,
                 vocabulary_parallel_sampling=vocabulary_parallel_sampling,
-                markov_head_quantization=markov_head_quantization) if dspark else None
+                markov_head_quantization=markov_head_quantization,
+                park_markov_embedding=park_markov) if dspark else None
             if draft is not None:
                 if draft_head_quantization == "nvfp4":
                     draft = replace(draft, draft_head=nvfp4_draft_head(head))
@@ -150,14 +211,21 @@ class ModelWeights:
                     draft = replace(draft, markov_head=nvfp4_draft_head(draft.markov_head))
                 elif markov_head_quantization == "fp8":
                     draft = replace(draft, markov_head=fp8_markov_head(draft.markov_head))
-            vision = ({name: loader.load_tensor(name) for name in loader._sources
-                       if name.startswith(("vision.", "aligner.", "image_"))}
-                      if config.vision is not None else None)
-            replicated_attention = (
-                {i: loader.load_replicated_attention(i)
-                 for i in row_shard_attention_encoder_layers(config)}
-                if row_shard_attention and shard.world_size > 1 else None
-            )
+            if config.vision is not None and not park_vision:
+                vision = {name: loader.load_tensor(name) for name in loader._sources
+                          if name.startswith(("vision.", "aligner.", "image_"))}
+            replicated_attention = None
+            if row_shard_attention and shard.world_size > 1:
+                if zero_rep_attention:
+                    replicated_attention = {
+                        i: loader.load_replicated_attention_sinks(i)
+                        for i in row_shard_attention_encoder_layers(config)
+                    }
+                else:
+                    replicated_attention = {
+                        i: loader.load_replicated_attention(i)
+                        for i in row_shard_attention_encoder_layers(config)
+                    }
         steering = (
             None
             if steering_sidecar is None
@@ -179,7 +247,8 @@ class ModelWeights:
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
-                 share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET):
+                 share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
+                 host_allocator=None, policy=None, row_shard_attention=False, peers=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         self.dspark = dspark
@@ -193,14 +262,77 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.tiered_packer = tiered_packer
         self.share_expert_slabs = bool(share_expert_slabs)
         self.lcm_shards = lcm_shards
+        self.policy = policy
+        self._host_allocator = host_allocator
+        self.peers, self.shared_columns = peers, None
+        mem = None if policy is None else policy.memory
+        pref = None if policy is None else policy.prefill
         self.engram_full_projection = (
             shard.world_size > 1 if engram_full_projection is None
             else bool(engram_full_projection) and shard.world_size > 1
         )
-        super().__init__(manifest, device, progress=progress, prefixes=prefixes)
+        self.engram_projection_gather = bool(
+            self.engram_full_projection
+            and shard.world_size > 1
+            and mem is not None
+            and mem.engram_projection_gather
+        )
+        super().__init__(
+            manifest,
+            device,
+            progress=progress,
+            prefixes=prefixes,
+            retain_linear_scale_rows=False,
+        )
         self.config = ModelConfig.load(manifest.metadata_path)
         self.shard = shard
         self._expert_scale_scratch = {}
+        self._contiguous_attn_layers = (
+            frozenset(row_shard_attention_encoder_layers(self.config))
+            if (
+                row_shard_attention
+                and shard.world_size > 1
+                and mem is not None
+                and mem.zero_rep_attention
+                and (pref is None or pref.weight_prepack)
+            )
+            else frozenset()
+        )
+
+    def __exit__(self, *exc):
+        shared, self.shared_columns = self.shared_columns, None
+        if shared is not None:
+            if exc[0] is None:
+                try:
+                    shared.close()
+                except BaseException:
+                    shared.close_local()
+                    super().__exit__(*sys.exc_info())
+                    raise
+            else:
+                try:
+                    shared.close_local()
+                except Exception:
+                    pass
+        return super().__exit__(*exc)
+
+    def _shared_reads(self):
+        """Read column-sharded projections once per host via peer staging (``SharedColumnReads``)."""
+        if self.peers is None or self.shard.world_size < 2:
+            return None
+        if self.shared_columns is None:
+            group, peer_storage = self.peers
+            c = self.config.text
+            expert_cap = -(-c["n_routed_experts"] // self.shard.world_size) * fp4_down_staging_bytes(
+                c["hidden_size"], c["moe_intermediate_size"], 32
+            )
+            min_dense = -(-max(c["o_groups"] * c["o_lora_rank"], 6144) // 4096) * 4096
+            capacity = max(expert_cap, min_dense)
+            self.shared_columns = SharedColumnReads(group, peer_storage, self.device, capacity)
+        return self.shared_columns
+
+    def _shared_column_reads(self):
+        return self._shared_reads()
 
     def load_experts(self, prefixes, interval, *, scale_compression=..., layer=None, draft=False):
         text = self.config.text
@@ -225,7 +357,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
             swiglu_limit=text["swiglu_limit"], scale_name="scale", projection_names=("w3", "w1", "w2"),
-            scale_compression=compression, scale_scratch=self._expert_scale_scratch)
+            scale_compression=compression, scale_scratch=self._expert_scale_scratch,
+            shared_columns=self._shared_reads())
 
     def load_logical_experts(self, prefixes, interval):
         """Load raw packed logical MXFP4 expert slices ``(w3_u8, w1_u8, w2_u8)`` for canonical atom packing."""
@@ -247,15 +380,34 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 and not (self.trellismx_source is not None
                          and name.startswith("layers.") and ".ffn.experts." in name)}
 
+    def load_replicated_attention_sinks(self, layer):
+        """Load the 256-byte FP32 ``attn_sink`` vector (plus static ``wo_b_full`` when ``policy.memory.rep_wob`` is set)."""
+        text = self.config.text
+        attn = f"layers.{layer}.attn"
+        all_sink = (0, text["num_attention_heads"])
+        result = {
+            "sink_full": self.load_padded_tensor(attn + ".attn_sink", rows=all_sink),
+        }
+        mem = None if self.policy is None else self.policy.memory
+        if mem is not None and mem.rep_wob and isinstance(self, BlockFP8WeightLoader):
+            all_groups = (0, text["o_groups"] * text["o_lora_rank"])
+            result["wo_b_full"] = self.load_attention_wo_b(
+                attn, all_groups, pad=False, retain_scale_rows=_retain_wo_scale_rows(),
+            )
+        return result
+
     def load_replicated_attention(self, layer):
         text = self.config.text
         attn = f"layers.{layer}.attn"
         all_heads = (0, text["num_attention_heads"] * text["head_dim"])
         all_groups = (0, text["o_groups"] * text["o_lora_rank"])
         all_sink = (0, text["num_attention_heads"])
+        wo_kw = {"pad": True}
+        if isinstance(self, BlockFP8WeightLoader):
+            wo_kw["retain_scale_rows"] = _retain_wo_scale_rows()
         return {
             "q_b_full": self.load_linear_group((attn + ".wq_b",), row_ranges=(all_heads,), pad=True),
-            "output_full": self.load_attention_output(attn, all_groups, pad=True),
+            "output_full": self.load_attention_output(attn, all_groups, **wo_kw),
             "sink_full": self.load_padded_tensor(attn + ".attn_sink", rows=all_sink),
         }
 
@@ -266,10 +418,18 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         first, last = shard.padded_partition(8)
         heads = first * 8 * 512, last * 8 * 512
         groups = first * 1024, last * 1024
+        prepack_attn = not draft and layer in getattr(self, "_contiguous_attn_layers", ())
+        qb_kw = {"row_ranges": (heads,), "pad": True}
+        wo_kw = {"pad": True}
+        if isinstance(self, BlockFP8WeightLoader):
+            wo_kw["retain_scale_rows"] = _retain_wo_scale_rows()
+            if prepack_attn:
+                qb_kw["contiguous_pair"] = True
+                wo_kw["contiguous_pair"] = True
         result = {
             "qkv_a": self.load_linear_group((attn + ".wq_a", attn + ".wkv")),
-            "q_b": self.load_linear_group((attn + ".wq_b",), row_ranges=(heads,), pad=True),
-            "output": self.load_attention_output(attn, groups, pad=True),
+            "q_b": self.load_linear_group((attn + ".wq_b",), **qb_kw),
+            "output": self.load_attention_output(attn, groups, **wo_kw),
             "q_norm": self.load_tensor(attn + ".q_norm.weight"),
             "kv_norm": self.load_tensor(attn + ".kv_norm.weight"),
             "sink": self.load_padded_tensor(attn + ".attn_sink", rows=(first * 8, last * 8)),
@@ -347,17 +507,42 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     24, shard.rank, shard.world_size, lcm_shards=self.lcm_shards
                 )
             )
-            engram = {"projection": self.load_linear_columns(prefix + ".engram.wkv",
-                ((head * 256, (head + 1) * 256) for head in engram_heads)),
-                "weight": persistent_copy(self.load_tensor(prefix + ".engram.q_weight", dtype=torch.float32, temporary=True)
-                          * self.load_tensor(prefix + ".engram.k_weight", dtype=torch.float32, temporary=True))}
-            if self.engram_full_projection:
-                engram["projection_full"] = self.load_linear_columns(prefix + ".engram.wkv",
-                    ((head * 256, (head + 1) * 256)
-                     for r in range(shard.world_size)
-                     for head in EmbeddingHeadPartition.rank_heads(
-                         24, r, shard.world_size, lcm_shards=self.lcm_shards
-                     )))
+            weight = persistent_copy(
+                self.load_tensor(prefix + ".engram.q_weight", dtype=torch.float32, temporary=True)
+                * self.load_tensor(prefix + ".engram.k_weight", dtype=torch.float32, temporary=True)
+            )
+            if self.engram_projection_gather and isinstance(self, BlockFP8WeightLoader):
+                # Store only this rank's 1/W shard (51.56 MiB/layer vs 154.69 MiB replicated -> -206.25 MiB/GPU
+                # across L1+L14) packed contiguously as (values, scale_mma) so prefill streams remote rank-blocks.
+                local_proj = self.load_linear_columns(
+                    prefix + ".engram.wkv",
+                    ((head * 256, (head + 1) * 256) for head in engram_heads),
+                    contiguous_pair=True,
+                )
+                engram = {
+                    "projection": local_proj,
+                    "projection_gather": True,
+                    "weight": weight,
+                }
+            else:
+                engram = {
+                    "projection": self.load_linear_columns(
+                        prefix + ".engram.wkv",
+                        ((head * 256, (head + 1) * 256) for head in engram_heads),
+                    ),
+                    "weight": weight,
+                }
+                if self.engram_full_projection:
+                    engram["projection_full"] = self.load_linear_columns(
+                        prefix + ".engram.wkv",
+                        (
+                            (head * 256, (head + 1) * 256)
+                            for r in range(shard.world_size)
+                            for head in EmbeddingHeadPartition.rank_heads(
+                                24, r, shard.world_size, lcm_shards=self.lcm_shards
+                            )
+                        ),
+                    )
         return LayerWeights(result, routed, residual, engram)
 
 

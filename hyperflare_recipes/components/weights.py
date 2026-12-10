@@ -267,6 +267,41 @@ class SharedColumnReads:
         record_numeric_tensor(out)
         return out
 
+    def read_column_ranges(self, loader, source, ranges, outs):
+        """Fill each ``outs[i]`` with ``source[:, ranges[i][0]:ranges[i][1]]`` in one shared pass."""
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        rows, width = source.shape
+        ranges = tuple(ranges)
+        outs = tuple(outs)
+        if len(ranges) != len(outs):
+            raise ValueError("shared column ranges and outputs must have equal length")
+        for (first, last), out in zip(ranges, outs, strict=True):
+            if out.shape != (rows, last - first) or out.dtype != source.dtype:
+                raise ValueError("shared column output must hold the selected columns of every row")
+        block = max(1, min(-(-rows // self.world), self.capacity // (width * source.dtype.itemsize)))
+        for start in range(0, rows, self.world * block):
+            mine = start + self.rank * block
+            if mine < rows:
+                count = min(block, rows - mine)
+                loader._copy(self.view(self.rank, 0, (count, width), source.dtype), source[mine:mine + count],
+                             numeric=False)
+            loader._session.flush()
+            self.exchange()
+            for reader in range(self.world):
+                begin = start + reader * block
+                if begin >= rows:
+                    break
+                count = min(block, rows - begin)
+                staged = self.view(reader, 0, (count, width), source.dtype)
+                for (first, last), out in zip(ranges, outs, strict=True):
+                    if last > first:
+                        out[begin:begin + count].copy_(staged[:, first:last])
+            self.exchange()
+        for out in outs:
+            record_numeric_tensor(out)
+        return outs
+
     def exchange(self):
         """Complete this rank's staging or copies on its GPU, then wait for every rank."""
         import torch
