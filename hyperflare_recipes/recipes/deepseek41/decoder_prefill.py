@@ -72,3 +72,62 @@ class PreparedDecoderSuffix:
             ),
         )
         return DecoderSuffix(metadata, indices, live, torch.where(skipped > 0, starts, 0))
+
+
+def encoder_capacities(requested, prefill_capacities, *, chunk):
+    """Return the prefill capacities that receive an encoder-only twin (``prefill_skip_suffix``)."""
+    if not requested:
+        return ()
+    missing = [capacity for capacity in requested if capacity not in prefill_capacities or capacity <= 128]
+    if missing:
+        raise ValueError(
+            f"prefill_skip_suffix {','.join(map(str, requested))}: "
+            f"{','.join(map(str, missing))} not captured prefill capacities above 128 "
+            f"(ladder {','.join(map(str, prefill_capacities))} for chunk {chunk})"
+        )
+    return tuple(sorted(requested, reverse=True))
+
+
+class PreparedEncoderGeneration:
+    """Encoder-only prefill graph wrapper (graph kind ``encoder_prefill``)."""
+
+    def __init__(self, decoder, batch, records, frame, sequence, *, runtime, coordinator, session, name):
+        from hyperflare_recipes.components.collectives import PreparedAllReduce
+        from ignition.components.sampling import PreparedSampling
+
+        if not getattr(decoder, "encoder_only", False):
+            raise ValueError("encoder-only generation requires an encoder-only decoder")
+        self.decoder, self.batch = decoder, batch
+        self.validation = PreparedAllReduce(
+            batch.validation_input, batch.validation_sum, runtime=runtime,
+            coordinator=coordinator, session=session, name=name + ".validation",
+        )
+        b, rows = batch.inputs, batch.rows
+        self.completion = PreparedSampling(
+            decoder.scratch.logits, batch.requests, b.row_slot_ids[:rows],
+            b.row_generations[:rows], b.live_rows, records, frame, sequence,
+            sample_enabled=b.sample_enabled[:rows],
+        )
+        self.completion.prepare()
+        self.completion.functional(session=session)
+        decoder.release_outputs()
+        self.validation.functional(session=session)
+        self.batch.functional()
+
+    def __call__(self):
+        self._run()
+
+    def observe(self):
+        return self._run(observe=True)
+
+    def _run(self, *, observe=False):
+        validation, present = self.batch.validate()
+        metadata = self.batch.begin(self.validation(validation), present=present)
+        self.decoder(metadata)
+        self.batch.finish(metadata)
+        self.completion.record_completion()
+        if observe:
+            return {
+                "target." + name: getattr(metadata, name)
+                for name in ("live_counts", "starts", "lengths", "query_start_loc", "token_ids", "positions")
+            }

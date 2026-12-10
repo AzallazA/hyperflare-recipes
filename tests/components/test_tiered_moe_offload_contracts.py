@@ -1121,6 +1121,7 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         lcm_shards: object = None
         trellismx_sidecar_sha256: object = None
         trellismx_source: object = None
+        policy: object = None
 
     def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None, include_default_knapsack=False):
         assert weights is None

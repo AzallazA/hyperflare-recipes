@@ -105,8 +105,27 @@ def replicated_attention_layer_bytes(text=TEXT_GEOMETRY) -> int:
     return q_b_bytes + wo_a_bytes + wo_b_bytes + sink_bytes
 
 
-def replicated_attention_bytes(world_size, *, prompt_logprobs=False, mtp_only=False, config=None) -> int:
-    """Per-rank device weight bytes replicated beside decode partitions for row-sharded attention."""
+def replicated_wob_layer_bytes(text=TEXT_GEOMETRY) -> int:
+    """Per-rank device bytes for one layer's replicated MXFP8 ``wo_b`` projection."""
+    groups_rank = text["o_groups"] * text["o_lora_rank"]
+    return mxfp8_packed_bytes(text["hidden_size"], groups_rank)
+
+
+def replicated_attention_bytes(
+    world_size,
+    *,
+    prompt_logprobs=False,
+    mtp_only=False,
+    config=None,
+    zero_rep_attention: bool = False,
+    rep_wob: bool = False,
+) -> int:
+    """Per-rank device weight bytes replicated beside decode partitions for row-sharded attention.
+
+    When ``zero_rep_attention=True`` (TP=3 default via :class:`DeepSeek41TP3Policy`),
+    encoder attention projections are gathered on demand from decode partitions via PCIe DMA
+    (0 replicated projection bytes unless ``rep_wob=True`` replicates ``wo_b`` only).
+    """
     del prompt_logprobs, mtp_only
     if world_size < 2:
         return 0
@@ -114,6 +133,10 @@ def replicated_attention_bytes(world_size, *, prompt_logprobs=False, mtp_only=Fa
         config = ModelConfig({**TEXT_GEOMETRY, **QUALIFIED_ENCODER_SCHEDULE}, {})
     layers = row_shard_attention_encoder_layers(config)
     if not layers:
+        return 0
+    if zero_rep_attention:
+        if rep_wob:
+            return len(layers) * replicated_wob_layer_bytes(config.text)
         return 0
     return len(layers) * replicated_attention_layer_bytes(config.text)
 
