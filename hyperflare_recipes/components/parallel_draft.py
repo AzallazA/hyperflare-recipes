@@ -414,6 +414,7 @@ class PreparedParallelDraftRound:
             bool(getattr(decode_policy, "fuse_decode_prologue", False))
             if fuse_decode_prologue is None else bool(fuse_decode_prologue)
         )
+        self.vocab_fused_summary = bool(getattr(decode_policy, "vocab_fused_summary", False))
         self.overlap_logprobs = bool(
             getattr(decode_policy, "logprob_single_exchange", False)
             or getattr(decode_policy, "fuse_decode_prologue", False)
@@ -934,7 +935,8 @@ class PreparedParallelDraftRound:
                 pending=self.markov_token, seeds=self.seed, offsets=self.base_offset, tokens=self.drafts,
                 tile_masses=self.draft_tile_masses, norm_stats=self.draft_norm_stats,
                 token_limits=o.inputs.query_lengths[:b],
-                confidence=self.draft_confidence, active_steps=active_steps)
+                confidence=self.draft_confidence, active_steps=active_steps,
+                fused_summary=self.vocab_fused_summary)
             self.full_proposal.prepare()
         if self.proposal_only:
             self.operations = None, (), None, None
@@ -980,6 +982,7 @@ class PreparedParallelDraftRound:
             tile_masses=retained.get("tile_masses"), norm_stats=retained.get("norm_stats"),
             token_limits=o.inputs.query_lengths[:b],
             raw_lse=raw_lse, logprob_requested=o.completion.requested if raw_lse is not None else None,
+            fused_summary=self.vocab_fused_summary,
             **index_kwargs)
         target.prepare()
         verify_runtime = (
