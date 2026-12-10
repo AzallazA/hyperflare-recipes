@@ -9,8 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from functools import partial
 import inspect
-import itertools
-import weakref
 
 import torch
 from b12x.moe import fused_moe
@@ -22,22 +20,7 @@ from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_ow
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
-_CSF_DECODE_STREAM_SENTINEL = -3
 _ASYNC_CSF_PERSISTENT_CTAS = 376
-_ASYNC_CSF_OPS = weakref.WeakValueDictionary()
-_ASYNC_CSF_HANDLES = itertools.count(1)
-_ASYNC_CSF_EVENTS: dict[int, torch.cuda.Event] = {}
-
-
-class _AsyncCsfDecodeOp:
-    """AOT-rebindable handle wrapper for async side-stream static ``nvfp4_csf_Pair(plane_select=1)``."""
-
-    def __init__(self, experts, plan, *, cta_cap_kwarg: tuple[str, int] | None = None):
-        self.experts = experts
-        self.plan = plan
-        self.cta_cap_kwarg = cta_cap_kwarg
-        self.handle = next(_ASYNC_CSF_HANDLES)
-        _ASYNC_CSF_OPS[self.handle] = self
 
 
 def _probe_csf_decode_cta_cap(decoder_obj) -> tuple[str, int] | None:
@@ -54,77 +37,27 @@ def _probe_csf_decode_cta_cap(decoder_obj) -> tuple[str, int] | None:
     return None
 
 
-def _resolve_csf_stream(stream_handle: int, device: torch.device):
-    if stream_handle == _CSF_DECODE_STREAM_SENTINEL:
-        from hyperflare_recipes.components import side_streams as _side_streams
-
-        return _side_streams.side_stream(device, "ds41-csf-decode")
-    return torch.cuda.ExternalStream(stream_handle, device=device)
-
-
-def _exec_async_csf_w1(op: _AsyncCsfDecodeOp, scale_storage: list[torch.Tensor]) -> None:
-    impl = getattr(op.experts, "_impl", op.experts)
+def _exec_async_csf_w1(
+    experts,
+    cta_cap_kwarg: tuple[str, int] | None,
+    scale_storage: list[torch.Tensor],
+) -> None:
+    impl = getattr(experts, "_impl", experts)
     decoder = None if impl is None else getattr(impl, "nvfp4_csf", None)
     if decoder is None or not scale_storage:
         return
     from b12x.moe.fused_moe import resolve_scale_buffers, scale_templates
 
-    metadata = scale_templates(op.experts)
-    resolved = resolve_scale_buffers(op.experts, scale_storage)
+    metadata = scale_templates(experts)
+    resolved = resolve_scale_buffers(experts, scale_storage)
     w1_plane = resolved[0].view(metadata.planes[0].dtype).as_strided(
         metadata.planes[0].shape, metadata.planes[0].stride
     )
     w2_plane = resolved[1].view(metadata.planes[1].dtype).as_strided(
         metadata.planes[1].shape, metadata.planes[1].stride
     )
-    extra_kw = {op.cta_cap_kwarg[0]: op.cta_cap_kwarg[1]} if op.cta_cap_kwarg is not None else {}
+    extra_kw = {cta_cap_kwarg[0]: cta_cap_kwarg[1]} if cta_cap_kwarg is not None else {}
     decoder.decode_all(w1_plane, w2_plane, plane_select=1, active=resolved[2], **extra_kw)
-
-
-@torch.library.custom_op("flare::async_csf_decode_w1_start", mutates_args=("scale_storage",))
-def _async_csf_decode_w1_start(
-    anchor: torch.Tensor,
-    scale_storage: list[torch.Tensor],
-    op_handle: int,
-    stream_handle: int,
-) -> None:
-    op = _ASYNC_CSF_OPS[op_handle]
-    if not anchor.is_cuda or stream_handle == 0:
-        _exec_async_csf_w1(op, scale_storage)
-        return
-    main = torch.cuda.current_stream(anchor.device)
-    side = _resolve_csf_stream(stream_handle, anchor.device)
-    side.wait_stream(main)
-    with torch.cuda.stream(side):
-        _exec_async_csf_w1(op, scale_storage)
-        ev = torch.cuda.Event()
-        ev.record(side)
-    _ASYNC_CSF_EVENTS[op_handle] = ev
-
-
-@_async_csf_decode_w1_start.register_fake
-def _fake_async_csf_decode_w1_start(anchor, scale_storage, op_handle, stream_handle):
-    pass
-
-
-@torch.library.custom_op("flare::async_csf_decode_w1_join", mutates_args=("scale_storage",))
-def _async_csf_decode_w1_join(
-    dependency: torch.Tensor,
-    scale_storage: list[torch.Tensor],
-    op_handle: int,
-    stream_handle: int,
-) -> None:
-    del scale_storage
-    if not dependency.is_cuda or stream_handle == 0:
-        return
-    ev = _ASYNC_CSF_EVENTS.pop(op_handle, None)
-    if ev is not None:
-        torch.cuda.current_stream(dependency.device).wait_event(ev)
-
-
-@_async_csf_decode_w1_join.register_fake
-def _fake_async_csf_decode_w1_join(dependency, scale_storage, op_handle, stream_handle):
-    pass
 
 
 def _b12x_moe_op_supports_skip_w1_csf(op) -> bool:
@@ -533,7 +466,10 @@ class PreparedRoutedExperts:
         self.supports_w1_scale_reuse = False
         self.supports_async_csf_decode = False
         self.async_csf_reuses_across_halves = False
-        self._async_csf_op = None
+        self._async_csf_task = None
+        self._async_csf_cta_cap_kwarg = None
+        self._async_csf_sync_pending = False
+        self._device = source.device
         if (
             self._async_csf_enabled
             and experts.has_csf_blocks
@@ -779,11 +715,20 @@ class PreparedRoutedExperts:
             self.supports_async_csf_decode and (plan_uses_asym_p2 or not binding_uses_split_csf)
         )
         cta_cap_kwarg = _probe_csf_decode_cta_cap(decoder_obj) if self.supports_async_csf_decode else None
-        self._async_csf_op = (
-            _AsyncCsfDecodeOp(self.experts, self.plan, cta_cap_kwarg=cta_cap_kwarg)
-            if self.supports_async_csf_decode
-            else None
-        )
+        self._async_csf_cta_cap_kwarg = cta_cap_kwarg
+        self._async_csf_task = None
+        self._async_csf_sync_pending = False
+        if self.supports_async_csf_decode:
+            experts_ref = self.experts
+            device = storage[0].device if storage else getattr(self, "_device", None)
+            if device is not None and device.type == "cuda":
+                from hyperflare_recipes.components import side_streams as _side_streams
+
+                self._async_csf_task = _side_streams.register(
+                    lambda _inputs, outputs: _exec_async_csf_w1(experts_ref, cta_cap_kwarg, outputs),
+                    "ds41-csf-decode",
+                    device,
+                )
         prepared = getattr(self.plan, "_prepared", None)
         state = getattr(prepared, "state", None)
         if state is not None and not self.integrated_routing:
@@ -828,22 +773,40 @@ class PreparedRoutedExperts:
         self.preparation_arena = None
 
     def start_async_csf_w1(self, anchor: torch.Tensor):
-        """Launch static ``nvfp4_csf_Pair(plane_select=1)`` on side stream ``-3`` into forward-local ``scale_storage``."""
-        op = getattr(self, "_async_csf_op", None)
-        if op is None or not getattr(self, "supports_async_csf_decode", False):
+        """Launch static ``nvfp4_csf_Pair(plane_select=1)`` on side stream ``ds41-csf-decode`` into forward-local ``scale_storage``."""
+        if not getattr(self, "supports_async_csf_decode", False):
             return None
         scale_storage = [
             torch.empty_strided(shape, stride, dtype=dtype, device=anchor.device)
             for shape, stride, dtype in self.scale_layouts
         ]
-        stream_h = _CSF_DECODE_STREAM_SENTINEL if anchor.is_cuda else 0
-        _async_csf_decode_w1_start(anchor, scale_storage, op.handle, stream_h)
-        return (scale_storage, op.handle, stream_h)
+        task = getattr(self, "_async_csf_task", None)
+        if anchor.is_cuda and task is not None:
+            task.launch(anchor, (), scale_storage)
+            return (scale_storage, task)
+        if getattr(self, "_async_csf_sync_pending", False):
+            raise RuntimeError(
+                "async CSF W1 decode launch while a previous synchronous launch is still in flight"
+            )
+        _exec_async_csf_w1(
+            self.experts,
+            getattr(self, "_async_csf_cta_cap_kwarg", None),
+            scale_storage,
+        )
+        self._async_csf_sync_pending = True
+        return (scale_storage, None)
 
     def join_async_csf_w1(self, pending, dependency: torch.Tensor) -> list[torch.Tensor]:
         """Join async ``nvfp4_csf_Pair(plane_select=1)`` on main stream before MoE Phase 1."""
-        scale_storage, op_handle, stream_h = pending
-        _async_csf_decode_w1_join(dependency, scale_storage, op_handle, stream_h)
+        if pending is None:
+            raise RuntimeError("async CSF W1 decode join without a preceding launch")
+        scale_storage, task = pending
+        if task is not None:
+            task.join(dependency, (), scale_storage)
+            return scale_storage
+        if not getattr(self, "_async_csf_sync_pending", False):
+            raise RuntimeError("async CSF W1 decode join without a preceding launch")
+        self._async_csf_sync_pending = False
         return scale_storage
 
     def a4_quant_shard(self, source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -971,12 +934,30 @@ class PreparedRoutedExperts:
                 raise ValueError(
                     "skip_w1_csf_decode requires b12x asymmetric CSF support or async CSF decode support"
                 )
+            if skip_w1_csf_decode and scale_storage is None:
+                raise ValueError(
+                    "skip_w1_csf_decode=True requires caller-provided pre-decoded scale_storage"
+                )
             scratch = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
             if scale_storage is not None:
                 if len(scale_storage) != len(self.scale_layouts):
                     raise ValueError(
                         f"caller scale_storage length {len(scale_storage)} != expected {len(self.scale_layouts)}"
                     )
+                for idx, (buf, (s_shape, s_stride, s_dtype)) in enumerate(
+                    zip(scale_storage, self.scale_layouts, strict=True)
+                ):
+                    if (
+                        not isinstance(buf, torch.Tensor)
+                        or tuple(buf.shape) != s_shape
+                        or buf.stride() != s_stride
+                        or buf.dtype != s_dtype
+                        or buf.device != source.device
+                    ):
+                        raise ValueError(
+                            f"caller scale_storage[{idx}] must match prepared layout "
+                            f"(shape={s_shape}, stride={s_stride}, dtype={s_dtype}, device={source.device})"
+                        )
                 if skip_w1_csf_decode and getattr(self, "supports_w1_scale_reuse", False):
                     call_scale_inputs = list(scale_storage)
                     call_scale_storage = []

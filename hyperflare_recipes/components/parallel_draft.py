@@ -218,6 +218,18 @@ def _draft_accepts_param(draft_factory, param_name: str) -> bool:
         return False
 
 
+def _decoder_accepts_prepublished_raw_history(decoder) -> bool:
+    if decoder is None:
+        return False
+    explicit = getattr(decoder, "supports_prepublished_raw_history", None)
+    if explicit is not None:
+        return bool(explicit)
+    try:
+        return "prepublished_raw_history" in inspect.signature(decoder).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _draft_survival_table(
     confidence: torch.Tensor | None,
     *,
@@ -388,7 +400,7 @@ class PreparedParallelDraftRound:
     point_mass_proposal = False
     fuse_decode_prologue = False
     deferred_vocab_norm = False
-    supports_early_engram_publish = True
+    supports_early_engram_publish = False
 
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
@@ -402,7 +414,6 @@ class PreparedParallelDraftRound:
             bool(getattr(decode_policy, "fuse_decode_prologue", False))
             if fuse_decode_prologue is None else bool(fuse_decode_prologue)
         )
-        self.vocab_fused_summary = bool(getattr(decode_policy, "vocab_fused_summary", False))
         self.overlap_logprobs = bool(
             getattr(decode_policy, "logprob_single_exchange", False)
             or getattr(decode_policy, "fuse_decode_prologue", False)
@@ -432,7 +443,6 @@ class PreparedParallelDraftRound:
         self.target_token_capacity = tokens
         self.generate_proposals = generate_proposals
         self.proposal_only = proposal_only
-        self.supports_early_engram_publish = True
         o, b, w = owner, batch, width
         device, blocks = o.pool.backing.device, o.inputs.page_tables.shape[1]
         forwards = o.forwards if forwards is None else forwards
@@ -483,6 +493,7 @@ class PreparedParallelDraftRound:
             **({"compact_logits": True} if request_compact_target_logits else {}),
         )
         self.use_compact_target_logits = bool(not proposal_only and getattr(self.decoder, "compact_logits", False))
+        self.supports_early_engram_publish = _decoder_accepts_prepublished_raw_history(self.decoder)
         self.context = None if proposal_only else forwards.context(
             o.weights,
             self.decoder.auxiliary,
@@ -918,8 +929,7 @@ class PreparedParallelDraftRound:
                 pending=self.markov_token, seeds=self.seed, offsets=self.base_offset, tokens=self.drafts,
                 tile_masses=self.draft_tile_masses, norm_stats=self.draft_norm_stats,
                 token_limits=o.inputs.query_lengths[:b],
-                confidence=self.draft_confidence, active_steps=active_steps,
-                fused_summary=self.vocab_fused_summary)
+                confidence=self.draft_confidence, active_steps=active_steps)
             self.full_proposal.prepare()
         if self.proposal_only:
             self.operations = None, (), None, None
@@ -965,7 +975,6 @@ class PreparedParallelDraftRound:
             tile_masses=retained.get("tile_masses"), norm_stats=retained.get("norm_stats"),
             token_limits=o.inputs.query_lengths[:b],
             raw_lse=raw_lse, logprob_requested=o.completion.requested if raw_lse is not None else None,
-            fused_summary=self.vocab_fused_summary,
             **index_kwargs)
         target.prepare()
         verify_runtime = (

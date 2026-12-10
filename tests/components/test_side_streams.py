@@ -193,19 +193,47 @@ def test_side_streams_view_aliasing_and_overlapping_launch_rejection(monkeypatch
                 raise RuntimeError("injected wait_event failure")
 
         monkeypatch.setattr(torch.cuda, "ExternalStream", lambda s, device=None: _FailingStream())
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FailingStream())
         ev_fail = _FakeEvent()
         side_streams._EVENTS[handle] = ev_fail
         with pytest.raises(RuntimeError, match="injected wait_event failure"):
             wait_on_impl(cuda_dep, [y], handle, 888, True)
+        assert side_streams._EVENTS.get(handle) is ev_fail
+        with pytest.raises(RuntimeError, match="injected wait_event failure"):
+            join_impl(anchor, [x], [y], handle)
         assert side_streams._EVENTS.get(handle) is ev_fail
         side_streams._EVENTS.pop(handle, None)
 
         with pytest.raises(ValueError, match="non-negative"):
             task.wait_on(-1, anchor, (y,))
         with pytest.raises(ValueError, match="non-negative"):
+            task.wait_on(True, anchor, (y,))
+        with pytest.raises(ValueError, match="non-negative"):
             wait_on_impl(anchor, [y], handle, -1, False)
         with pytest.raises(ValueError, match="non-negative"):
+            wait_on_impl(anchor, [y], handle, True, False)
+        with pytest.raises(ValueError, match="non-negative"):
             side_streams._fake_wait_on(anchor, [y], handle, -1, False)
+        with pytest.raises(ValueError, match="non-negative"):
+            side_streams._fake_wait_on(anchor, [y], handle, True, False)
+        with pytest.raises(ValueError, match="non-negative"):
+            side_streams._fake_wait_on(anchor, [y], handle, False, False)
+        with pytest.raises(ValueError, match="CUDA dependency"):
+            side_streams._fake_wait_on(anchor, [y], handle, 0, False)
+
+        def _compiled_wait_on_cpu_dep(dep, out):
+            task.wait_on(0, dep, (out,))
+            return out + 1
+
+        with pytest.raises(Exception, match="CUDA dependency"):
+            torch.compile(_compiled_wait_on_cpu_dep, fullgraph=True, dynamic=False, backend="aot_eager")(anchor, y)
+
+        with FakeTensorMode(shape_env=ShapeEnv()):
+            cuda_fake_a = torch.empty((1,), dtype=torch.bfloat16, device="cuda")
+            cuda_fake_y = torch.empty((8, 4), dtype=torch.bfloat16, device="cuda")
+            side_streams._fake_wait_on(cuda_fake_a, [cuda_fake_y], handle, 0, False)
+            with pytest.raises(ValueError, match="alias|overlap|operand"):
+                side_streams._fake_wait_on(cuda_fake_y[:6], [cuda_fake_y[2:8]], handle, 0, False)
     finally:
         side_streams._EVENTS.pop(handle, None)
         side_streams._TASKS.pop(handle, None)

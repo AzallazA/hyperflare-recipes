@@ -657,8 +657,8 @@ class PreparedPackedSpeculativeRound:
                     )
                 )
             if getattr(self, "validation", None) is not None:
-                prepublished_raw_history = self._maybe_publish_early_engram(proposal, admitted, row_slots, q_lengths)
                 admitted = _run_validation(admitted)
+                prepublished_raw_history = self._maybe_publish_early_engram(proposal, admitted, row_slots, q_lengths)
         else:
             source_valid = (
                 proposal.active
@@ -699,8 +699,8 @@ class PreparedPackedSpeculativeRound:
                         proposal, confidence=confidence, query_lengths=admitted_lengths
                     )
                 )
-            prepublished_raw_history = self._maybe_publish_early_engram(proposal, admitted, row_slots, q_lengths)
             admitted = _run_validation(admitted)
+            prepublished_raw_history = self._maybe_publish_early_engram(proposal, admitted, row_slots, q_lengths)
 
         pad = t.width - s.width
         extra_fields: dict = {}

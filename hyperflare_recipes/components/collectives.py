@@ -647,6 +647,21 @@ class ConcurrentChunkedAllReduce:
         return pending.output
 
 
+def _validate_live_rows_tensor(live_rows, device: torch.device, owner_name: str) -> None:
+    """Validate static trace-time metadata for a dynamic ``live_rows`` tensor (no host sync)."""
+    if live_rows is None:
+        raise ValueError(f"{owner_name} prepared with dynamic live_rows requires live_rows")
+    if (
+        not isinstance(live_rows, torch.Tensor)
+        or live_rows.dtype is not torch.int32
+        or live_rows.device != device
+        or live_rows.numel() != 1
+    ):
+        raise ValueError(
+            f"{owner_name} requires live_rows to be a 1-element int32 tensor on {device}"
+        )
+
+
 class PreparedAllReduce:
     """One fixed-shape reduction through an established b12x PCIe runtime.
 
@@ -726,9 +741,13 @@ class PreparedAllReduce:
                 plan_options["has_addend"] = True
                 self.fused_addend = True
             eager_bytes = getattr(channel, "eager_buffer_bytes", None)
+            if has_live_rows and not _accepts_keyword(getattr(runtime, "plan", None), "has_live_rows"):
+                raise RuntimeError(
+                    "has_live_rows=True requires b12x PCIe oneshot runtime.plan(has_live_rows=...) "
+                    "support (flashinfer#341)"
+                )
             if (has_live_rows and source.ndim >= 2
                     and pcie.channel_has_eager_ptrs(channel)
-                    and _accepts_keyword(getattr(runtime, "plan", None), "has_live_rows")
                     and (eager_bytes is None or source.numel() * source.element_size() <= eager_bytes)):
                 plan_options["has_live_rows"] = True
                 self.dynamic_live_rows = True
@@ -798,8 +817,7 @@ class PreparedAllReduce:
             else:
                 output.copy_(source)
         elif self.dynamic_live_rows:
-            if live_rows is None:
-                raise ValueError("PreparedAllReduce prepared with dynamic live_rows requires live_rows")
+            _validate_live_rows_tensor(live_rows, source.device, "PreparedAllReduce")
             if addend is not None and self.fused_addend:
                 if dependencies:
                     _all_reduce_addend_live_rows_dep(
@@ -1971,11 +1989,11 @@ class PreparedChunkedAllReduce:
             else:
                 shape, stride, dtype = self.output_layout
                 output = torch.empty_strided((rows, *shape[1:]), stride, dtype=dtype, device=source.device)
-        if live_rows is None and any(
+        if any(
             getattr(self.parts[idx], "dynamic_live_rows", False)
             for idx in range(start_part, end_part)
         ):
-            raise ValueError("PreparedChunkedAllReduce prepared with dynamic live_rows requires live_rows")
+            _validate_live_rows_tensor(live_rows, source.device, "PreparedChunkedAllReduce")
         prev = None
         for idx in range(start_part, end_part):
             begin, end = self.bounds[idx]

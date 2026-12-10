@@ -12,6 +12,7 @@ bit-exact BF16 output parity.
 
 from __future__ import annotations
 
+import inspect
 import math
 import weakref
 
@@ -522,6 +523,11 @@ def run_fused_swiglu_down(
     streamk_workspace: torch.Tensor | None = None,
 ) -> None:
     """Execute a prepared fused SwiGLU+quant -> MXFP8 DenseGemm (+ optional residual)."""
+    extra_kwargs = (
+        {"streamk_workspace": streamk_workspace}
+        if streamk_workspace is not None
+        else {}
+    )
     blockscaled.run_swiglu_down(
         plan_from_handle(plan_handle),
         gate_up,
@@ -533,7 +539,7 @@ def run_fused_swiglu_down(
         output,
         residual=residual,
         stream=stream,
-        streamk_workspace=streamk_workspace,
+        **extra_kwargs,
     )
 
 
@@ -739,6 +745,14 @@ def _align_streamk_nbytes(nbytes: int) -> int:
     return 0 if raw <= 0 else ((raw + 3) // 4) * 4
 
 
+def _swiglu_down_query_supports_write_scale_rows() -> bool:
+    """Return True when ``FusedSwiGLUDownQuery`` accepts the ``write_scale_rows`` opt-out."""
+    try:
+        return "write_scale_rows" in inspect.signature(FusedSwiGLUDownQuery).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _carve_sk_workspace(
     ref_ws,
     bases_nbytes: int,
@@ -828,10 +842,11 @@ class PreparedFusedSwiGLUDown:
             if tensor is not None:
                 record_numeric_tensor(tensor)
 
-        val_shape, _, mma_shape = dense_rows_storage_shapes_aligned(
+        val_shape, normal_row_shape, mma_shape = dense_rows_storage_shapes_aligned(
             self.rows, self.padded_k, k_alignment=self.k_alignment
         )
-        row_shape = (1, 1)
+        supports_skip_scale_rows = _swiglu_down_query_supports_write_scale_rows()
+        row_shape = (1, 1) if supports_skip_scale_rows else normal_row_shape
         self.encoded_layout = (
             (val_shape, torch.float8_e4m3fn),
             (row_shape, torch.uint8),
@@ -847,7 +862,7 @@ class PreparedFusedSwiGLUDown:
             workspace, self.encoded_layout, self.rows, device
         )
         limit_finite = limit != float("inf")
-        query = FusedSwiGLUDownQuery(
+        query_kwargs = dict(
             rows=self.rows,
             width=self.width,
             padded_k=self.padded_k,
@@ -859,8 +874,12 @@ class PreparedFusedSwiGLUDown:
             swiglu_alpha=float(swiglu_alpha),
             swiglu_beta=float(swiglu_beta),
             residual_capable=self.supports_residual,
-            write_scale_rows=False,
         )
+        if supports_skip_scale_rows:
+            query_kwargs["write_scale_rows"] = False
+        query = FusedSwiGLUDownQuery(**query_kwargs)
+        self._query = query
+        self._sm_count = sm_count_decl
         self.plan = blockscaled.plan_swiglu_down(
             query, device=device, scratch_bytes=bases_nbytes
         )
@@ -868,19 +887,6 @@ class PreparedFusedSwiGLUDown:
         rows = self.rows
         self._decl_refs: list[object] = [gate_up, output, workspace, self.parts]
         decl_refs = self._decl_refs
-
-        def _sk_bytes_for(state) -> int:
-            if not getattr(state, "uses_128x256", False):
-                return 0
-            return _align_streamk_nbytes(
-                blockscaled.swiglu_down_streamk_bytes(
-                    query.rows,
-                    query.out_features,
-                    query.padded_k,
-                    sm_count_decl,
-                    "cutedsl_128x256_k64",
-                )
-            )
 
         def _prepare_call(state):
             ref_gate_up, ref_output, ref_workspace, ref_parts = decl_refs
@@ -892,8 +898,9 @@ class PreparedFusedSwiGLUDown:
                 ref_workspace, encoded_layout, rows, device
             )
             sk_ws = _carve_sk_workspace(
-                ref_workspace, bases_nbytes, _sk_bytes_for(state), device
+                ref_workspace, bases_nbytes, self.streamk_bytes_for_state(state), device
             )
+            sk_kw = {"streamk_workspace": sk_ws} if sk_ws is not None else {}
             return PreparedCall(
                 run=lambda: state.run(
                     ref_gate_up,
@@ -903,7 +910,7 @@ class PreparedFusedSwiGLUDown:
                     ref_parts[0],
                     ref_parts[1],
                     ref_output,
-                    streamk_workspace=sk_ws,
+                    **sk_kw,
                 ),
                 owners=prime_owners(
                     ref_workspace,
@@ -943,8 +950,9 @@ class PreparedFusedSwiGLUDown:
                 ref_workspace, encoded_layout, rows, device
             )
             sk_ws = _carve_sk_workspace(
-                ref_workspace, bases_nbytes, _sk_bytes_for(state), device
+                ref_workspace, bases_nbytes, self.streamk_bytes_for_state(state), device
             )
+            sk_kw = {"streamk_workspace": sk_ws} if sk_ws is not None else {}
             return PreparedCall(
                 run=lambda: state.run(
                     inp,
@@ -954,7 +962,7 @@ class PreparedFusedSwiGLUDown:
                     ref_parts[0],
                     ref_parts[1],
                     out_buf,
-                    streamk_workspace=sk_ws,
+                    **sk_kw,
                 ),
                 output=out_buf,
                 produce=lambda: inp.copy_(seed),
@@ -986,14 +994,7 @@ class PreparedFusedSwiGLUDown:
 
         def _finalize_preparation() -> None:
             decl_refs[:] = [None, None, None, None]
-            prepared_state = getattr(getattr(self.plan, "_prepared", None), "state", None)
-            if prepared_state is not None:
-                self.streamk_nbytes = _sk_bytes_for(prepared_state)
-            else:
-                total_req = int(self.plan.memory_requirements().scratch_nbytes)
-                self.streamk_nbytes = _align_streamk_nbytes(
-                    max(total_req - bases_nbytes, 0)
-                )
+            _, self.streamk_nbytes = self.scratch_layout()
             if self.output is None:
                 self.encoded_bases = None
                 self.streamk_workspace = None
@@ -1014,6 +1015,46 @@ class PreparedFusedSwiGLUDown:
         register_finalizer(
             session, _finalize_preparation, workspace=self.preparation_arena
         )
+
+    def streamk_bytes_for_state(self, state) -> int:
+        """Return 4-byte-aligned Stream-K scratch bytes required by ``state`` (0 when inactive)."""
+        if state is None or not getattr(state, "uses_128x256", False):
+            return 0
+        streamk_bytes_fn = getattr(blockscaled, "swiglu_down_streamk_bytes", None)
+        if streamk_bytes_fn is None:
+            return 0
+        return _align_streamk_nbytes(
+            streamk_bytes_fn(
+                self._query.rows,
+                self._query.out_features,
+                self._query.padded_k,
+                self._sm_count,
+                "cutedsl_128x256_k64",
+            )
+        )
+
+    def scratch_layout(self) -> tuple[int, int]:
+        """Return ``(bases_nbytes, aligned_streamk_nbytes)`` for this prepared projection."""
+        bases_nbytes = int(self._bases_nbytes)
+        prepared_state = getattr(getattr(self.plan, "_prepared", None), "state", None)
+        if prepared_state is not None:
+            return bases_nbytes, self.streamk_bytes_for_state(prepared_state)
+        total_req = int(self.plan.memory_requirements().scratch_nbytes)
+        return bases_nbytes, _align_streamk_nbytes(max(total_req - bases_nbytes, 0))
+
+    @classmethod
+    def scratch_layout_of(cls, projection) -> tuple[int, int]:
+        """Return ``(bases_nbytes, aligned_streamk_nbytes)`` for a prepared fused SwiGLU-down projection."""
+        if isinstance(projection, cls):
+            return projection.scratch_layout()
+        bases_nbytes = int(getattr(projection, "_bases_nbytes", 0))
+        if bases_nbytes <= 0:
+            bases_nbytes = _mxfp8_activation_bases_nbytes(projection.encoded_layout)
+        sk_nbytes = int(getattr(projection, "streamk_nbytes", 0))
+        if sk_nbytes <= 0:
+            total_req = int(projection.plan.memory_requirements().scratch_nbytes)
+            sk_nbytes = max(total_req - bases_nbytes, 0)
+        return bases_nbytes, _align_streamk_nbytes(sk_nbytes)
 
     def functional(self, *, session):
         if self.output is not None:

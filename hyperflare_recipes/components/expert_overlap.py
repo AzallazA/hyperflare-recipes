@@ -13,7 +13,8 @@ import torch
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.dense_epilogues import (
-    _mxfp8_activation_bases_nbytes,
+    PreparedFusedSwiGLUDown,
+    _align_streamk_nbytes,
     allocate_mxfp8_activation_bases,
     is_fused_swiglu_down_plan,
     mxfp8_bases_from_byte_buffer,
@@ -26,23 +27,16 @@ from ignition.preparation.tuning import register_finalizer
 
 def _fused_swiglu_down_scratch_layout(projection) -> tuple[int, int]:
     """Return ``(bases_nbytes, streamk_nbytes)`` for a prepared fused SwiGLU-down projection."""
-    bases_nbytes = int(getattr(projection, "_bases_nbytes", 0))
-    if bases_nbytes <= 0:
-        bases_nbytes = _mxfp8_activation_bases_nbytes(projection.encoded_layout)
-    total_req = int(projection.plan.memory_requirements().scratch_nbytes)
-    sk_nbytes = max(int(getattr(projection, "streamk_nbytes", 0)), max(total_req - bases_nbytes, 0))
-    if sk_nbytes > 0:
-        sk_nbytes = ((sk_nbytes + 3) // 4) * 4
-    return bases_nbytes, sk_nbytes
+    return PreparedFusedSwiGLUDown.scratch_layout_of(projection)
 
 
 def _carve_streamk_workspace(
     workspace: torch.Tensor, offset: int, nbytes: int
 ) -> torch.Tensor | None:
     """Slice disjoint float32 Stream-K scratch at ``[offset, offset + aligned_nbytes)``."""
-    if nbytes <= 0:
+    aligned_nbytes = _align_streamk_nbytes(nbytes)
+    if aligned_nbytes <= 0:
         return None
-    aligned_nbytes = ((int(nbytes) + 3) // 4) * 4
     if offset < 0 or offset % 4 != 0:
         raise ValueError(f"Stream-K workspace offset must be a non-negative multiple of 4, got {offset}")
     if workspace.nbytes < offset + aligned_nbytes:

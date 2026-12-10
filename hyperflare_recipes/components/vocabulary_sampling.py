@@ -29,6 +29,8 @@ NORM_STATS_WORDS = 4
 _WORDS = tl.constexpr(SUMMARY_WORDS)
 _RAW_STAT_WORD = tl.constexpr(SUMMARY_WORDS - 2)
 _TARGET_DOMAIN = tl.constexpr(TARGET_RNG_DOMAIN)
+# Skip inline PTX `fence.acq_rel.gpu` only under Triton's single-threaded CPU interpreter
+# (matching recipes/inkling2_parallax/*), where inline PTX is unsupported.
 _TRITON_INTERPRET = tl.constexpr(os.environ.get("TRITON_INTERPRET", "0").strip() == "1")
 
 DEFAULT_VERIFY_SCORE_BLOCK = 2048

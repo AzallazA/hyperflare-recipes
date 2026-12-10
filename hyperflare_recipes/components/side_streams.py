@@ -237,11 +237,12 @@ def _fake_launch(anchor, inputs, outputs, handle, stream):
 
 @torch.library.custom_op("flare::side_stream_join", mutates_args=("outputs",))
 def _join(dependency: torch.Tensor, inputs: list[torch.Tensor], outputs: list[torch.Tensor], handle: int) -> None:
-    event = _EVENTS.pop(handle, None)
+    event = _EVENTS.get(handle)
     if event is None:
         raise RuntimeError("side-stream join without a preceding launch of the same task")
-    _record("join", handle)
     torch.cuda.current_stream(dependency.device).wait_event(event)
+    _EVENTS.pop(handle, None)
+    _record("join", handle)
 
 
 @_join.register_fake
@@ -257,8 +258,10 @@ def _wait_on(
     target_stream: int,
     retire: bool = False,
 ) -> None:
-    if target_stream < 0:
-        raise ValueError(f"side-stream wait_on requires a non-negative stream handle, got {target_stream}")
+    if type(target_stream) is not int or target_stream < 0:
+        raise ValueError(
+            f"side-stream wait_on requires a non-negative integer stream handle, got {target_stream!r}"
+        )
     if not dependency.is_cuda:
         raise ValueError(f"side-stream wait_on requires a CUDA dependency tensor, got {dependency.device}")
     event = _EVENTS.get(handle)
@@ -277,6 +280,10 @@ def _wait_on(
 
 @_wait_on.register_fake
 def _fake_wait_on(dependency, outputs, handle, target_stream, retire=False):
-    if isinstance(target_stream, int) and target_stream < 0:
-        raise ValueError(f"side-stream wait_on requires a non-negative stream handle, got {target_stream}")
+    if type(target_stream) is not int or target_stream < 0:
+        raise ValueError(
+            f"side-stream wait_on requires a non-negative integer stream handle, got {target_stream!r}"
+        )
     _check_disjoint(dependency, (), outputs, check_storage=True)
+    if not dependency.is_cuda:
+        raise ValueError(f"side-stream wait_on requires a CUDA dependency tensor, got {dependency.device}")

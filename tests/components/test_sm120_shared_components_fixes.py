@@ -17,6 +17,7 @@ import torch
 from hyperflare_recipes.components import (
     attention_output,
     block_fp8_weights,
+    dense_epilogues,
     expert_overlap,
     mhc,
     mla_norm_quant,
@@ -38,7 +39,7 @@ def test_expert_overlap_bound_mode_streamk_disjoint_from_bases(monkeypatch):
         ((1, 1), torch.uint8),
         ((1, 1, 2, 32, 4, 4), torch.uint8),
     )
-    bases_nbytes = expert_overlap._mxfp8_activation_bases_nbytes(layout)
+    bases_nbytes = dense_epilogues._mxfp8_activation_bases_nbytes(layout)
     sk_nbytes = 1024
 
     class _FakePlan:
@@ -224,16 +225,19 @@ def test_mla_norm_quant_split_k_write_scale_rows_single_source_of_truth(monkeypa
         mla_norm_quant.mla_norm_mxfp8,
         "prepare_reduce_norm",
         lambda *_a, **kw: recorded.append(("prepare", kw["write_scale_rows"])) or True,
+        raising=False,
     )
     monkeypatch.setattr(
         mla_norm_quant.mla_norm_mxfp8,
         "run_reduce_norm",
         lambda *_a, **kw: recorded.append(("run", kw["write_scale_rows"])),
+        raising=False,
     )
     monkeypatch.setattr(
         mla_norm_quant.mla_norm_mxfp8,
         "run_reduce_norm_with_swa",
         lambda *_a, **kw: recorded.append(("run_swa", kw["write_scale_rows"], kw["write_kv"])),
+        raising=False,
     )
 
     class _Proj:
@@ -302,8 +306,8 @@ def test_mla_norm_quant_split_k_project_and_normalize_fullgraph_compile(monkeypa
 
     monkeypatch.setattr(mla_norm_quant, "supports_reduce_norm", lambda: True)
     monkeypatch.setattr(b12x_types, "require_prepared", lambda plan, *_a: plan)
-    monkeypatch.setattr(mla_norm_quant.mla_norm_mxfp8, "prepare_reduce_norm", lambda *_a, **_kw: True)
-    monkeypatch.setattr(mla_norm_quant.mla_norm_mxfp8, "run_reduce_norm", fake_run_reduce_norm)
+    monkeypatch.setattr(mla_norm_quant.mla_norm_mxfp8, "prepare_reduce_norm", lambda *_a, **_kw: True, raising=False)
+    monkeypatch.setattr(mla_norm_quant.mla_norm_mxfp8, "run_reduce_norm", fake_run_reduce_norm, raising=False)
 
     class _Plan:
         def __init__(self, handle_box: torch.Tensor):
@@ -1117,6 +1121,7 @@ def test_dense_epilogues_carve_sk_workspace_rounds_non_aligned_and_rejects_under
         dense_epilogues.blockscaled,
         "swiglu_down_streamk_bytes",
         lambda *_a, **_kw: 13,
+        raising=False,
     )
     prep_arena = ScratchArena(device, overlap=False)
     fused = dense_epilogues.PreparedFusedSwiGLUDown(
@@ -1211,7 +1216,7 @@ def test_moe_skip_zero_scatter_public_predicate_and_fail_fast(monkeypatch):
         )
         return op
 
-    monkeypatch.delattr(fm, "plan_uses_split_materialized_dynamic", raising=False)
+    monkeypatch.setattr(fm, "plan_uses_split_materialized_dynamic", None, raising=False)
     op_missing = _make_moe_op(requested=True, capacity=True)
     with pytest.raises(RuntimeError, match="plan_uses_split_materialized_dynamic"):
         op_missing._finalize_functional()
@@ -1305,6 +1310,557 @@ def test_packed_speculation_missing_decode_policy_attr_defaults_false(monkeypatc
     )
     assert round_op.fuse_decode_prologue is False
     assert round_op.early_engram_publish is False
+
+
+# ---------------------------------------------------------------------------
+# Round-4 fixes: post-validation early Engram, MoE scale_storage & side_streams
+# consolidation, mHC in_place_pre default, SwiGLU write_scale_rows probe,
+# Stream-K scratch unification, and collectives has_live_rows fail-fast/metadata
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("use_broadcast", [False, True])
+def test_packed_speculation_early_engram_runs_after_validation_in_both_branches(use_broadcast):
+    """_maybe_publish_early_engram must run AFTER _run_validation and see post-validation admitted/q_lengths."""
+    from hyperflare_recipes.components import packed_speculation
+    from hyperflare_recipes.components.parallel_draft import DraftProposalState
+
+    events: list[tuple[str, object]] = []
+    batch, width, cap = 2, 3, 4
+    q_lengths = torch.tensor([3, 2, 0, 0], dtype=torch.int32)
+    row_slot_ids = torch.tensor([0, 1, 0, 0], dtype=torch.int32)
+    row_generations = torch.zeros((cap,), dtype=torch.int64)
+    live_rows = torch.tensor([2], dtype=torch.int32)
+    req_state_rows = torch.zeros((cap, 1), dtype=torch.int32)
+
+    owner = SimpleNamespace(
+        inputs=SimpleNamespace(
+            row_slot_ids=row_slot_ids,
+            row_generations=row_generations,
+            query_lengths=q_lengths,
+            live_rows=live_rows,
+            request_state_rows=req_state_rows,
+        ),
+        requests=SimpleNamespace(
+            capacity=cap,
+            generation=torch.zeros((cap,), dtype=torch.int64),
+            status=torch.ones((cap,), dtype=torch.int32),
+        ),
+        frame=torch.tensor([0], dtype=torch.int64),
+    )
+
+    proposal = DraftProposalState(
+        before=torch.zeros((batch,), dtype=torch.int32),
+        active=torch.tensor([True, True]),
+        candidates=torch.zeros((batch, width), dtype=torch.int64),
+        drafts=torch.zeros((batch, width - 1), dtype=torch.int64),
+        valid=torch.ones((batch, width - 1), dtype=torch.bool),
+        base_offset=torch.zeros((batch,), dtype=torch.int64),
+        metadata=None,
+        confidence=torch.full((batch, width - 1), 0.9, dtype=torch.float32),
+    )
+
+    source = SimpleNamespace(
+        owner=owner,
+        batch=batch,
+        width=width,
+        probability_shape=(batch, width - 1, 4),
+        propose=lambda **_kw: proposal,
+        commit_draft_rng=lambda **_kw: None,
+    )
+
+    verify_calls: list[dict] = []
+
+    class _FakeTarget:
+        width = 3
+        target_token_capacity = 6
+        supports_early_engram_publish = True
+        decoder = SimpleNamespace(table_requests=lambda _meta: "engram_handle")
+
+        def verify(self, admitted, **kwargs):
+            verify_calls.append({"admitted": admitted, **kwargs})
+            return "verified"
+
+    op = packed_speculation.PreparedPackedSpeculativeRound.__new__(
+        packed_speculation.PreparedPackedSpeculativeRound
+    )
+    op.source = source
+    op.target = _FakeTarget()
+    op.prefix_limits = torch.tensor([3, 2, 0, 0], dtype=torch.int32)
+    op.confidence_output = torch.zeros((2, cap, width - 1), dtype=torch.float32)
+    op.confidence_head = None
+    op.fused_gather = False
+    op.fuse_decode_prologue = False
+    op.early_engram_publish = True
+    op.world = 2
+    op.validation_shape = (2, cap)
+    op.broadcast = (lambda _bufs: events.append(("broadcast", None))) if use_broadcast else None
+    op.allocator = lambda _conf, _slots, _sub, _sv, _pl, _ql: torch.tensor([True, True])
+
+    def fake_validation(val_buf):
+        events.append(("validation", val_buf[0, :batch].tolist()))
+        # Simulate cross-rank divergence: rank sum == 1 < world (2) so validation rejects the batch!
+        out = torch.zeros_like(val_buf)
+        out[0, 0] = 1.0
+        out[0, 1] = 2.0
+        return out
+
+    op.validation = fake_validation
+
+    def fake_publish(prop, adm, _row_slots, ql):
+        events.append(("early_engram", (adm.tolist(), ql.tolist())))
+        return "published_after_validation"
+
+    op._maybe_publish_early_engram = fake_publish
+
+    result = op()
+    assert result == "verified"
+    event_names = [name for name, _ in events]
+    assert event_names.index("validation") < event_names.index("early_engram")
+    # Post-validation admitted is all-False and q_lengths is zeroed when a submitted row diverges.
+    engram_payload = dict(events)["early_engram"]
+    assert engram_payload == ([False, False], [0, 0])
+    assert verify_calls[-1]["prepublished_raw_history"] == "published_after_validation"
+
+
+def test_parallel_draft_supports_early_engram_publish_gated_on_decoder(monkeypatch):
+    """supports_early_engram_publish is gated on target decoder support and dead vocab_fused_summary is absent."""
+    from hyperflare_recipes.components import parallel_draft
+
+    assert parallel_draft.PreparedParallelDraftRound.supports_early_engram_publish is False
+    assert not hasattr(parallel_draft.PreparedParallelDraftRound, "vocab_fused_summary")
+    assert parallel_draft._decoder_accepts_prepublished_raw_history(None) is False
+
+    class _LegacyDecoder:
+        auxiliary = None
+
+        def __call__(self, metadata, *, draft_ctx=None, draft_surv=None, skip_embed_prefetch=False):
+            return None
+
+    class _NewDecoder:
+        auxiliary = None
+
+        def __call__(self, metadata, *, prepublished_raw_history=None, draft_ctx=None):
+            return None
+
+    class _ExplicitDecoder:
+        auxiliary = None
+        supports_prepublished_raw_history = True
+
+        def __call__(self, metadata):
+            return None
+
+    class _ExplicitDisabledDecoder:
+        auxiliary = None
+        supports_prepublished_raw_history = False
+
+        def __call__(self, metadata, *, prepublished_raw_history=None):
+            return None
+
+    assert parallel_draft._decoder_accepts_prepublished_raw_history(_LegacyDecoder()) is False
+    assert parallel_draft._decoder_accepts_prepublished_raw_history(_NewDecoder()) is True
+    assert parallel_draft._decoder_accepts_prepublished_raw_history(_ExplicitDecoder()) is True
+    assert parallel_draft._decoder_accepts_prepublished_raw_history(_ExplicitDisabledDecoder()) is False
+    assert parallel_draft._decoder_accepts_prepublished_raw_history(lambda metadata: None) is False
+    assert (
+        parallel_draft._decoder_accepts_prepublished_raw_history(
+            lambda metadata, *, prepublished_raw_history=None: None
+        )
+        is True
+    )
+
+    # End-to-end PreparedParallelDraftRound.__init__ gating on target decoder signature.
+    monkeypatch.setattr(
+        parallel_draft,
+        "prepare_batch",
+        lambda *_a, **_kw: SimpleNamespace(
+            validation_input=torch.zeros((2, 2)), validation_sum=torch.zeros((2, 2))
+        ),
+    )
+    monkeypatch.setattr(parallel_draft, "PreparedAllReduce", lambda *_a, **_kw: SimpleNamespace())
+
+    def _make_round(decoder_instance, *, proposal_only: bool = False):
+        owner = SimpleNamespace(
+            vocabulary_parallel_sampling=False,
+            vocabulary_top_k=None,
+            policy=SimpleNamespace(decode=SimpleNamespace(vocab_fused_summary=True)),
+            pool=SimpleNamespace(backing=torch.zeros(1)),
+            inputs=SimpleNamespace(page_tables=torch.zeros((2, 4), dtype=torch.int32)),
+            weights=SimpleNamespace(
+                shard=SimpleNamespace(world_size=1),
+                config=SimpleNamespace(draft=SimpleNamespace(noise_token=0)),
+                draft=SimpleNamespace(markov_head=None),
+            ),
+            requests=SimpleNamespace(capacity=4, vocab_size=8),
+            tables=None,
+            scratch=SimpleNamespace(rows=lambda *_a: None),
+            draft_scratch=SimpleNamespace(rows=lambda *_a: None),
+            session=None,
+            workspace=None,
+            collectives={"runtime": None, "coordinator": None},
+            page_tokens=16,
+            block_size=1,
+            logit_offset=0,
+        )
+        forwards = SimpleNamespace(
+            decoder=lambda *_a, **_kw: decoder_instance,
+            context=lambda *_a, **_kw: None,
+            draft=lambda *_a, **_kw: None,
+        )
+        return parallel_draft.PreparedParallelDraftRound(
+            owner,
+            batch=1,
+            width=1,
+            name="pd.engram_gate",
+            generate_proposals=False,
+            proposal_only=proposal_only,
+            forwards=forwards,
+        )
+
+    r_legacy = _make_round(_LegacyDecoder())
+    assert r_legacy.supports_early_engram_publish is False
+    assert not hasattr(r_legacy, "vocab_fused_summary")
+
+    r_new = _make_round(_NewDecoder())
+    assert r_new.supports_early_engram_publish is True
+    assert not hasattr(r_new, "vocab_fused_summary")
+
+    r_prop_only = _make_round(_NewDecoder(), proposal_only=True)
+    assert r_prop_only.supports_early_engram_publish is False
+
+
+def test_moe_skip_w1_csf_decode_requires_validated_scale_storage():
+    """skip_w1_csf_decode=True rejects scale_storage=None and validates shape/stride/dtype/device."""
+    from hyperflare_recipes.components import moe
+
+    op = moe.PreparedRoutedExperts.__new__(moe.PreparedRoutedExperts)
+    op.output = None
+    op.output_layout = ((4, 8), (8, 1), torch.bfloat16)
+    op.workspace_nbytes = 64
+    op.scale_inputs = []
+    op.scale_layouts = (((4, 8), (8, 1), torch.uint8),)
+    op.integrated_routing = False
+    op.grouped_output = False
+    op.prequantized_input = False
+    op.supports_preinit_scatter = False
+    op.supports_w1_scale_reuse = True
+    op.supports_async_csf_decode = True
+    op.precision = {}
+    op.plan = SimpleNamespace(handle=1)
+
+    src = torch.zeros((4, 8), dtype=torch.bfloat16)
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    weights = torch.ones((4, 2), dtype=torch.float32)
+
+    with pytest.raises(ValueError, match="requires caller-provided pre-decoded scale_storage"):
+        op(src, ids, weights, skip_w1_csf_decode=True, scale_storage=None)
+
+    # Wrong shape
+    with pytest.raises(ValueError, match=r"caller scale_storage\[0\] must match"):
+        op(src, ids, weights, skip_w1_csf_decode=True, scale_storage=[torch.zeros((4, 4), dtype=torch.uint8)])
+
+    # Wrong stride (transposed non-contiguous view of same shape)
+    bad_stride = torch.zeros((8, 4), dtype=torch.uint8).t()
+    assert tuple(bad_stride.shape) == (4, 8) and bad_stride.stride() != (8, 1)
+    with pytest.raises(ValueError, match=r"caller scale_storage\[0\] must match"):
+        op(src, ids, weights, skip_w1_csf_decode=True, scale_storage=[bad_stride])
+
+    # Wrong dtype
+    with pytest.raises(ValueError, match=r"caller scale_storage\[0\] must match"):
+        op(src, ids, weights, skip_w1_csf_decode=True, scale_storage=[torch.zeros((4, 8), dtype=torch.int8)])
+
+    # Wrong device (meta vs cpu)
+    with pytest.raises(ValueError, match=r"caller scale_storage\[0\] must match"):
+        op(
+            src,
+            ids,
+            weights,
+            skip_w1_csf_decode=True,
+            scale_storage=[torch.empty((4, 8), dtype=torch.uint8, device="meta")],
+        )
+
+
+def test_moe_async_csf_consolidated_onto_side_streams_and_guards_lifecycle(monkeypatch):
+    """Async CSF W1 decode reuses side_streams.Task (no bespoke flare:: ops) and guards launch/join lifecycle."""
+    from hyperflare_recipes.components import moe, side_streams
+
+    assert not hasattr(torch.ops.flare, "async_csf_decode_w1_start")
+    assert not hasattr(torch.ops.flare, "async_csf_decode_w1_join")
+    assert not hasattr(moe, "_ASYNC_CSF_OPS")
+    assert not hasattr(moe, "_ASYNC_CSF_EVENTS")
+
+    decoded_calls: list[int] = []
+    monkeypatch.setattr(
+        moe,
+        "_exec_async_csf_w1",
+        lambda _experts, _cta, storage: decoded_calls.append(len(storage)),
+    )
+
+    op = moe.PreparedRoutedExperts.__new__(moe.PreparedRoutedExperts)
+    op.supports_async_csf_decode = True
+    op.scale_layouts = (((4, 8), (8, 1), torch.uint8),)
+    op.experts = SimpleNamespace()
+    op._async_csf_task = None
+    op._async_csf_cta_cap_kwarg = None
+    op._async_csf_sync_pending = False
+
+    anchor = torch.zeros((4, 8), dtype=torch.bfloat16)
+
+    # 1) Synchronous fallback path: join without start fails, overlapping launch fails, clean launch/join succeeds.
+    with pytest.raises(RuntimeError, match="without a preceding launch"):
+        op.join_async_csf_w1(None, anchor)
+    with pytest.raises(RuntimeError, match="without a preceding launch"):
+        op.join_async_csf_w1(([torch.zeros((4, 8), dtype=torch.uint8)], None), anchor)
+
+    pending = op.start_async_csf_w1(anchor)
+    assert decoded_calls == [1]
+    with pytest.raises(RuntimeError, match="still in flight"):
+        op.start_async_csf_w1(anchor)
+    storage = op.join_async_csf_w1(pending, anchor)
+    assert len(storage) == 1 and storage[0].shape == (4, 8)
+    with pytest.raises(RuntimeError, match="without a preceding launch"):
+        op.join_async_csf_w1(pending, anchor)
+
+    # 2) CUDA side_streams.Task path: delegates to Task.launch / Task.join with overlapping/join-without-start guards.
+    class _FakeStream:
+        def __init__(self, handle=0, device=None):
+            self.cuda_stream = handle
+            self.device = device
+
+        def wait_stream(self, _other):
+            pass
+
+        def wait_event(self, _ev):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _FakeEvent:
+        def record(self, _stream):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", lambda handle, device=None: _FakeStream(handle, device))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream(0, device))
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: s)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+
+    handle = 999_992
+    task = side_streams.Task.__new__(side_streams.Task)
+    task.purpose = "ds41-csf-decode"
+    task.run = lambda _ins, outs: decoded_calls.append(len(outs))
+    task.low_priority = False
+    task.high_priority = False
+    task.stream_handle = 4567
+    task.handle = handle
+    side_streams._TASKS[handle] = task
+    side_streams._EVENTS.pop(handle, None)
+    try:
+        # Exercise Task.launch / Task.join lifecycle via side_streams custom ops.
+        launch_impl = side_streams._launch._init_fn
+        join_impl = side_streams._join._init_fn
+        out_bufs = [torch.zeros((4, 8), dtype=torch.uint8)]
+        launch_impl(anchor, [], out_bufs, handle, 4567)
+        assert decoded_calls == [1, 1]
+        with pytest.raises(RuntimeError, match="still in flight"):
+            launch_impl(anchor, [], out_bufs, handle, 4567)
+        join_impl(anchor, [], out_bufs, handle)
+        with pytest.raises(RuntimeError, match="without a preceding launch"):
+            join_impl(anchor, [], out_bufs, handle)
+    finally:
+        side_streams._EVENTS.pop(handle, None)
+        side_streams._TASKS.pop(handle, None)
+
+
+def test_mhc_in_place_pre_defaults_false_and_opt_in_works(monkeypatch):
+    """PreparedMHC defaults in_place_pre to False (opt-in) while honoring explicit in_place_pre=True."""
+    monkeypatch.setattr(mhc, "supports_inplace_post_pre", lambda: False)
+    monkeypatch.setattr(mhc, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mhc, "register_finalizer", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mhc.mhc, "plan", lambda *_a, **_kw: SimpleNamespace(request=lambda **_kw: None))
+
+    rows, hidden = 16, 4096
+    residual = torch.zeros((rows, 4, hidden), dtype=torch.bfloat16)
+    branch = torch.zeros((rows, hidden), dtype=torch.bfloat16)
+    post = torch.zeros((rows, 4), dtype=torch.float32)
+    comb = torch.zeros((rows, 4, 4), dtype=torch.float32)
+    weights = mhc.MHCWeights(
+        fn=torch.zeros((24, 4 * hidden), dtype=torch.float32),
+        scale=torch.ones((3,), dtype=torch.float32),
+        base=torch.zeros((24,), dtype=torch.float32),
+        norm=torch.ones((hidden,), dtype=torch.bfloat16),
+    )
+    scratch = mhc.MHCScratch.allocate(rows, hidden, torch.device("cpu"))
+    common = dict(
+        session=None,
+        name="mhc.in_place_pre",
+        workspace=torch.zeros(64, dtype=torch.uint8),
+        rms_eps=1e-6,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+        norm_eps=1e-6,
+    )
+
+    op_default = mhc.PreparedMHC((residual,), weights, scratch, **common)
+    assert op_default.in_place_pre is False
+
+    op_opt_in = mhc.PreparedMHC((residual,), weights, scratch, in_place_pre=True, **common)
+    assert op_opt_in.in_place_pre is True
+
+    with pytest.raises(ValueError, match="in_place_pre is only supported for operation='pre'"):
+        mhc.PreparedMHC((branch, residual, post, comb), weights, scratch, in_place_pre=True, **common)
+
+
+def test_dense_epilogues_write_scale_rows_probe_and_unified_scratch_layout(monkeypatch):
+    """PreparedFusedSwiGLUDown probes write_scale_rows support and unifies Stream-K scratch sizing."""
+    from dataclasses import dataclass
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.quantization import mxfp8
+    from ignition.preparation.scratch import ScratchArena
+
+    rows, width, out_features = 32, 128, 64
+    values = torch.zeros((out_features, width), dtype=torch.float8_e4m3fn)
+    scale_rows = torch.full((1, out_features, width // 32), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    scale_mma = (
+        torch.full((1, 1, 1, 32, 4, 4), 127, dtype=torch.uint8)
+        .view(torch.float8_e8m0fnu)
+        .permute(3, 4, 1, 5, 2, 0)
+    )
+    weight = MXFP8LinearWeight(
+        weight=mxfp8.MXFP8Rows(values=values, scale_rows=scale_rows, scale_mma=scale_mma),
+        out_features=out_features,
+        in_features=width,
+        padded_in_features=width,
+    )
+
+    @dataclass(frozen=True)
+    class _LegacyQuery:
+        rows: int
+        width: int
+        padded_k: int
+        out_features: int
+        limit_finite: bool
+        limit: float
+        round_silu: bool
+        clamp_after_silu: bool
+        swiglu_alpha: float
+        swiglu_beta: float
+        residual_capable: bool
+
+    captured_queries: list[object] = []
+
+    class _FakePlan:
+        def __init__(self, query, scratch_bytes):
+            self.query = query
+            self._scratch_bytes = scratch_bytes
+            self._prepared = None
+
+        def request(self, **_kw):
+            return SimpleNamespace()
+
+        def memory_requirements(self):
+            return SimpleNamespace(scratch_nbytes=self._scratch_bytes)
+
+    monkeypatch.setattr(dense_epilogues, "FusedSwiGLUDownQuery", _LegacyQuery)
+    monkeypatch.setattr(
+        dense_epilogues.blockscaled,
+        "plan_swiglu_down",
+        lambda q, *, device, scratch_bytes: captured_queries.append(q) or _FakePlan(q, scratch_bytes),
+    )
+    monkeypatch.setattr(dense_epilogues, "declare", lambda _s, _r: None)
+    monkeypatch.setattr(dense_epilogues, "register_finalizer", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dense_epilogues.blockscaled, "swiglu_down_streamk_bytes", lambda *_a, **_kw: 21, raising=False)
+
+    assert dense_epilogues._swiglu_down_query_supports_write_scale_rows() is False
+    fused = dense_epilogues.PreparedFusedSwiGLUDown(
+        torch.zeros((rows, 2 * width), dtype=torch.bfloat16),
+        weight,
+        torch.zeros((rows, out_features), dtype=torch.bfloat16),
+        session=object(),
+        name="sk.legacy_probe",
+        workspace=ScratchArena(torch.device("cpu"), overlap=False),
+    )
+    _, normal_row_shape, _ = dense_epilogues.dense_rows_storage_shapes_aligned(
+        rows, width, k_alignment=fused.k_alignment
+    )
+    assert isinstance(captured_queries[-1], _LegacyQuery)
+    assert fused.encoded_layout[1] == (normal_row_shape, torch.uint8)
+
+    # Unified scratch_layout matches expert_overlap._fused_swiglu_down_scratch_layout.
+    fused.plan._prepared = SimpleNamespace(state=SimpleNamespace(uses_128x256=True))
+    assert fused.scratch_layout() == (fused._bases_nbytes, 24)
+    assert expert_overlap._fused_swiglu_down_scratch_layout(fused) == fused.scratch_layout()
+
+
+def test_collectives_has_live_rows_fails_fast_and_validates_metadata(monkeypatch):
+    """has_live_rows=True fails fast without b12x support; dynamic calls validate static live_rows metadata."""
+    from b12x.comm import pcie
+    from hyperflare_recipes.components import collectives
+
+    class _LegacyOneshotRuntime:
+        world_size = 2
+        algorithm = "oneshot"
+        single_channel = True
+        exchange_group = object()
+
+        def for_stream(self):
+            return SimpleNamespace(eager_buffer_bytes=1 << 20)
+
+        def plan(self, source, out=None, has_addend=False):
+            raise AssertionError("should fail fast before runtime.plan is called")
+
+    monkeypatch.setattr(pcie, "channel_has_eager_ptrs", lambda _ch: True)
+    src = torch.zeros((4, 8), dtype=torch.bfloat16)
+    out = torch.zeros((4, 8), dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match=r"has_live_rows=True requires b12x PCIe oneshot"):
+        collectives.PreparedAllReduce(
+            src,
+            out,
+            runtime=_LegacyOneshotRuntime(),
+            session=None,
+            coordinator=None,
+            name="ar.fail_fast",
+            has_live_rows=True,
+        )
+
+    # Static trace-time metadata validation on PreparedAllReduce.__call__ (no GPU-CPU sync).
+    ar = collectives.PreparedAllReduce.__new__(collectives.PreparedAllReduce)
+    ar.single = False
+    ar.dynamic_live_rows = True
+    ar.fused_addend = False
+    ar.output = out
+    ar.handle = 1
+
+    with pytest.raises(ValueError, match="requires live_rows"):
+        ar(src, live_rows=None)
+    with pytest.raises(ValueError, match="1-element int32 tensor"):
+        ar(src, live_rows=2)
+    with pytest.raises(ValueError, match="1-element int32 tensor"):
+        ar(src, live_rows=torch.tensor([2], dtype=torch.int64))
+    with pytest.raises(ValueError, match="1-element int32 tensor"):
+        ar(src, live_rows=torch.tensor([2, 3], dtype=torch.int32))
+    with pytest.raises(ValueError, match="1-element int32 tensor"):
+        ar(src, live_rows=torch.empty((1,), dtype=torch.int32, device="meta"))
+
+    called: list[int] = []
+    monkeypatch.setattr(collectives, "_all_reduce_live_rows", lambda *_a: called.append(1))
+    ar(src, live_rows=torch.tensor([2], dtype=torch.int32))
+    assert called == [1]
+
+    # PreparedChunkedAllReduce also rejects malformed live_rows before launching any chunk.
+    launched: list[int] = []
+    chunked = collectives.PreparedChunkedAllReduce.__new__(collectives.PreparedChunkedAllReduce)
+    chunked.bounds = [(0, 4)]
+    chunked.parts = [
+        SimpleNamespace(dynamic_live_rows=True, __call__=lambda *_a, **_kw: launched.append(0))
+    ]
+    chunked.output = out
+    with pytest.raises(ValueError, match="1-element int32 tensor"):
+        chunked(src, live_rows=torch.tensor([2], dtype=torch.int64))
+    assert launched == []
 
 
 # ---------------------------------------------------------------------------

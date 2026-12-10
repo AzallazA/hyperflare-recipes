@@ -171,7 +171,7 @@ class PreparedMHC:
             raise ValueError("in_place_pre is only supported for operation='pre'")
         if in_place_post_pre is not None and bool(in_place_post_pre) and self.operation != "post_pre":
             raise ValueError("in_place_post_pre is only supported for operation='post_pre'")
-        self.in_place_pre = bool(self.operation == "pre" and (True if in_place_pre is None else bool(in_place_pre)))
+        self.in_place_pre = bool(self.operation == "pre" and bool(in_place_pre))
         residual = inputs[0 if self.operation == "pre" else 1]
         if residual.ndim != 3 or residual.shape[1] != 4 or residual.dtype != torch.bfloat16:
             raise ValueError("mHC residual requires BF16 [tokens, 4, hidden]")
