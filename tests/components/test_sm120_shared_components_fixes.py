@@ -18,6 +18,7 @@ from hyperflare_recipes.components import (
     expert_overlap,
     mhc,
     mla_norm_quant,
+    mxfp4_indexer,
     vocabulary,
     vocabulary_sampling,
 )
@@ -592,6 +593,36 @@ def test_block_fp8_contiguous_pair_packing_512b_aligned():
     s_ptr = packed.scale_mma.data_ptr()
     assert s_ptr == v_ptr + packed.values.nbytes
     assert v_ptr % 512 == 0 or (s_ptr - v_ptr) % 512 == 0
+
+
+# ---------------------------------------------------------------------------
+# mxfp4_indexer.py: persistent_merge_state skips ctas_per_row=1 (numel == 0)
+# ---------------------------------------------------------------------------
+
+
+def test_mxfp4_indexer_persistent_merge_state_zero_numel_returns_zero(monkeypatch):
+    """Declared persistent_merge_state returns 0 when a candidate uses merge_state_numel == 0."""
+    monkeypatch.setattr(mxfp4_indexer, "_state_supports_persistent_merge_state", lambda _state: True)
+
+    pms_operand = torch.empty((1,), dtype=torch.int32)
+    state_zero = SimpleNamespace(
+        layout=SimpleNamespace(merge_state_numel=0),
+        query=SimpleNamespace(operands={"persistent_merge_state": pms_operand}),
+    )
+    assert mxfp4_indexer._state_needs_persistent_merge_state(state_zero) == 0
+
+    state_nonzero = SimpleNamespace(
+        layout=SimpleNamespace(merge_state_numel=128),
+        query=SimpleNamespace(operands={"persistent_merge_state": pms_operand}),
+    )
+    assert mxfp4_indexer._state_needs_persistent_merge_state(state_nonzero) == 128
+
+    state_attr_zero = SimpleNamespace(
+        merge_state_numel=0,
+        layout=SimpleNamespace(merge_state_numel=64),
+        query=SimpleNamespace(operands={"persistent_merge_state": pms_operand}),
+    )
+    assert mxfp4_indexer._state_needs_persistent_merge_state(state_attr_zero) == 0
 
 
 # ---------------------------------------------------------------------------

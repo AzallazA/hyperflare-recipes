@@ -157,10 +157,12 @@ def _state_needs_persistent_merge_state(state) -> int:
     if state is None or not _state_supports_persistent_merge_state(state):
         return 0
     numel = _layout_merge_state_elements(getattr(state, "layout", None), state=state)
+    if numel <= 0:
+        return 0
     operands = getattr(getattr(state, "query", None), "operands", None)
     has_declared_pms = bool((isinstance(operands, dict) or hasattr(operands, "get")) and operands.get("persistent_merge_state") is not None)
     if has_declared_pms:
-        return max(numel, 1)
+        return numel
     if _state_uses_multiquery(state):
         return 0
     caps = getattr(state, "caps", None)
