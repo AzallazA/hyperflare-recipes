@@ -625,6 +625,43 @@ def test_mxfp4_indexer_persistent_merge_state_zero_numel_returns_zero(monkeypatc
     assert mxfp4_indexer._state_needs_persistent_merge_state(state_attr_zero) == 0
 
 
+def test_mxfp4_indexer_fixture_benchmark_call_skips_merge_state_when_zero(monkeypatch):
+    """fixtures.mxfp4_indexer.benchmark_call omits persistent_merge_state when merge_state_numel == 0."""
+    from hyperflare_recipes.fixtures import mxfp4_indexer as mxfp4_fixture
+
+    fake_inputs = SimpleNamespace(
+        query=torch.zeros((4, 16), dtype=torch.float32),
+        bind_arguments=lambda _state: {"query": torch.zeros((4, 16))},
+        producers=(lambda: None,),
+    )
+    monkeypatch.setattr(mxfp4_fixture, "acquire_inputs", lambda state, arguments, session: fake_inputs)
+    monkeypatch.setattr(mxfp4_fixture, "planned_scratch", lambda specs, workspace: SimpleNamespace(kind="scratch"))
+
+    bind_calls: list[dict] = []
+
+    def make_state(numel: int):
+        def fake_bind(**kwargs):
+            bind_calls.append(dict(kwargs))
+            return SimpleNamespace(bound=kwargs)
+
+        return SimpleNamespace(
+            query=SimpleNamespace(operands={"persistent_merge_state": torch.empty((1,), dtype=torch.int32)}),
+            layout=SimpleNamespace(merge_state_numel=numel, views=(), scratch_specs=lambda: ()),
+            bind=fake_bind,
+            run=lambda _binding: None,
+        )
+
+    call_zero = mxfp4_fixture.benchmark_call(make_state(0), arguments={}, session=None, workspace=None)
+    assert "persistent_merge_state" not in bind_calls[-1]
+    assert len(call_zero.owners) == 3
+
+    call_nonzero = mxfp4_fixture.benchmark_call(make_state(64), arguments={}, session=None, workspace=None)
+    pms = bind_calls[-1].get("persistent_merge_state")
+    assert isinstance(pms, torch.Tensor)
+    assert pms.shape == (64,) and pms.dtype == torch.int32
+    assert len(call_nonzero.owners) == 4
+
+
 # ---------------------------------------------------------------------------
 # CUDA regression tests (SM120): fused_gather cross-rank validation & mHC MXFP8
 # ---------------------------------------------------------------------------

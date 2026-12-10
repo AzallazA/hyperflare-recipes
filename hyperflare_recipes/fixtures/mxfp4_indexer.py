@@ -146,9 +146,10 @@ def benchmark_call(state, *, arguments, session, workspace):
                         numel *= int(dim)
                     need_elems = (numel * v_dtype.itemsize + 3) // 4
                     break
-        merge_state = torch.zeros(
-            (max(need_elems, 1),), dtype=torch.int32, device=inputs.query.device
-        )
+        if need_elems > 0:
+            merge_state = torch.zeros(
+                (need_elems,), dtype=torch.int32, device=inputs.query.device
+            )
     scratch = planned_scratch(state.layout.scratch_specs(), workspace)
     bind_kwargs = dict(inputs.bind_arguments(state))
     if merge_state is not None:
