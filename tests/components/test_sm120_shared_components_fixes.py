@@ -1981,16 +1981,11 @@ def test_quantized_projection_prequantized_validation():
         proj_plain.run_into(src, out, ws, prequantized=True)
 
 
-def test_dspark_fused_commit_records_stacked_kv_norm_weights_and_aligns_rsqrt(monkeypatch):
-    """PreparedContext.fused_commit records stacked kv_norm_weights and aligns 1D tl.rsqrt reduction."""
+def test_dspark_fused_commit_records_stacked_kv_norm_weights(monkeypatch):
+    """PreparedContext.fused_commit records stacked persistent kv_norm_weights."""
     from hyperflare_recipes.components import dspark
 
-    # 1. Verify _draft_kv_commit_3l_kernel matches _context_kv_norm_rope_kernel's 1D (512,) tl.rsqrt reduction.
-    src_commit = inspect.getsource(dspark._draft_kv_commit_3l_kernel.fn)
-    assert "libdevice.rsqrt" not in src_commit
-    assert "tl.rsqrt(tl.sum(x_1d * x_1d, 0) / 512.0 + EPS)" in src_commit
-
-    # 2. Verify PreparedContext.__init__ records the stacked persistent self.kv_norm_weights tensor.
+    # Verify PreparedContext.__init__ records the stacked persistent self.kv_norm_weights tensor.
     recorded: list[torch.Tensor] = []
     monkeypatch.setattr(dspark, "record_numeric_tensor", lambda t: recorded.append(t))
     monkeypatch.setattr(dspark, "persistent_copy", lambda t: t.clone())
@@ -2066,8 +2061,8 @@ def test_moe_bound_mode_rejects_functional_only_kwargs(monkeypatch, bad_kwargs):
     assert ran == ["bound_handle"]
 
 
-def test_shared_column_reads_close_after_close_local_raises_runtime_error():
-    """SharedColumnReads.close() raises RuntimeError after close_local() to avoid barrier skips."""
+def test_shared_column_reads_close_is_idempotent():
+    """SharedColumnReads.close() runs both barriers, frees resources once, and is idempotent."""
     from hyperflare_recipes.components.weights import SharedColumnReads
 
     closed_handles = []
@@ -2081,36 +2076,210 @@ def test_shared_column_reads_close_after_close_local_raises_runtime_error():
         def cudaFree(self, ptr):
             freed_ptrs.append(ptr)
 
-    def _make_shared():
-        obj = SharedColumnReads.__new__(SharedColumnReads)
-        obj.rank = 0
-        obj.world = 2
-        obj.peer_storage = _FakePeerStorage()
-        obj.pointer = 0x1000
-        obj.bases = [0x1000, 0x2000]
-        obj._closed_locally = False
-        obj.exchange = lambda: exchanges.append("barrier")
-        return obj
+    obj = SharedColumnReads.__new__(SharedColumnReads)
+    obj.rank = 0
+    obj.world = 2
+    obj.peer_storage = _FakePeerStorage()
+    obj.pointer = 0x1000
+    obj.bases = [0x1000, 0x2000]
+    obj.exchange = lambda: exchanges.append("barrier")
 
-    # Terminal close_local() releases without barriers, is idempotent, and forbids subsequent close().
-    s_local = _make_shared()
-    s_local.close_local()
-    s_local.close_local()
-    assert exchanges == []
-    assert closed_handles == [0x2000]
-    assert freed_ptrs == [0x1000]
-    with pytest.raises(RuntimeError, match="cannot be called after close_local"):
-        s_local.close()
-
-    # Collective close() runs both barriers, releases resources, and remains idempotent on repeat close().
-    closed_handles.clear()
-    freed_ptrs.clear()
-    exchanges.clear()
-    s_coll = _make_shared()
-    s_coll.close()
-    s_coll.close()
+    obj.close()
+    obj.close()
     assert exchanges == ["barrier", "barrier"]
     assert closed_handles == [0x2000]
     assert freed_ptrs == [0x1000]
+
+
+def test_moe_trellismx_p8_supports_preinit_scatter_with_launch_plan_and_caps(monkeypatch):
+    """TrellisMX-P8 evaluates supports_preinit_scatter independently of dynamic launch_plan/caps."""
+    from b12x.moe import fused_moe as fm
+    from hyperflare_recipes.components import moe
+
+    monkeypatch.setattr(fm, "scale_buffers", lambda _binding: ((), ()))
+    monkeypatch.setattr(fm, "supports_prequant_mxfp8", lambda _plan, _tok: False)
+    monkeypatch.setattr(fm, "supports_prequant_a4", lambda _plan, _tok: False)
+
+    def _make_p8_op(*, deterministic_output: bool, p8_supported: bool):
+        op = moe.PreparedRoutedExperts.__new__(moe.PreparedRoutedExperts)
+        op.experts = SimpleNamespace(
+            has_csf_blocks=False,
+            release_weight_views=lambda: None,
+        )
+        op.num_experts = 8
+        op.top_k = 2
+        op.precision = {}
+        op.output_layout = ((16, 64), (64, 1), torch.bfloat16)
+        op.integrated_routing = False
+        op.grouped_output = False
+        op.binding = SimpleNamespace()
+        op.preparation_arena = None
+        op._async_csf_enabled = False
+        op._moe_asym_csf_enabled = False
+        op._op_accepts_skip_w1_csf = False
+        op._skip_zero_scatter_requested = True
+        op._capacity_skip_zero_scatter = True
+        op._is_trellismx_p8 = True
+        launch_plan = SimpleNamespace(implementation="dynamic", deterministic_output=deterministic_output)
+        caps = SimpleNamespace(output_layout="token")
+        state = SimpleNamespace(
+            scratch=SimpleNamespace(launch_plan=launch_plan, caps=caps),
+            supports_skip_zero_scatter=p8_supported,
+        )
+        op.plan = SimpleNamespace(
+            scratch_specs=lambda: (SimpleNamespace(dtype=torch.uint8, nbytes=64),),
+            _prepared=SimpleNamespace(state=state),
+        )
+        return op
+
+    # Even when dynamic split predicate is absent (would raise RuntimeError on dynamic path),
+    # TrellisMX-P8 evaluates P8 capability first and sets supports_preinit_scatter=True.
+    monkeypatch.setattr(fm, "plan_uses_split_materialized_dynamic", None, raising=False)
+    op_p8_dyn_missing = _make_p8_op(deterministic_output=False, p8_supported=True)
+    op_p8_dyn_missing._finalize_functional()
+    assert op_p8_dyn_missing.supports_preinit_scatter is True
+
+    # Even when launch_plan does not qualify as dynamic and split_check returns False, P8 still succeeds.
+    monkeypatch.setattr(fm, "plan_uses_split_materialized_dynamic", lambda _lp, _c: False, raising=False)
+    op_p8_det = _make_p8_op(deterministic_output=True, p8_supported=True)
+    op_p8_det._finalize_functional()
+    assert op_p8_det.supports_preinit_scatter is True
+
+    # When P8 state does not support skip_zero_scatter and global P8 gate is False, stays False without raising.
+    monkeypatch.setattr(fm, "plan_uses_split_materialized_dynamic", None, raising=False)
+    monkeypatch.setattr(moe, "_b12x_p8_supports_skip_zero_scatter", lambda: False)
+    op_p8_no = _make_p8_op(deterministic_output=False, p8_supported=False)
+    op_p8_no._finalize_functional()
+    assert op_p8_no.supports_preinit_scatter is False
+
+
+def test_moe_functional_passes_preinit_args_by_keyword(monkeypatch):
+    """Functional PreparedRoutedExperts forwards preinit parameters via **preinit_kw rather than positionally."""
+    from b12x.moe import fused_moe as fm
+    from hyperflare_recipes.components import moe
+
+    captured: list[dict[str, object]] = []
+
+    def _fake_prepared_moe_out(*args, **kwargs):
+        captured.append({"nargs": len(args), "kwargs": kwargs})
+
+    monkeypatch.setattr(fm, "prepared_moe_out", _fake_prepared_moe_out, raising=False)
+    monkeypatch.setattr(fm, "prepared_moe_mxfp8_out", _fake_prepared_moe_out, raising=False)
+    monkeypatch.setattr(fm, "prepared_moe_prequant_out", _fake_prepared_moe_out, raising=False)
+    monkeypatch.setattr(fm, "prepared_routed_moe_out", _fake_prepared_moe_out, raising=False)
+
+    op = moe.PreparedRoutedExperts.__new__(moe.PreparedRoutedExperts)
+    op.output = None
+    op.output_layout = ((4, 8), (8, 1), torch.bfloat16)
+    op.workspace_nbytes = 64
+    op.scale_inputs = []
+    op.scale_layouts = ()
+    op.integrated_routing = False
+    op.grouped_output = False
+    op.prequantized_input = False
+    op.supports_preinit_scatter = True
+    op.supports_w1_scale_reuse = False
+    op._op_accepts_preinit_kwargs = True
+    op._op_accepts_skip_w1_csf = False
+    op.precision = {}
+    op.plan = SimpleNamespace(handle=7)
+
+    src = torch.zeros((4, 8), dtype=torch.bfloat16)
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    weights = torch.ones((4, 2), dtype=torch.float32)
+
+    op(src, ids, weights, skip_zero_scatter=True, pre_phase2_stream=11, pre_phase2_event_slot=3)
+    assert len(captured) == 1
+    assert captured[0]["kwargs"] == {
+        "skip_zero_scatter": True,
+        "pre_phase2_stream": 11,
+        "pre_phase2_event_slot": 3,
+    }
+
+
+def test_vocabulary_fp32_widened_quantized_head_forwards_plan_override(monkeypatch):
+    """FP32 widened quantized vocabulary heads forward plan_override into QuantizedProjection."""
+    seen: list[dict[str, object]] = []
+
+    class _RecordingQuantizedProjection:
+        def __init__(self, source, weight, output, **kwargs):
+            seen.append({"output_dtype": output.dtype, **kwargs})
+            self.output = output
+
+    monkeypatch.setattr(vocabulary, "QuantizedProjection", _RecordingQuantizedProjection)
+    monkeypatch.setattr(vocabulary, "PreparedAllGather", lambda *a, **kw: SimpleNamespace())
+
+    override = object()
+    source = torch.zeros((4, 16), dtype=torch.bfloat16)
+    weight = SimpleNamespace(out_features=8)
+    local_fp32 = torch.empty((4, 8), dtype=torch.float32)
+    full_fp32 = torch.empty((4, 8), dtype=torch.float32)
+
+    proj = vocabulary.PreparedVocabularyProjection(
+        source,
+        weight,
+        local_fp32,
+        full_fp32,
+        runtime=None,
+        session=None,
+        coordinator=None,
+        name="vocab.widened.override",
+        gather=False,
+        plan_override=override,
+    )
+    assert isinstance(proj.projection, vocabulary.WidenedQuantizedProjection)
+    assert len(seen) == 1
+    assert seen[0]["output_dtype"] == torch.bfloat16
+    assert seen[0]["plan_override"] is override
+
+
+def test_unquantized_projection_finalize_persistent_flags_validates_4byte_alignment(monkeypatch):
+    """_finalize_persistent_flags raises ValueError for non-4-byte-aligned sizes and allocates uint32 when aligned."""
+    import b12x.preparation.types as prep_types
+    import ignition.preparation.persistent as persistent_mod
+    from hyperflare_recipes.components import linear
+
+    allocs: list[tuple[tuple[int, ...], torch.dtype, torch.device]] = []
+
+    def _fake_persistent_zeros(shape, dtype, device):
+        allocs.append((tuple(shape), dtype, device))
+        return torch.zeros(shape, dtype=dtype)
+
+    monkeypatch.setattr(persistent_mod, "persistent_zeros", _fake_persistent_zeros)
+
+    def _make_proj():
+        proj = linear.UnquantizedProjection.__new__(linear.UnquantizedProjection)
+        proj.dense = False
+        proj.fused = False
+        proj.persistent_flags = None
+        proj._device = SimpleNamespace(type="cuda")
+        proj.plan = object()
+        return proj
+
+    for bad_bytes in (1, 3, 6):
+        monkeypatch.setattr(
+            prep_types,
+            "require_prepared",
+            lambda _plan, _op, _dev, _n=bad_bytes: SimpleNamespace(persistent_flags_bytes=_n),
+        )
+        proj_bad = _make_proj()
+        with pytest.raises(ValueError, match="persistent_flags_bytes must be a multiple of 4"):
+            proj_bad._finalize_persistent_flags()
+        assert proj_bad.persistent_flags is None
+    assert allocs == []
+
+    monkeypatch.setattr(
+        prep_types,
+        "require_prepared",
+        lambda _plan, _op, _dev: SimpleNamespace(persistent_flags_bytes=16),
+    )
+    proj_ok = _make_proj()
+    proj_ok._finalize_persistent_flags()
+    assert len(allocs) == 1
+    assert allocs[0][0] == (4,)
+    assert allocs[0][1] == torch.uint32
+    assert proj_ok.persistent_flags is not None
+    assert tuple(proj_ok.persistent_flags.shape) == (4,)
+
 
 

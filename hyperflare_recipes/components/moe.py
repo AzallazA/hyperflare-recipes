@@ -594,7 +594,14 @@ class PreparedRoutedExperts:
             scratch_plan = getattr(variant, "scratch", None)
             launch_plan = getattr(scratch_plan, "launch_plan", None)
             caps = getattr(scratch_plan, "caps", None)
-            if launch_plan is not None and caps is not None:
+            if getattr(self, "_is_trellismx_p8", False):
+                if (
+                    getattr(self, "_capacity_skip_zero_scatter", False)
+                    and not self.grouped_output
+                    and _p8_state_supports_skip_zero_scatter(variant, state)
+                ):
+                    self.supports_preinit_scatter = True
+            elif launch_plan is not None and caps is not None:
                 is_dynamic = getattr(launch_plan, "implementation", None) == "dynamic"
                 qualifies_dynamic = (
                     is_dynamic
@@ -615,13 +622,6 @@ class PreparedRoutedExperts:
                 is_split_materialized = bool(split_check(launch_plan, caps)) if (qualifies_dynamic and callable(split_check)) else False
                 if getattr(self, "_capacity_skip_zero_scatter", False) and is_split_materialized:
                     self.supports_preinit_scatter = True
-            elif (
-                getattr(self, "_is_trellismx_p8", False)
-                and getattr(self, "_capacity_skip_zero_scatter", False)
-                and not self.grouped_output
-                and _p8_state_supports_skip_zero_scatter(variant, state)
-            ):
-                self.supports_preinit_scatter = True
         self.experts.release_weight_views()
         if self.experts.has_csf_blocks and self.preparation_arena is not None:
             self.preparation_arena.register_preparation_release(
@@ -788,10 +788,14 @@ class PreparedRoutedExperts:
                     torch.empty_strided(s_shape, s_stride, dtype=s_dtype, device=source.device)
                     for s_shape, s_stride, s_dtype in self.scale_layouts
                 ]
-            preinit_tail = (
-                (bool(skip_zero_scatter), pre_phase2_stream, pre_phase2_event_slot)
+            preinit_kw = (
+                {
+                    "skip_zero_scatter": bool(skip_zero_scatter),
+                    "pre_phase2_stream": pre_phase2_stream,
+                    "pre_phase2_event_slot": pre_phase2_event_slot,
+                }
                 if getattr(self, "_op_accepts_preinit_kwargs", False)
-                else ()
+                else {}
             )
             asym_csf_kw = (
                 {"skip_w1_csf_decode": bool(skip_w1_csf_decode)}
@@ -811,17 +815,17 @@ class PreparedRoutedExperts:
                     raise ValueError("prequantized functional experts require a_scales")
                 prepared_moe_mxfp8_out(source, a_scales, weights, ids, output, scratch, call_scale_inputs,
                     call_scale_storage, self.plan.handle, True, None, None, None, None, None, False,
-                    self.precision.get("a4_prefill"), *preinit_tail, **asym_csf_kw)
+                    self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)
             elif a_scales is not None:
                 raise ValueError("a_scales requires prequantized MXFP8 expert preparation")
             elif prequant_a_values is not None and prequant_a_scales is not None:
                 prepared_moe_prequant_out(source, prequant_a_values, prequant_a_scales, weights, ids, output,
                     scratch, call_scale_inputs, call_scale_storage, self.plan.handle, True, None, None, None,
-                    None, None, False, self.precision.get("a4_prefill"), *preinit_tail, **asym_csf_kw)
+                    None, None, False, self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)
             else:
                 prepared_moe_out(source, weights, ids, output, scratch, call_scale_inputs, call_scale_storage,
                     self.plan.handle, True, None, None, None, None, None, False,
-                    self.precision.get("a4_prefill"), *preinit_tail, **asym_csf_kw)
+                    self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)
             result = output
             if self.grouped_output:
                 from hyperflare_recipes.components.collectives import WeightedGroupSource

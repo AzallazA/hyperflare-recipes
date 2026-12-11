@@ -22,7 +22,7 @@ class WidenedQuantizedProjection:
     """
 
     def __init__(self, source, weight, output, *, session, name, activation_mode="a16", workspace=None,
-                 rounded=None):
+                 rounded=None, plan_override=None):
         if output.dtype != torch.float32 or output.shape != (source.shape[0], weight.out_features):
             raise ValueError("widened projection requires an FP32 [rows, out_features] output")
         if rounded is None:
@@ -32,7 +32,8 @@ class WidenedQuantizedProjection:
         self.output = output
         self.dtype = output.dtype
         self.projection = QuantizedProjection(source, weight, rounded, session=session, name=name,
-                                              activation_mode=activation_mode, workspace=workspace)
+                                              activation_mode=activation_mode, workspace=workspace,
+                                              plan_override=plan_override)
 
     def functional(self, *, session):
         """Allocate the kernel's BF16 output and the FP32 result inside each forward."""
@@ -87,11 +88,12 @@ class PreparedVocabularyProjection:
         else:
             if local_output.dtype == torch.float32:
                 self.projection = WidenedQuantizedProjection(source, weight, local_output,
-                    session=session, name=f"{name}.projection", activation_mode=activation_mode, workspace=workspace)
+                    session=session, name=f"{name}.projection", activation_mode=activation_mode, workspace=workspace,
+                    plan_override=plan_override)
             else:
                 self.projection = QuantizedProjection(source, weight, local_output,
                     session=session, name=f"{name}.projection", activation_mode=activation_mode, workspace=workspace,
-                    **({"plan_override": plan_override} if plan_override is not None else {}))
+                    plan_override=plan_override)
         self.local_only = not gather
         if self.local_only:
             self.output = local_output if row_indices is None else output

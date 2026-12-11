@@ -298,6 +298,8 @@ class UnquantizedProjection:
         nbytes = int(getattr(state, "persistent_flags_bytes", 0))
         if nbytes <= 0:
             return
+        if nbytes % 4 != 0:
+            raise ValueError(f"persistent_flags_bytes must be a multiple of 4, got {nbytes}")
         self.persistent_flags = persistent_zeros((nbytes // 4,), torch.uint32, self._device)
 
     def functional(self, *, session, release_weight=False):
@@ -324,8 +326,6 @@ class UnquantizedProjection:
         rhs = self.weight if weight is None else weight
         if self.dense:
             sm103_projection.dense_out(source, rhs, output, self.plan.handle)
-            if getattr(self, "alpha", 1.0) != 1.0:
-                output.mul_(self.alpha)
             return output
         if self.fused:
             expected_source = (self.options["ROWS"], self.options["K"])
