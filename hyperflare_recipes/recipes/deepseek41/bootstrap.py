@@ -776,7 +776,7 @@ class PreparationConfig(BasePreparationConfig):
         if kept is None:
             return ladder
         allowed = set(ladder)
-        allowed.update((16, 32, 64, 128))
+        allowed.update((16, 64, 128))
         if self.prefill_chunk_size % 768 == 0:
             allowed.update(range(768, self.prefill_chunk_size + 1, 768))
         if self.prefill_chunk_size % 512 == 0:
@@ -2329,7 +2329,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         )
         extra_host_regions.extend(requests_host)
         inputs = BatchInputs.allocate(
-            config.prefill_chunk_size, blocks, device, capacity=slots, steering=has_steering,
+            config.prefill_chunk_size, blocks, device, capacity=slots, steering=has_steering, persistent=True,
         )
         admission_host_alloc = (
             core_storage.host_allocate
