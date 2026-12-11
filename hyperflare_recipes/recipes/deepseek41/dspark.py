@@ -37,7 +37,7 @@ _DRAFT_HEAD_ACT_SCALES: WeakKeyDictionary[object, dict[tuple[str, int | None, fl
 
 def _persistent_draft_head_act_scale(device: torch.device, value: float) -> torch.Tensor:
     """Allocate a 4-byte persistent FP32 activation_global_scale tensor in CoreStorage (0 MiB KV impact)."""
-    from ignition.preparation.persistent import active_core_storage, persistent_full
+    from ignition.preparation.persistent import active_core_storage, persistent_empty
 
     dev = torch.device(device)
     storage = active_core_storage()
@@ -46,7 +46,8 @@ def _persistent_draft_head_act_scale(device: torch.device, value: float) -> torc
         key = (dev.type, dev.index, float(value))
         cached = by_key.get(key)
         if cached is None:
-            cached = persistent_full((1,), float(value), torch.float32, dev)
+            cached = persistent_empty((1,), torch.float32, dev)
+            cached.fill_(float(value))
             by_key[key] = cached
         return cached
     return torch.full((1,), float(value), dtype=torch.float32, device=dev)

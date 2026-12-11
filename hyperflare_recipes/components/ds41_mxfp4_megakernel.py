@@ -252,6 +252,11 @@ def _fallback_oa_for_intermediate(inter: int) -> int | None:
     return {576: 2048, 768: 3072, 1152: 4096, 2304: 8192}.get(int(inter))
 
 
+def _resolve_ffn_cps(tokens: int, max_rows: int, experts: int, csf_inline: bool) -> int:
+    """Match ``launch_w4a8_persistent_ffn``'s occupancy policy so validation and launch align."""
+    return 2 if (csf_inline or max_rows > 8 or (experts == 384 and tokens == 8)) else 1
+
+
 def _validate_ffn_weights(
     source: torch.Tensor,
     expert_weights,
@@ -262,6 +267,7 @@ def _validate_ffn_weights(
     swiglu_limit: float | None,
     max_rows: int,
     supported_inters: tuple[int, ...] | None = None,
+    ctas_per_sm: int | None = None,
     tag: str = "DS41-MEGA",
 ) -> tuple[bool, int]:
     """Shared validation for both FFN-only and full-layer CuTe persistent megakernels."""
@@ -317,10 +323,6 @@ def _validate_ffn_weights(
             ),
             0,
         )
-    sm_count = torch.cuda.get_device_properties(source.device).multi_processor_count
-    min_sms = 160 if experts == 384 else 120
-    if sm_count < min_sms:
-        return _reject(source.device, tokens, f"sm_count={sm_count} < {min_sms}", tag=tag), 0
     vcb = getattr(expert_weights, "vision_correction", None)
     if vcb is not None and (
         vcb.dtype != torch.float32 or not vcb.is_contiguous() or tuple(vcb.shape) != (experts,)
@@ -367,6 +369,24 @@ def _validate_ffn_weights(
         return _reject(source.device, tokens, "w13_rp/w2_rp missing or non-contiguous", tag=tag), 0
 
     csf_dec = getattr(impl, "nvfp4_csf", None)
+    cps = (
+        int(ctas_per_sm)
+        if ctas_per_sm is not None
+        else _resolve_ffn_cps(tokens, _resolve_ffn_regime(tokens), experts, csf_dec is not None)
+    )
+    sm_count = torch.cuda.get_device_properties(source.device).multi_processor_count
+    min_grid = 160 if experts == 384 else 120
+    grid_ctas = sm_count * cps
+    if grid_ctas < min_grid:
+        return (
+            _reject(
+                source.device,
+                tokens,
+                f"grid_ctas={grid_ctas} (sm_count={sm_count}, cps={cps}) < {min_grid}",
+                tag=tag,
+            ),
+            0,
+        )
     if csf_dec is not None:
         ok, reason = _validate_csf_inline_planes(
             csf_dec,
@@ -587,15 +607,7 @@ class PreparedDS41Mxfp4Megakernel:
             self.w2_sfb = _as_uint8_view_if_e8m0(rep_val.w2_sfb)
 
         # Match launch_w4a8_persistent_ffn's tuned occupancy policy so compile/load/launch align.
-        self.cps = (
-            2
-            if (
-                self.csf_inline
-                or self.max_rows > 8
-                or (self.experts == 384 and self.tokens == 8)
-            )
-            else 1
-        )
+        self.cps = _resolve_ffn_cps(self.tokens, self.max_rows, self.experts, self.csf_inline)
 
         gu = expert_weights.shared.gate_up
         dn = expert_weights.shared.down
@@ -1263,6 +1275,7 @@ class PreparedDS41FullLayerMegakernel:
             swiglu_limit=swiglu_limit,
             max_rows=min(int(max_rows), LAYER_MAX_ROWS),
             supported_inters=LAYER_SUPPORTED_INTERS,
+            ctas_per_sm=2,
             tag="DS41-LAYER-MEGA",
         )
         if not ok:
