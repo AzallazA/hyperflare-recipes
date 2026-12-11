@@ -155,9 +155,11 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `--enable-offload` by keeping compressed CSF scales resident in VRAM while
   offloading 2-tensor FP4 expert slabs (incompatible with
   `--force-moe-decode-a16`); other offload recipes (`deepseek41`, `kimi3`,
-  `kimi31`, `glm53`) bypass or unpack scale compression into 4-tensor slabs
-  rather than keeping compressed MXFP4 scales resident (pre-encoded `mxfp4_csf`
-  checkpoints cannot be packed into offload slabs).
+  `kimi31`, `glm53`) bypass or unpack scale compression into 4-tensor slabs for
+  offloaded deployments (pre-encoded `mxfp4_csf` checkpoints cannot be packed
+  into offload slabs). For multi-TP resident `deepseek41` MXFP4 exports on
+  SM120/SM121 (`lcm_shards > 1`), canonical weight sharing automatically packs
+  2-tensor logical FP4 expert atoms while keeping per-TP CSF scales resident.
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`

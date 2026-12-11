@@ -1606,6 +1606,31 @@ class TieredMoeAttachment:
                     raise ValueError(
                         f"expected {self.config.num_layers} resident MoE layers in weights, found {len(resident)}"
                     )
+                if (
+                    self.slab_packer.lcm_shards is not None
+                    and self.slab_packer.lcm_shards > 1
+                    and resident
+                ):
+                    from .packer import _is_mxfp4_layer, _is_w4a8_mxfp4_layer, _trellismx_p8_runtime
+
+                    def _is_non_canonical_mxfp4_csf(experts: fused_moe.PreparedExperts) -> bool:
+                        if _trellismx_p8_runtime(experts) is not None:
+                            return False
+                        impl = getattr(experts, "_impl", None)
+                        return (
+                            impl is not None
+                            and getattr(impl, "nvfp4_csf", None) is not None
+                            and _is_mxfp4_layer(impl)
+                            and not _is_w4a8_mxfp4_layer(impl, allow_missing_sfb=True)
+                        )
+
+                    if any(_is_non_canonical_mxfp4_csf(experts) for experts in resident):
+                        # Pre-encoded MXFP4 CSF checkpoints (for example w13_layout="w31")
+                        # cannot share canonical w13 MXFP4 atoms; fall back cleanly to unshared
+                        # resident weights rather than failing after loading all layers.
+                        self.slab_packer.close()
+                        self.slab_packer = None
+                        return None
                 for layer_idx, experts in enumerate(resident):
                     self.slab_packer.attach_resident_layer(layer_idx, experts)
                 self.slab_packer.finalize()

@@ -1402,6 +1402,11 @@ def _kv_gather_runtime(config, group, device, *, coordinator, core_storage):
         columns=512 * world, ipc=core_storage.peer_storage)
 
 
+def _w4a8_resident_repack_chunk_experts(world_size: int) -> int:
+    """Use a 2-expert repack scratch chunk (7.5 MiB) on tight-VRAM TP=3, 16 experts elsewhere."""
+    return 2 if world_size == 3 else 16
+
+
 def _capture_w4a8_resident_repack(
     layers,
     *,
@@ -2054,6 +2059,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 graph_pool=graph_pool,
                 core_storage=core_storage,
                 serving_graph_names=tuple(graphs.keys()),
+                chunk_experts=_w4a8_resident_repack_chunk_experts(shard.world_size),
                 kernel_cache=config.kernel_cache,
             )
             repack_needed = repack_buffers["w4a8_repack_needed"]
