@@ -5,6 +5,8 @@
 """Captured DSpark proposals, packed target verification, and accepted-state commits."""
 
 from dataclasses import dataclass
+import itertools
+import weakref
 
 import torch
 import triton
@@ -485,15 +487,86 @@ def _fake_join_dspark_main_proj(
     pass
 
 
+_CONTEXT_TAIL_HANDLES = itertools.count(1)
+_CONTEXT_TAIL_OWNERS: weakref.WeakValueDictionary[int, "PreparedContext"] = weakref.WeakValueDictionary()
+
+
+@torch.library.custom_op(
+    "flare::start_dspark_context_tail",
+    mutates_args=("gathered", "main_out", "kv_out", "kv_workspace", "kv_bases"),
+)
+def _start_dspark_context_tail(
+    local_projected: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    gathered: torch.Tensor,
+    main_out: torch.Tensor,
+    kv_out: torch.Tensor,
+    kv_workspace: torch.Tensor,
+    kv_bases: list[torch.Tensor],
+    handle: int,
+    stream: int,
+) -> None:
+    """Overlap context_collective AG -> strided main_norm -> context_kv on aux with decoder.commit."""
+    owner = _CONTEXT_TAIL_OWNERS[handle]
+    if local_projected.is_cuda and stream != 0:
+        aux = torch.cuda.ExternalStream(stream, device=local_projected.device)
+        aux.wait_stream(torch.cuda.current_stream(local_projected.device))
+        with torch.cuda.stream(aux):
+            owner._run_tail_eager(local_projected, gathered, main_out, kv_out, kv_workspace, kv_bases)
+    else:
+        owner._run_tail_eager(local_projected, gathered, main_out, kv_out, kv_workspace, kv_bases)
+
+
+@_start_dspark_context_tail.register_fake
+def _fake_start_dspark_context_tail(
+    local_projected, dependencies, gathered, main_out, kv_out, kv_workspace, kv_bases, handle, stream
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::join_dspark_context_tail",
+    mutates_args=("kv_out",),
+)
+def _join_dspark_context_tail(
+    counts: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    auxiliary: torch.Tensor,
+    local_projected: torch.Tensor,
+    main_workspace: torch.Tensor,
+    gathered: torch.Tensor,
+    main_out: torch.Tensor,
+    kv_out: torch.Tensor,
+    kv_workspace: torch.Tensor,
+    kv_bases: list[torch.Tensor],
+    stream: int,
+) -> None:
+    """Join auxiliary context tail stream after decoder.commit and before draft KV writes."""
+    if kv_out.is_cuda and stream != 0:
+        torch.cuda.current_stream(kv_out.device).wait_stream(
+            torch.cuda.ExternalStream(stream, device=kv_out.device)
+        )
+
+
+@_join_dspark_context_tail.register_fake
+def _fake_join_dspark_context_tail(
+    counts, dependencies, auxiliary, local_projected, main_workspace,
+    gathered, main_out, kv_out, kv_workspace, kv_bases, stream,
+):
+    pass
+
+
 class PreparedContext:
     """Project accepted target feedback into persistent draft context rings."""
 
+    SIDE_PURPOSE = "dspark-context"
+    side_task = None
     fused_commit = False
     compact = False
     project = None
 
     def __init__(self, weights, auxiliary, metadata, pool, *, session, name, workspace,
-                 cache_format="deepseek_v41", compact_prefill=False,
+                 cache_format="deepseek_v41", compact_prefill=False, side_stream=False,
                  runtime=None, coordinator=None, examples=None):
         from hyperflare_recipes.components import collectives
 
@@ -609,6 +682,13 @@ class PreparedContext:
                 writer = PreparedCompressedCacheWriter(normalized, pool.window(index, draft=True), slots,
                     page_size=128, kind="swa", session=session, name=f"{name}.{index}.write", cache_format=cache_format)
                 self.stages.append((norm, writer.functional(session=session)))
+        self.side_task = None
+        if side_stream and not self.compact and self.gather is None:
+            from hyperflare_recipes.components.side_streams import register
+
+            if self.norm.add_residual or self.norm.stage_source:
+                raise ValueError("the context side stream runs the plain main norm only")
+            self.side_task = register(self._run_side, self.SIDE_PURPOSE, device)
         self.stream = (
             workspace.auxiliary_stream
             if isinstance(workspace, ScratchArena) and getattr(workspace, "overlap", False)
@@ -699,6 +779,22 @@ class PreparedContext:
                     self._gather_starts = [begin for begin, _ in self.gather.bounds]
                     self._gather_ends = [end for _, end in self.gather.bounds]
             register_finalizer(session, self._finalize_overlap)
+        self._tail_overlap_supported = bool(
+            self._main_overlap_supported
+            and self.gather is not None
+            and hasattr(self.gather, "bounds")
+            and hasattr(self.gather, "parts")
+            and hasattr(self.gather, "output_layout")
+            and not getattr(self.norm, "add_residual", False)
+            and not getattr(self.norm, "stage_source", False)
+            and hasattr(self.context_projection, "allocate")
+            and hasattr(self.context_projection, "run_into")
+        )
+        self._tail_main_shape = (tokens, hidden)
+        self._tail_handle = None
+        if self._tail_overlap_supported:
+            self._tail_handle = next(_CONTEXT_TAIL_HANDLES)
+            _CONTEXT_TAIL_OWNERS[self._tail_handle] = self
 
     def _finalize_overlap(self):
         main_bytes = getattr(self._main_proj_op, "workspace_nbytes", None)
@@ -726,6 +822,67 @@ class PreparedContext:
     def can_overlap_main(self) -> bool:
         """True when the local sharded ``main_proj`` GEMM can overlap without touching any collective."""
         return self._main_overlap_supported
+
+    def can_overlap_tail(self) -> bool:
+        """True when ``context_collective AG -> main_norm -> context_kv`` can overlap with ``decoder.commit``."""
+        return self._tail_overlap_supported
+
+    def _run_tail_eager(self, local_projected, gathered, main_out, kv_out, kv_workspace, kv_bases):
+        for (begin, end), part in zip(self.gather.bounds, self.gather.parts, strict=True):
+            part.run_eager(local_projected[begin:end], gathered[begin:end])
+        hidden = getattr(self.project, "hidden", None)
+        norm_in = gathered[:, :hidden] if hidden is not None else gathered
+        norm = self.norm
+        torch.ops.b12x.hyperconnection_grouped_rmsnorm(
+            norm_in, norm.weight, main_out, norm.eps, norm.plan.handle, norm.zero_centered
+        )
+        self.context_projection.run_into(
+            main_out, kv_out, kv_workspace, encoded_bases=tuple(kv_bases) if kv_bases else None
+        )
+
+    def start_context_tail(self, state, counts, *, dependencies=()):
+        """Launch ``context_collective AG -> strided main_norm -> context_kv`` on ``auxiliary_stream``."""
+        if not self._tail_overlap_supported:
+            raise RuntimeError("overlapped DSpark context tail is not enabled for this configuration")
+        auxiliary, local_projected, main_workspace = state
+        device = local_projected.device
+        g_shape, g_stride, g_dtype = self.gather.output_layout
+        gathered = torch.empty_strided(g_shape, g_stride, dtype=g_dtype, device=device)
+        main_out = torch.empty(self._tail_main_shape, dtype=torch.bfloat16, device=device)
+        kv_out, kv_workspace, kv_bases = self.context_projection.allocate(device)
+        kv_bases_list = list(kv_bases or ())
+        deps = [counts, *dependencies]
+        _start_dspark_context_tail(
+            local_projected, deps, gathered, main_out, kv_out, kv_workspace, kv_bases_list,
+            self._tail_handle, self.stream_handle,
+        )
+        return (auxiliary, local_projected, main_workspace, gathered, main_out, kv_out, kv_workspace, kv_bases_list)
+
+    def finish_context_tail(self, tail_state, counts, metadata, *, dependencies=(), angles=None):
+        """Join the auxiliary context tail stream after ``decoder.commit``, then write draft KV caches."""
+        if not self._tail_overlap_supported:
+            raise RuntimeError("overlapped DSpark context tail is not enabled for this configuration")
+        (
+            auxiliary, local_projected, main_workspace, gathered, main_out, kv_out, kv_workspace, kv_bases_list
+        ) = tail_state
+        _join_dspark_context_tail(
+            counts, list(dependencies), auxiliary, local_projected, main_workspace,
+            gathered, main_out, kv_out, kv_workspace, kv_bases_list, self.stream_handle,
+        )
+        m = metadata
+        compute_slot = self.fused_commit and not self.compact
+        positions = m.positions
+        if compute_slot:
+            slots = positions
+        else:
+            offset = positions - m.starts[m.requests]
+            count = counts[m.requests]
+            live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
+            slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
+        if self.fused_commit:
+            self._commit_kv_fused(kv_out, m, counts, positions, slots, compute_slot=compute_slot, angles=angles)
+        else:
+            self._commit_kv(kv_out, positions, slots)
 
     def start_prepare(self, auxiliary, metadata, *, anchors=()):
         """Launch context projection, gather, RMSNorm, and RoPE on the auxiliary stream."""
@@ -862,7 +1019,30 @@ class PreparedContext:
     def functional(self):
         return self
 
-    def __call__(self, auxiliary, counts, metadata, *, angles=None):
+    def _run_side(self, inputs, outputs):
+        auxiliary, = inputs
+        projected, project_workspace, main, kv, kv_workspace, *bases = outputs
+        first = 3 if self.project.allocates_bases else 0
+        project_bases = tuple(bases[:first]) or None
+        kv_bases = tuple(bases[first:]) or None
+        self.project.run_into(auxiliary, projected, project_workspace, encoded_bases=project_bases)
+        norm = self.norm
+        torch.ops.b12x.hyperconnection_grouped_rmsnorm(projected, norm.weight, main, norm.eps, norm.plan.handle,
+                                                       norm.zero_centered)
+        self.context_projection.run_into(main, kv, kv_workspace, encoded_bases=kv_bases)
+
+    def start(self, auxiliary):
+        if self.side_task is None:
+            return None
+        device = auxiliary.device
+        projected, project_workspace, project_bases = self.project.allocate(device)
+        main = torch.empty(projected.shape, dtype=torch.bfloat16, device=device)
+        kv, kv_workspace, kv_bases = self.context_projection.allocate(device)
+        outputs = [projected, project_workspace, main, kv, kv_workspace, *(project_bases or ()), *(kv_bases or ())]
+        self.side_task.launch(auxiliary, [auxiliary], outputs)
+        return [auxiliary], outputs
+
+    def __call__(self, auxiliary, counts, metadata, *, pending=None, angles=None):
         m = metadata
         compute_slot = self.fused_commit and not self.compact
         if self.compact:
@@ -883,7 +1063,12 @@ class PreparedContext:
             count = counts[m.requests]
             live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
             slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
-        kv = self.context_projection(self.norm(self.project(auxiliary)))
+        if pending is None:
+            kv = self.context_projection(self.norm(self.project(auxiliary)))
+        else:
+            inputs, outputs = pending
+            self.side_task.join(counts, inputs, outputs)
+            kv = outputs[3]
         if self.fused_commit:
             self._commit_kv_fused(kv, m, counts, positions, slots, compute_slot=compute_slot, angles=angles)
         else:

@@ -20,6 +20,45 @@ from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_ow
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import RecordedPreparationSession, declare, register_finalizer
 
+_ASYNC_CSF_PERSISTENT_CTAS = 376
+
+
+def _probe_csf_decode_cta_cap(decoder_obj) -> tuple[str, int] | None:
+    fn = getattr(decoder_obj, "decode_all", None)
+    if not callable(fn):
+        return None
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return None
+    for name in ("max_ctas", "persistent_ctas", "cta_cap"):
+        if name in params:
+            return (name, _ASYNC_CSF_PERSISTENT_CTAS)
+    return None
+
+
+def _exec_async_csf_w1(
+    experts,
+    cta_cap_kwarg: tuple[str, int] | None,
+    scale_storage: list[torch.Tensor],
+) -> None:
+    impl = getattr(experts, "_impl", experts)
+    decoder = None if impl is None else getattr(impl, "nvfp4_csf", None)
+    if decoder is None or not scale_storage:
+        return
+    from b12x.moe.fused_moe import resolve_scale_buffers, scale_templates
+
+    metadata = scale_templates(experts)
+    resolved = resolve_scale_buffers(experts, scale_storage)
+    w1_plane = resolved[0].view(metadata.planes[0].dtype).as_strided(
+        metadata.planes[0].shape, metadata.planes[0].stride
+    )
+    w2_plane = resolved[1].view(metadata.planes[1].dtype).as_strided(
+        metadata.planes[1].shape, metadata.planes[1].stride
+    )
+    extra_kw = {cta_cap_kwarg[0]: cta_cap_kwarg[1]} if cta_cap_kwarg is not None else {}
+    decoder.decode_all(w1_plane, w2_plane, plane_select=1, active=resolved[2], **extra_kw)
+
 
 def _b12x_moe_op_supports_skip_w1_csf(op) -> bool:
     fn = getattr(op, "_init_fn", op)
@@ -362,7 +401,8 @@ class PreparedRoutedExperts:
                  workspace: ScratchArena | torch.Tensor | None = None, router_plan=None,
                  a4_prefill=False, a4_prefill_terms: int | None = None, routing=None, router=None,
                  route_output=None, activation_mode=None, a_scales=None, reserve_sms: int = 0,
-                 skip_zero_scatter: bool = False, moe_asym_csf: bool = False):
+                 skip_zero_scatter: bool = False, async_csf_decode: bool = False,
+                 moe_asym_csf: bool = False):
         from b12x.moe.fused_moe import (
             materialize_scale_templates, prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out,
         )
@@ -388,11 +428,26 @@ class PreparedRoutedExperts:
             and _b12x_moe_op_supports_skip_w1_csf(prepared_moe_out)
             and _b12x_moe_op_supports_skip_w1_csf(prepared_moe_prequant_out)
         )
+        self._async_csf_enabled = bool(async_csf_decode)
         self._moe_asym_csf_enabled = bool(moe_asym_csf)
         self._skip_zero_scatter_requested = bool(skip_zero_scatter)
         self.supports_preinit_scatter = False
         self.supports_w1_scale_reuse = False
+        self.supports_async_csf_decode = False
+        self.async_csf_reuses_across_halves = False
+        self._async_csf_task = None
+        self._async_csf_cta_cap_kwarg = None
+        self._async_csf_sync_pending = False
         self._device = source.device
+        if (
+            self._async_csf_enabled
+            and experts.has_csf_blocks
+            and routing is None
+            and not self._op_accepts_skip_w1_csf
+        ):
+            raise RuntimeError(
+                "async_csf_decode=True requires b12x fused_moe skip_w1_csf_decode support (flashinfer#346)"
+            )
 
         materialize_scale_templates(experts)
         # b12x owns the final weight/scale planes after repacking. Classify those
@@ -595,6 +650,59 @@ class PreparedRoutedExperts:
                 )
             )
         self.supports_w1_scale_reuse = bool(getattr(self, "_moe_asym_csf_enabled", False) and plan_uses_asym_p2)
+        binding_uses_split_csf = bool(not plan_uses_asym_p2 and len(self.scale_layouts) == 2)
+        b12x_allows_skip_w1 = bool(
+            plan_uses_asym_p2
+            or not binding_uses_split_csf
+            or getattr(fused_moe, "MOE_SUPPORTS_SPLIT_SKIP_W1_CSF", False)
+        )
+        decoder_obj = getattr(getattr(self.experts, "_impl", self.experts), "nvfp4_csf", None)
+        async_csf_requested = bool(getattr(self, "_async_csf_enabled", False))
+        if (
+            async_csf_requested
+            and self.experts.has_csf_blocks
+            and len(self.scale_layouts) >= 1
+            and not self.integrated_routing
+            and decodes_all_experts
+            and (
+                not getattr(self, "_op_accepts_skip_w1_csf", False)
+                or not b12x_allows_skip_w1
+                or decoder_obj is None
+                or not callable(getattr(decoder_obj, "decode_all", None))
+            )
+        ):
+            raise RuntimeError(
+                "async_csf_decode=True requires b12x fused_moe skip_w1_csf_decode and split CSF decode support (flashinfer#346)"
+            )
+        self.supports_async_csf_decode = bool(
+            async_csf_requested
+            and self.experts.has_csf_blocks
+            and decoder_obj is not None
+            and callable(getattr(decoder_obj, "decode_all", None))
+            and getattr(self, "_op_accepts_skip_w1_csf", False)
+            and len(self.scale_layouts) >= 1
+            and not self.integrated_routing
+            and decodes_all_experts
+            and b12x_allows_skip_w1
+        )
+        self.async_csf_reuses_across_halves = bool(
+            self.supports_async_csf_decode and (plan_uses_asym_p2 or not binding_uses_split_csf)
+        )
+        cta_cap_kwarg = _probe_csf_decode_cta_cap(decoder_obj) if self.supports_async_csf_decode else None
+        self._async_csf_cta_cap_kwarg = cta_cap_kwarg
+        self._async_csf_task = None
+        self._async_csf_sync_pending = False
+        if self.supports_async_csf_decode:
+            experts_ref = self.experts
+            device = storage[0].device if storage else getattr(self, "_device", None)
+            if device is not None and device.type == "cuda":
+                from hyperflare_recipes.components import side_streams as _side_streams
+
+                self._async_csf_task = _side_streams.register(
+                    lambda _inputs, outputs: _exec_async_csf_w1(experts_ref, cta_cap_kwarg, outputs),
+                    "ds41-csf-decode",
+                    device,
+                )
         prepared = getattr(self.plan, "_prepared", None)
         state = getattr(prepared, "state", None)
         if state is not None and not self.integrated_routing:
@@ -637,6 +745,43 @@ class PreparedRoutedExperts:
         self.scratch = self.binding = None
         self.route_inputs = {}
         self.preparation_arena = None
+
+    def start_async_csf_w1(self, anchor: torch.Tensor):
+        """Launch static ``nvfp4_csf_Pair(plane_select=1)`` on side stream ``ds41-csf-decode`` into forward-local ``scale_storage``."""
+        if not getattr(self, "supports_async_csf_decode", False):
+            return None
+        scale_storage = [
+            torch.empty_strided(shape, stride, dtype=dtype, device=anchor.device)
+            for shape, stride, dtype in self.scale_layouts
+        ]
+        task = getattr(self, "_async_csf_task", None)
+        if anchor.is_cuda and task is not None:
+            task.launch(anchor, (), scale_storage)
+            return (scale_storage, task)
+        if getattr(self, "_async_csf_sync_pending", False):
+            raise RuntimeError(
+                "async CSF W1 decode launch while a previous synchronous launch is still in flight"
+            )
+        _exec_async_csf_w1(
+            self.experts,
+            getattr(self, "_async_csf_cta_cap_kwarg", None),
+            scale_storage,
+        )
+        self._async_csf_sync_pending = True
+        return (scale_storage, None)
+
+    def join_async_csf_w1(self, pending, dependency: torch.Tensor) -> list[torch.Tensor]:
+        """Join async ``nvfp4_csf_Pair(plane_select=1)`` on main stream before MoE Phase 1."""
+        if pending is None:
+            raise RuntimeError("async CSF W1 decode join without a preceding launch")
+        scale_storage, task = pending
+        if task is not None:
+            task.join(dependency, (), scale_storage)
+            return scale_storage
+        if not getattr(self, "_async_csf_sync_pending", False):
+            raise RuntimeError("async CSF W1 decode join without a preceding launch")
+        self._async_csf_sync_pending = False
+        return scale_storage
 
     def a4_quant_shard(self, source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize a BF16 row shard [shard_rows, K] into A4-packed (x_q, x_sf)."""
@@ -756,9 +901,12 @@ class PreparedRoutedExperts:
                 raise ValueError(
                     "skip_zero_scatter requires a split-materialized dynamic MoE plan prepared with skip_zero_scatter=True"
                 )
-            if skip_w1_csf_decode and not getattr(self, "supports_w1_scale_reuse", False):
+            if skip_w1_csf_decode and not (
+                getattr(self, "supports_w1_scale_reuse", False)
+                or getattr(self, "supports_async_csf_decode", False)
+            ):
                 raise ValueError(
-                    "skip_w1_csf_decode requires b12x asymmetric CSF support"
+                    "skip_w1_csf_decode requires b12x asymmetric CSF support or async CSF decode support"
                 )
             if skip_w1_csf_decode and scale_storage is None:
                 raise ValueError(

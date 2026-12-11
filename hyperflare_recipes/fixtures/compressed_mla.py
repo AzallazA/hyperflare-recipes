@@ -17,7 +17,8 @@ from ignition.preparation.scratch import planned_scratch
 class Inputs:
     def __init__(self, query, window, indexed, binding, cache_format, window_page_size, indexed_page_size,
                  *, fused_mxfp8_wo=False, mxfp8_heads_per_group=None, positions_dtype=torch.int64,
-                 cos_sin_dtype=torch.float32, cos_sin_stride=64):
+                 cos_sin_dtype=torch.float32, cos_sin_stride=64,
+                 mxfp8_inv_rope_heads_per_group: int = 0):
         device = query.device
         generator = torch.Generator(device=device).manual_seed(410528)
         self.binding = {name: None if value is None else torch.empty_like(value) for name, value in binding.items()}
@@ -30,6 +31,9 @@ class Inputs:
         self.positions = None
         self.cos_sin_cache = None
         self.mxfp8_heads_per_group = None
+        self.out_mxfp8_values = None
+        self.out_mxfp8_scale_mma = None
+        hpg_inv = int(mxfp8_inv_rope_heads_per_group)
         if self.fused_mxfp8_wo:
             if mxfp8_heads_per_group is None:
                 raise ValueError("fused MXFP8 WO fixture inputs require mxfp8_heads_per_group")
@@ -58,9 +62,22 @@ class Inputs:
             self.cos_sin_cache[:, :32].fill_(1.0)
             self.mxfp8_heads_per_group = hpg
             self.out = None
+        elif hpg_inv > 0:
+            rows, heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+            groups = heads // hpg_inv
+            group_width = hpg_inv * head_dim
+            m_tiles = (rows + 127) // 128
+            k_tiles = hpg_inv * (head_dim // 128)
+            vals_shape = (rows, group_width) if groups == 1 else (groups, rows, group_width)
+            self.out = None
+            self.out_mxfp8_values = torch.empty(vals_shape, dtype=torch.float8_e4m3fn, device=device)
+            self.out_mxfp8_scale_mma = torch.empty((groups, m_tiles, k_tiles, 32, 4, 4), dtype=torch.uint8, device=device)
         else:
             self.out = torch.empty_like(q)
         self.sink = torch.zeros(q.shape[1], device=device)
+        self.q_angles = torch.zeros((q.shape[0], 64), dtype=torch.float32, device=device)
+        self.q_angles[:, :32].fill_(1.0)
+
         def pack(values, page_size, kind):
             if cache_format == "deepseek_v4":
                 return pack_compressed_sparse_mla_kv_cache_reference(
@@ -88,22 +105,45 @@ class Inputs:
                 # Repeated physical pages also cover small prepared logical contexts.
                 table.copy_(torch.arange(table.shape[1], dtype=torch.int32, device=device)[None] % pages)
                 self.binding["indexed_indices"].remainder_(table.shape[1] * page_size)
+            req_ids = self.binding.get("indexed_request_ids")
+            if req_ids is not None:
+                req_ids.zero_()
 
     @property
     def nbytes(self):
         extras = () if self.mxfp8_wo_bases is None else (*self.mxfp8_wo_bases, self.positions, self.cos_sin_cache)
-        return sum(value.nbytes for value in (*self.binding.values(), self.window, self.indexed, self.out,
-                                              self.sink, self.query_seed, *extras)
-                   if value is not None)
+        return sum(
+            value.nbytes
+            for value in (
+                *self.binding.values(), self.window, self.indexed, self.out,
+                self.out_mxfp8_values, self.out_mxfp8_scale_mma, self.sink,
+                self.query_seed, self.q_angles, *extras,
+            )
+            if value is not None
+        )
 
     def produce(self):
         self.binding["q"].copy_(self.query_seed)
 
 
 def benchmark_call(state, *, inputs, workspace):
+    from hyperflare_recipes.components.compressed_mla import (
+        _mla_bind_accepts_q_angles,
+        _mla_forward_accepts_q_angles,
+        state_uses_mxfp8_inv_rope_out,
+        state_uses_q_rope,
+    )
+
     inputs = inputs()
     scratch = planned_scratch(state.scratch_specs(), workspace)
-    binding = state.bind_for_preparation(scratch=scratch, **inputs.binding)
+    uses_rope = state_uses_q_rope(state)
+    uses_mxfp8 = state_uses_mxfp8_inv_rope_out(state)
+    bind_args = dict(inputs.binding)
+    if uses_rope and _mla_bind_accepts_q_angles():
+        bind_args["q_angles"] = inputs.q_angles
+    binding = state.bind_for_preparation(scratch=scratch, **bind_args)
+    q_angles = inputs.q_angles if uses_rope else None
+    run_kw = {"q_angles": q_angles} if (uses_rope and _mla_forward_accepts_q_angles()) else {}
     if inputs.fused_mxfp8_wo:
         return PreparedCall(
             run=lambda: state.run(
@@ -111,8 +151,23 @@ def benchmark_call(state, *, inputs, workspace):
                 attn_sink=inputs.sink, sm_scale=512 ** -.5,
                 mxfp8_wo_out=inputs.mxfp8_wo_out, positions=inputs.positions,
                 cos_sin_cache=inputs.cos_sin_cache,
-                mxfp8_heads_per_group=inputs.mxfp8_heads_per_group),
-            produce=inputs.produce, output=inputs.mxfp8_wo_bases[0], owners=(inputs, scratch, binding))
-    return PreparedCall(run=lambda: state.run(binding, swa_k_cache=inputs.window,
-        indexed_k_cache=inputs.indexed, attn_sink=inputs.sink, sm_scale=512 ** -.5, out=inputs.out),
-        produce=inputs.produce, output=inputs.out, owners=(inputs, scratch, binding))
+                mxfp8_heads_per_group=inputs.mxfp8_heads_per_group, **run_kw,
+            ),
+            produce=inputs.produce,
+            output=inputs.mxfp8_wo_bases[0],
+            owners=(inputs, scratch, binding),
+        )
+    if uses_mxfp8:
+        run_kw["out_mxfp8_values"] = inputs.out_mxfp8_values
+        run_kw["out_mxfp8_scale_mma"] = inputs.out_mxfp8_scale_mma
+        run_kw["inv_rope_angles"] = inputs.q_angles
+    out_arg = None if uses_mxfp8 else inputs.out
+    return PreparedCall(
+        run=lambda: state.run(
+            binding, swa_k_cache=inputs.window, indexed_k_cache=inputs.indexed,
+            attn_sink=inputs.sink, sm_scale=512 ** -.5, out=out_arg, **run_kw,
+        ),
+        produce=inputs.produce,
+        output=inputs.out_mxfp8_values if uses_mxfp8 else inputs.out,
+        owners=(inputs, scratch, binding),
+    )

@@ -10,12 +10,14 @@ import triton.language as tl
 from ignition.preparation.triton import launch_triton, prepare_triton
 from ignition.preparation.persistent import persistent_copy
 
+from hyperflare_recipes.components import collectives
 from hyperflare_recipes.components.collectives import PreparedAllGather
 from ignition.components.completion import (
     LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS, MAX_LOGPROB_TOKEN_IDS,
     MAX_TOP_LOGPROBS, validate_completion_buffers,
 )
 from ignition.components.logprobs import _position, _sort_key, _sort_pair
+from . import side_streams
 
 _STAT_TILE = 4096
 _CANDIDATE_TILE = 512
@@ -90,6 +92,35 @@ def _check_requested(Requested, Slots, Live, Gate,
     live = tl.load(Live)
     rows = tl.arange(0, PAD)
     in_bounds = (rows < BATCH) & (rows < live)
+    slot = tl.load(Slots + rows, in_bounds, other=-1)
+    valid = in_bounds & (slot >= 0) & (slot < SLOTS)
+    req = tl.load(Requested + slot, valid, other=0) != 0
+    any_req = tl.sum(req.to(tl.int32), 0) > 0
+    tl.store(Gate, any_req.to(tl.int32))
+
+
+@triton.jit
+def _verify_valid_and_logprobs_gate_kernel(
+    AcceptanceValid,
+    ProposalValid,
+    Requested,
+    Slots,
+    Live,
+    Gate,
+    BATCH: tl.constexpr,
+    SLOTS: tl.constexpr,
+    PAD: tl.constexpr,
+    HAS_PROPOSAL_VALID: tl.constexpr,
+):
+    """Single-warp fusion of ``acceptance.valid &= proposal_valid`` and ``_check_requested``."""
+    rows = tl.arange(0, PAD)
+    in_b = rows < BATCH
+    if HAS_PROPOSAL_VALID:
+        acc_v = tl.load(AcceptanceValid + rows, mask=in_b, other=0) != 0
+        prop_v = tl.load(ProposalValid + rows, mask=in_b, other=0) != 0
+        tl.store(AcceptanceValid + rows, acc_v & prop_v, mask=in_b)
+    live = tl.load(Live)
+    in_bounds = in_b & (rows < live)
     slot = tl.load(Slots + rows, in_bounds, other=-1)
     valid = in_bounds & (slot >= 0) & (slot < SLOTS)
     req = tl.load(Requested + slot, valid, other=0) != 0
@@ -387,14 +418,23 @@ class PreparedVocabularyParallelLogprobs:
 
     def __init__(self, logits, completion, slots, epochs, live, frame, *, vocabulary,
                  offset, runtime, session, coordinator, name, raw_lse=None,
-                 sample_indices=None, batch=None, width=None):
+                 sample_indices=None, batch=None, width=None, overlap_logprobs=False):
         self.external_normalization = raw_lse is not None
         self.has_indices = sample_indices is not None
         self.inert = completion.logprobs is None
         self.operations = ()
+        self._side_task = None
+        self._armed_external_gate = None
+        self._overlap_armed = False
+        self._pending_overlap = None
+        self.overlap_enabled = False
         if self.inert:
             self._preparation = ()
             return
+        self.completion_records = completion.records
+        self.completion_logprobs = completion.logprobs
+        self.completion_requested = completion.requested
+        self.slot_capacity = completion.records.shape[1]
         validate_completion_buffers(completion.buffers(), completion.records.shape[1])
         if self.has_indices:
             if (logits.ndim != 2 or not logits.is_contiguous()
@@ -426,6 +466,11 @@ class PreparedVocabularyParallelLogprobs:
         chunks = min(stat_tiles, _MAX_CHUNKS, max(1, _TARGET_CTAS // (batch * width)))
         merge_block = min(triton.next_power_of_2(chunks * _CANDIDATES), _MERGE_BLOCK)
         self.single = world == 1
+        self.overlap_enabled = (
+            bool(overlap_logprobs)
+            and not self.single
+            and not (runtime is not None and collectives._roce(runtime))
+        )
         self.offset = persistent_copy(torch.tensor([offset], dtype=torch.int32, device=logits.device))
         if self.external_normalization:
             _validate_raw_lse(raw_lse, batch, width, logits.device)
@@ -537,6 +582,68 @@ class PreparedVocabularyParallelLogprobs:
             self.operations = tuple(prepare_triton(kernel, args, grid, num_warps=warps)
                                     for kernel, args, grid, warps in self._preparation)
             self._preparation = ()
+        if self.overlap_enabled and self._side_task is None and self.logits is not None and self.logits.is_cuda:
+            self._side_task = side_streams.register(
+                self._run_side_stream_pipeline,
+                "ds41-logprobs",
+                self.logits.device,
+            )
+
+    def _run_side_stream_pipeline(self, inputs, outputs):
+        idx = 0
+        logits = inputs[idx]; idx += 1
+        slots = inputs[idx]; idx += 1
+        generations = inputs[idx]; idx += 1
+        live_rows = inputs[idx]; idx += 1
+        gate = inputs[idx]; idx += 1
+        local = {
+            "logits": logits,
+            "slots": slots,
+            "generations": generations,
+            "live_rows": live_rows,
+            "gate": gate,
+        }
+        if self.has_indices:
+            local["sample_indices"] = inputs[idx]; idx += 1
+        if self.external_normalization:
+            local["lse"] = inputs[idx]; idx += 1
+        oidx = 1  # outputs[0] is completion_logprobs anchor
+        local["summary"] = outputs[oidx]; oidx += 1
+        local["gathered"] = outputs[oidx]; oidx += 1
+        local["keys"] = outputs[oidx]; oidx += 1
+        if not self.external_normalization:
+            local["stats"] = outputs[oidx]; oidx += 1
+            local["lse"] = outputs[oidx]; oidx += 1
+        for op_index, operation in enumerate(self.operations):
+            if op_index == 0:
+                continue
+            if op_index in self._exchange_before:
+                self.exchange(
+                    local["summary"].view(torch.bfloat16),
+                    output=local["gathered"].view(torch.bfloat16),
+                    gate=local["gate"],
+                )
+            args = list(operation.args)
+            for slot, name in operation.local_slots:
+                args[slot] = local[name]
+            launch_triton(operation.kernel, operation.compiled, tuple(args), operation.grid, **operation.options)
+
+    def can_overlap(self) -> bool:
+        return bool(not self.inert and self.overlap_enabled and self._side_task is not None)
+
+    def arm_overlap(self, external_gate: torch.Tensor | None = None) -> None:
+        self._overlap_armed = True
+        self._armed_external_gate = external_gate
+        self._pending_overlap = None
+
+    def join_overlap(self, dependency: torch.Tensor) -> None:
+        pending = self._pending_overlap
+        self._overlap_armed = False
+        self._armed_external_gate = None
+        self._pending_overlap = None
+        if pending is not None:
+            inputs, outputs = pending
+            self._side_task.join(dependency, inputs, outputs)
 
     def functional(self, *, session, dynamic_inputs=False):
         if self.inert:
@@ -584,6 +691,12 @@ class PreparedVocabularyParallelLogprobs:
             supplied["lse"] = raw_lse
         elif raw_lse is not None:
             raise ValueError("raw log normalizers require preparation with an example normalizer")
+        external_gate = self._armed_external_gate
+        overlap_armed = self._overlap_armed
+        self._armed_external_gate = None
+        self._overlap_armed = False
+        if external_gate is not None:
+            supplied["gate"] = external_gate
         local = {name: torch.empty(shape, dtype=dtype, device=logits.device)
                  for name, (shape, dtype) in self.local_layout.items() if name not in supplied}
         local.update(supplied)
@@ -591,7 +704,28 @@ class PreparedVocabularyParallelLogprobs:
             local[name] = self.row_inputs[name] if value is None else value
             if local[name] is None:
                 raise ValueError("vocabulary logprobs require runtime row operands")
+        if overlap_armed and self._side_task is not None and logits.is_cuda:
+            if external_gate is None:
+                op0 = self.operations[0]
+                args0 = list(op0.args)
+                for slot, name in op0.local_slots:
+                    args0[slot] = local[name]
+                launch_triton(op0.kernel, op0.compiled, tuple(args0), op0.grid, **op0.options)
+            task_inputs = [local["logits"], local["slots"], local["generations"], local["live_rows"], local["gate"]]
+            if self.has_indices:
+                task_inputs.append(local["sample_indices"])
+            if self.external_normalization:
+                task_inputs.append(local["lse"])
+            task_outputs = [self.completion_logprobs, local["summary"], local["gathered"], local["keys"]]
+            if not self.external_normalization:
+                task_outputs.append(local["stats"])
+                task_outputs.append(local["lse"])
+            self._side_task.launch(self.completion_records, task_inputs, task_outputs)
+            self._pending_overlap = (task_inputs, task_outputs)
+            return
         for index, operation in enumerate(self.operations):
+            if external_gate is not None and index == 0:
+                continue
             if index in self._exchange_before:
                 local["gathered"] = self.exchange(local["summary"].view(torch.bfloat16), gate=local["gate"]).view(torch.float32)
             args = list(operation.args)
