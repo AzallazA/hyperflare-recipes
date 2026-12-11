@@ -118,35 +118,7 @@ def acquire_inputs(state, arguments, session):
 
 def benchmark_call(state, *, arguments, session, workspace):
     inputs = acquire_inputs(state, arguments, session)
-    operands = getattr(getattr(state, "query", None), "operands", None)
-    needs_pms = bool(
-        (isinstance(operands, dict) or hasattr(operands, "get"))
-        and operands.get("persistent_merge_state") is not None
-    )
-    from hyperflare_recipes.components.mxfp4_indexer import (
-        _indexer_scratch_specs,
-        _layout_merge_state_elements,
-    )
-
-    merge_state = None
-    if needs_pms:
-        need_elems = _layout_merge_state_elements(getattr(state, "layout", None), state=state)
-        if need_elems > 0:
-            merge_state = torch.zeros(
-                (need_elems,), dtype=torch.int32, device=inputs.query.device
-            )
-    scratch = planned_scratch(
-        _indexer_scratch_specs(state.layout, persistent_merge_state=merge_state is not None),
-        workspace,
-    )
-    bind_kwargs = dict(inputs.bind_arguments(state))
-    if merge_state is not None:
-        bind_kwargs["persistent_merge_state"] = merge_state
-    binding = state.bind(scratch=scratch, **bind_kwargs)
-    owners = (
-        (inputs, scratch, binding)
-        if merge_state is None
-        else (inputs, scratch, binding, merge_state)
-    )
+    scratch = planned_scratch(state.layout.scratch_specs(), workspace)
+    binding = state.bind(scratch=scratch, **inputs.bind_arguments(state))
     return PreparedCall(run=lambda: state.run(binding), produce=inputs.producers[0],
-        benchmark_producers=inputs.producers, owners=owners)
+        benchmark_producers=inputs.producers, owners=(inputs, scratch, binding))

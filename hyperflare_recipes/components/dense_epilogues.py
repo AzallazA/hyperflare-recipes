@@ -519,14 +519,8 @@ def run_fused_swiglu_down(
     *,
     residual: torch.Tensor | None = None,
     stream=None,
-    streamk_workspace: torch.Tensor | None = None,
 ) -> None:
     """Execute a prepared fused SwiGLU+quant -> MXFP8 DenseGemm (+ optional residual)."""
-    extra_kwargs = (
-        {"streamk_workspace": streamk_workspace}
-        if streamk_workspace is not None
-        else {}
-    )
     blockscaled.run_swiglu_down(
         plan_from_handle(plan_handle),
         gate_up,
@@ -538,7 +532,6 @@ def run_fused_swiglu_down(
         output,
         residual=residual,
         stream=stream,
-        **extra_kwargs,
     )
 
 
@@ -574,49 +567,6 @@ def _fake_swiglu_mxfp8_down_op(
     values,
     scale_rows,
     scale_mma,
-    weight_values,
-    weight_mma_base,
-    output,
-    plan_handle,
-):
-    pass
-
-
-@torch.library.custom_op(
-    "flare::swiglu_mxfp8_down_sk",
-    mutates_args=("values", "scale_rows", "scale_mma", "streamk_workspace", "output"),
-)
-def _swiglu_mxfp8_down_sk_op(
-    gate_up: torch.Tensor,
-    values: torch.Tensor,
-    scale_rows: torch.Tensor,
-    scale_mma: torch.Tensor,
-    streamk_workspace: torch.Tensor,
-    weight_values: torch.Tensor,
-    weight_mma_base: torch.Tensor,
-    output: torch.Tensor,
-    plan_handle: int,
-) -> None:
-    run_fused_swiglu_down(
-        gate_up,
-        values,
-        scale_rows,
-        scale_mma,
-        weight_values,
-        weight_mma_base,
-        output,
-        plan_handle,
-        streamk_workspace=streamk_workspace,
-    )
-
-
-@_swiglu_mxfp8_down_sk_op.register_fake
-def _fake_swiglu_mxfp8_down_sk_op(
-    gate_up,
-    values,
-    scale_rows,
-    scale_mma,
-    streamk_workspace,
     weight_values,
     weight_mma_base,
     output,
@@ -738,66 +688,13 @@ def _mxfp8_bases_from_workspace(
     return allocate_mxfp8_activation_bases(encoded_layout, rows, device)
 
 
-def _align_streamk_nbytes(nbytes: int) -> int:
-    """Round Stream-K workspace byte requirement up to a 4-byte float32 boundary."""
-    raw = int(nbytes)
-    return 0 if raw <= 0 else ((raw + 3) // 4) * 4
-
-
-def _carve_sk_workspace(
-    ref_ws,
-    bases_nbytes: int,
-    sk_bytes: int,
-    device: torch.device,
-) -> torch.Tensor | None:
-    """Slice or allocate a 4-byte-aligned float32 Stream-K workspace disjoint from bases."""
-    aligned_sk = _align_streamk_nbytes(sk_bytes)
-    if aligned_sk <= 0:
-        return None
-    if bases_nbytes < 0 or bases_nbytes % 4 != 0:
-        raise ValueError(
-            f"Stream-K workspace offset must be a non-negative multiple of 4, got {bases_nbytes}"
-        )
-    if isinstance(ref_ws, ScratchArena):
-        _, sk_u8 = ref_ws.views(
-            ((bases_nbytes,), torch.uint8), ((aligned_sk,), torch.uint8)
-        )
-        return sk_u8.view(torch.float32)
-    if isinstance(ref_ws, torch.Tensor):
-        if (
-            ref_ws.dtype != torch.uint8
-            or ref_ws.ndim != 1
-            or not ref_ws.is_contiguous()
-            or ref_ws.device != device
-        ):
-            raise ValueError(
-                "fused SwiGLU down tensor workspace must be a contiguous 1D uint8 tensor on the target device"
-            )
-        if ref_ws.nbytes < bases_nbytes + aligned_sk:
-            raise ValueError(
-                f"fused SwiGLU down workspace ({ref_ws.nbytes} B) is smaller than "
-                f"bases ({bases_nbytes} B) + Stream-K scratch ({aligned_sk} B)"
-            )
-        return ref_ws.narrow(0, bases_nbytes, aligned_sk).view(torch.float32)
-    if ref_ws is None:
-        return torch.empty(aligned_sk // 4, dtype=torch.float32, device=device)
-    raise TypeError(
-        f"unsupported fused SwiGLU down workspace type: {type(ref_ws).__name__}"
-    )
-
-
 class PreparedFusedSwiGLUDown:
     """Fused SwiGLU -> BF16 round -> MXFP8 quantization -> DenseGemm down projection.
 
     Replaces separate hyperconnection.run_swiglu + activation quantization + down
     projection when the down weight is MXFP8 and the row count is in the quantized
     regime. Supports unpadded K%64==0 weights (k_alignment=64) and an optional
-    BF16 residual addend fused into the non-Stream-K GEMM epilogue. When b12x
-    autotuning selects a Stream-K (``uses_128x256``) candidate, residual addends
-    are applied via an explicit post-GEMM BF16 ``output + residual`` add
-    (introducing a BF16 round-trip instead of FP32 epilogue accumulation);
-    autotune benchmarks include the residual path so Stream-K only wins when
-    the combined GEMM + unfused residual add beats the fused residual kernel.
+    BF16 residual addend fused into the GEMM epilogue.
     """
 
     is_fused_swiglu_down = True
@@ -849,11 +746,7 @@ class PreparedFusedSwiGLUDown:
             (mma_shape, torch.uint8),
         )
         device = gate_up.device
-        sm_count_decl = _device_sm_count(device, session)
         bases_nbytes = _mxfp8_activation_bases_nbytes(self.encoded_layout)
-        self._bases_nbytes = bases_nbytes
-        self.streamk_nbytes = 0
-        self.streamk_workspace = None
         self.encoded_bases = _mxfp8_bases_from_workspace(
             workspace, self.encoded_layout, self.rows, device
         )
@@ -872,8 +765,6 @@ class PreparedFusedSwiGLUDown:
             residual_capable=self.supports_residual,
             write_scale_rows=False,
         )
-        self._query = query
-        self._sm_count = sm_count_decl
         self.plan = blockscaled.plan_swiglu_down(
             query, device=device, scratch_bytes=bases_nbytes
         )
@@ -891,10 +782,6 @@ class PreparedFusedSwiGLUDown:
             active_bases = _mxfp8_bases_from_workspace(
                 ref_workspace, encoded_layout, rows, device
             )
-            sk_ws = _carve_sk_workspace(
-                ref_workspace, bases_nbytes, self.streamk_bytes_for_state(state), device
-            )
-            sk_kw = {"streamk_workspace": sk_ws} if sk_ws is not None else {}
             return PreparedCall(
                 run=lambda: state.run(
                     ref_gate_up,
@@ -904,14 +791,12 @@ class PreparedFusedSwiGLUDown:
                     ref_parts[0],
                     ref_parts[1],
                     ref_output,
-                    **sk_kw,
                 ),
                 owners=prime_owners(
                     ref_workspace,
                     ref_gate_up,
                     ref_output,
                     *active_bases,
-                    *((sk_ws,) if sk_ws is not None else ()),
                     ref_parts[0],
                     ref_parts[1],
                 ),
@@ -955,16 +840,7 @@ class PreparedFusedSwiGLUDown:
             active_bases = _mxfp8_bases_from_workspace(
                 ref_workspace, encoded_layout, rows, device
             )
-            sk_ws = _carve_sk_workspace(
-                ref_workspace, bases_nbytes, self.streamk_bytes_for_state(state), device
-            )
-            run_kw = {}
-            if sk_ws is not None:
-                run_kw["streamk_workspace"] = sk_ws
-            if res_buf is not None:
-                # Benchmark residual-capable plans with a residual addend so autotune compares
-                # non-Stream-K fused FP32 residual against Stream-K + unfused BF16 output.add_.
-                run_kw["residual"] = res_buf
+            run_kw = {"residual": res_buf} if res_buf is not None else {}
             return PreparedCall(
                 run=lambda: state.run(
                     inp,
@@ -986,7 +862,6 @@ class PreparedFusedSwiGLUDown:
                     *prime_owners(
                         ref_workspace,
                         *active_bases,
-                        *((sk_ws,) if sk_ws is not None else ()),
                         ref_parts[0],
                         ref_parts[1],
                     ),
@@ -1007,67 +882,18 @@ class PreparedFusedSwiGLUDown:
 
         def _finalize_preparation() -> None:
             decl_refs[:] = [None, None, None, None]
-            _, self.streamk_nbytes = self.scratch_layout()
             if self.output is None:
                 self.encoded_bases = None
-                self.streamk_workspace = None
                 self.workspace = None
                 self.preparation_arena = None
             elif isinstance(self.workspace, ScratchArena):
                 self.encoded_bases = _mxfp8_bases_from_workspace(
                     self.workspace, self.encoded_layout, self.rows, device
                 )
-                self.streamk_workspace = _carve_sk_workspace(
-                    self.workspace, bases_nbytes, self.streamk_nbytes, device
-                )
-            elif self.streamk_nbytes > 0:
-                self.streamk_workspace = _carve_sk_workspace(
-                    self.workspace, bases_nbytes, self.streamk_nbytes, device
-                )
 
         register_finalizer(
             session, _finalize_preparation, workspace=self.preparation_arena
         )
-
-    def streamk_bytes_for_state(self, state) -> int:
-        """Return 4-byte-aligned Stream-K scratch bytes required by ``state`` (0 when inactive)."""
-        if state is None or not getattr(state, "uses_128x256", False):
-            return 0
-        streamk_bytes_fn = getattr(blockscaled, "swiglu_down_streamk_bytes", None)
-        if streamk_bytes_fn is None:
-            return 0
-        return _align_streamk_nbytes(
-            streamk_bytes_fn(
-                self._query.rows,
-                self._query.out_features,
-                self._query.padded_k,
-                self._sm_count,
-                "cutedsl_128x256_k64",
-            )
-        )
-
-    def scratch_layout(self) -> tuple[int, int]:
-        """Return ``(bases_nbytes, aligned_streamk_nbytes)`` for this prepared projection."""
-        bases_nbytes = int(self._bases_nbytes)
-        prepared_state = getattr(getattr(self.plan, "_prepared", None), "state", None)
-        if prepared_state is not None:
-            return bases_nbytes, self.streamk_bytes_for_state(prepared_state)
-        total_req = int(self.plan.memory_requirements().scratch_nbytes)
-        return bases_nbytes, _align_streamk_nbytes(max(total_req - bases_nbytes, 0))
-
-    @classmethod
-    def scratch_layout_of(cls, projection) -> tuple[int, int]:
-        """Return ``(bases_nbytes, aligned_streamk_nbytes)`` for a prepared fused SwiGLU-down projection."""
-        if isinstance(projection, cls):
-            return projection.scratch_layout()
-        bases_nbytes = int(getattr(projection, "_bases_nbytes", 0))
-        if bases_nbytes <= 0:
-            bases_nbytes = _mxfp8_activation_bases_nbytes(projection.encoded_layout)
-        sk_nbytes = int(getattr(projection, "streamk_nbytes", 0))
-        if sk_nbytes <= 0:
-            total_req = int(projection.plan.memory_requirements().scratch_nbytes)
-            sk_nbytes = max(total_req - bases_nbytes, 0)
-        return bases_nbytes, _align_streamk_nbytes(sk_nbytes)
 
     def functional(self, *, session):
         if self.output is not None:
@@ -1078,7 +904,6 @@ class PreparedFusedSwiGLUDown:
             )
             self.output = None
             self.encoded_bases = None
-            self.streamk_workspace = None
             self.workspace = None
             register_finalizer(
                 session, self._finalize_functional, workspace=self.preparation_arena
@@ -1088,7 +913,6 @@ class PreparedFusedSwiGLUDown:
     def _finalize_functional(self) -> None:
         self._decl_refs[:] = [None, None, None, None]
         self.encoded_bases = None
-        self.streamk_workspace = None
         self.workspace = None
         self.preparation_arena = None
 
@@ -1104,27 +928,12 @@ class PreparedFusedSwiGLUDown:
             values, scale_rows, scale_mma = allocate_mxfp8_activation_bases(
                 self.encoded_layout, int(gate_up.shape[0]), gate_up.device
             )
-            aligned_sk = _align_streamk_nbytes(self.streamk_nbytes)
-            sk_ws = (
-                torch.empty(
-                    aligned_sk // 4,
-                    dtype=torch.float32,
-                    device=gate_up.device,
-                )
-                if aligned_sk > 0
-                else None
-            )
         else:
             values, scale_rows, scale_mma = self.encoded_bases
-            sk_ws = self.streamk_workspace
-        # Fused FP32-accumulated residual epilogue is only supported on the non-Stream-K kernel;
-        # when Stream-K is active (sk_ws is not None), run the Stream-K op and apply an explicit
-        # BF16 ``output + residual`` add (with a BF16 round-trip between GEMM output and add).
         if (
             residual is not None
             and self.supports_residual
             and _can_fuse_residual(residual, output)
-            and sk_ws is None
         ):
             _swiglu_mxfp8_down_residual_op(
                 gate_up,
@@ -1138,29 +947,16 @@ class PreparedFusedSwiGLUDown:
                 self.plan.handle,
             )
             return output
-        if sk_ws is not None:
-            _swiglu_mxfp8_down_sk_op(
-                gate_up,
-                values,
-                scale_rows,
-                scale_mma,
-                sk_ws,
-                self.parts[0],
-                self.parts[1],
-                output,
-                self.plan.handle,
-            )
-        else:
-            _swiglu_mxfp8_down_op(
-                gate_up,
-                values,
-                scale_rows,
-                scale_mma,
-                self.parts[0],
-                self.parts[1],
-                output,
-                self.plan.handle,
-            )
+        _swiglu_mxfp8_down_op(
+            gate_up,
+            values,
+            scale_rows,
+            scale_mma,
+            self.parts[0],
+            self.parts[1],
+            output,
+            self.plan.handle,
+        )
         if residual is not None:
             return output + residual
         return output

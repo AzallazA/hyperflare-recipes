@@ -2,64 +2,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared mixed-format sliding-window and indexed latent attention.
-
-Native SM120 H24 MLA kernels, fused Q-RoPE, and fused inv-RoPE MXFP8 output
-dispatch live inside ``b12x.attention.compressed_sparse_mla``; this module
-provides thin preparation and custom-op bindings without monkey-patching.
-"""
+"""Prepared mixed-format sliding-window and indexed latent attention."""
 
 import inspect
-from functools import partial
-
 import torch
+from functools import partial
 from b12x.attention import compressed_sparse_mla as mla
 from b12x.gemm import wo_projection
 from b12x.preparation import PreparedCall
 from b12x.preparation.types import plan_from_handle
 
-from hyperflare_recipes.fixtures.compressed_mla import Inputs, benchmark_call
-from hyperflare_recipes.fixtures.resources import candidate_inputs
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
-
-
-def supports_prefill_mg_q_angles() -> bool:
-    """Return True when native b12x prefill MLA exposes fused Q-RoPE via q_angles."""
-    return bool(getattr(mla, "MLA_PREFILL_MG_SUPPORTS_Q_ANGLES", False))
-
-
-def supports_prefill_mg_mxfp8_inv_rope_out() -> bool:
-    """Return True when native b12x prefill MLA exposes fused inv-RoPE MXFP8 output for WO."""
-    if not getattr(mla, "MLA_PREFILL_MG_SUPPORTS_MXFP8_INV_ROPE_OUT", False):
-        return False
-    return "mxfp8_inv_rope_heads_per_group" in inspect.signature(mla.invocation_from_tensors).parameters
-
-
-def supports_request_ids() -> bool:
-    """Return True when native b12x compressed_sparse_mla supports compact indexed_request_ids."""
-    return "indexed_request_ids" in getattr(mla.Binding, "__dataclass_fields__", {})
-
-
-def _mla_bind_accepts_q_angles() -> bool:
-    return "q_angles" in getattr(mla.Binding, "__dataclass_fields__", {})
-
-
-def _mla_forward_accepts_q_angles() -> bool:
-    return (
-        _mla_bind_accepts_q_angles()
-        and "q_angles_present" in inspect.signature(mla.invocation_from_tensors).parameters
-    )
-
-
-def state_uses_q_rope(state) -> bool:
-    """Return True when a prepared native b12x compressed-MLA state executes fused Q-RoPE."""
-    return bool(getattr(state, "uses_q_angles", False))
-
-
-def state_uses_mxfp8_inv_rope_out(state) -> bool:
-    """Return True when a prepared native b12x compressed-MLA state writes fused inv-RoPE MXFP8 output."""
-    return bool(getattr(state, "uses_mxfp8_inv_rope_out", False))
+from hyperflare_recipes.fixtures.compressed_mla import Inputs, benchmark_call
+from hyperflare_recipes.fixtures.resources import candidate_inputs
 
 
 def supports_fused_mxfp8_wo() -> bool:
@@ -150,68 +106,17 @@ class PreparedCompressedCacheWriter:
 def _attend(q: torch.Tensor, swa: torch.Tensor, indices: torch.Tensor, lengths: torch.Tensor,
             indexed: torch.Tensor | None, indexed_indices: torch.Tensor | None,
             indexed_lengths: torch.Tensor | None, page_table: torch.Tensor | None,
-            sink: torch.Tensor, out: torch.Tensor, scratch: torch.Tensor, scale: float, handle: int,
-            q_angles: torch.Tensor | None = None,
-            request_ids: torch.Tensor | None = None) -> None:
+            sink: torch.Tensor, out: torch.Tensor, scratch: torch.Tensor, scale: float, handle: int) -> None:
     plan = plan_from_handle(handle)
-    bind_kw = {} if request_ids is None else {"indexed_request_ids": request_ids}
-    if q_angles is not None and _mla_bind_accepts_q_angles():
-        bind_kw["q_angles"] = q_angles
     binding = mla.bind(plan, scratch=scratch, q=q, swa_indices=indices, swa_lengths=lengths,
-        indexed_indices=indexed_indices, indexed_lengths=indexed_lengths, indexed_page_table=page_table,
-        **bind_kw)
-    run_kw = {"q_angles": q_angles} if (q_angles is not None and _mla_forward_accepts_q_angles()) else {}
+        indexed_indices=indexed_indices, indexed_lengths=indexed_lengths, indexed_page_table=page_table)
     mla.run(binding=binding, swa_k_cache=swa, indexed_k_cache=indexed,
-            attn_sink=sink, sm_scale=scale, out=out, **run_kw)
+            attn_sink=sink, sm_scale=scale, out=out)
 
 
 @_attend.register_fake
 def _attend_fake(q, swa, indices, lengths, indexed, indexed_indices, indexed_lengths,
-                 page_table, sink, out, scratch, scale, handle, q_angles=None, request_ids=None):
-    pass
-
-
-@torch.library.custom_op("flare::compressed_mla_mxfp8", mutates_args=("wo_scratch", "scratch"))
-def _attend_mxfp8(q: torch.Tensor, swa: torch.Tensor, indices: torch.Tensor, lengths: torch.Tensor,
-                  indexed: torch.Tensor | None, indexed_indices: torch.Tensor | None,
-                  indexed_lengths: torch.Tensor | None, page_table: torch.Tensor | None,
-                  sink: torch.Tensor, wo_scratch: torch.Tensor, scratch: torch.Tensor,
-                  inv_rope_angles: torch.Tensor, scale: float, mla_handle: int, wo_handle: int,
-                  q_angles: torch.Tensor | None = None,
-                  request_ids: torch.Tensor | None = None) -> None:
-    """Run prefill MLA writing fused inv-RoPE MXFP8 (values, scale_mma) into WO scratch."""
-    from b12x.gemm import wo_projection
-
-    mla_plan = plan_from_handle(mla_handle)
-    wo_plan = plan_from_handle(wo_handle)
-    x_q_values, x_q_scale_mma = wo_projection.prequantized_x_q_views(
-        wo_plan, scratch=wo_scratch, tokens=int(q.shape[0]),
-    )
-    bind_kw = {} if request_ids is None else {"indexed_request_ids": request_ids}
-    if q_angles is not None and _mla_bind_accepts_q_angles():
-        bind_kw["q_angles"] = q_angles
-    binding = mla.bind(
-        mla_plan, scratch=scratch, q=q, swa_indices=indices, swa_lengths=lengths,
-        indexed_indices=indexed_indices, indexed_lengths=indexed_lengths,
-        indexed_page_table=page_table, **bind_kw,
-    )
-    run_kw = {
-        "out_mxfp8_values": x_q_values,
-        "out_mxfp8_scale_mma": x_q_scale_mma,
-        "inv_rope_angles": inv_rope_angles,
-    }
-    if q_angles is not None and _mla_forward_accepts_q_angles():
-        run_kw["q_angles"] = q_angles
-    mla.run(
-        binding=binding, swa_k_cache=swa, indexed_k_cache=indexed,
-        attn_sink=sink, sm_scale=scale, out=None, **run_kw,
-    )
-
-
-@_attend_mxfp8.register_fake
-def _attend_mxfp8_fake(q, swa, indices, lengths, indexed, indexed_indices, indexed_lengths,
-                       page_table, sink, wo_scratch, scratch, inv_rope_angles, scale,
-                       mla_handle, wo_handle, q_angles=None, request_ids=None):
+                 page_table, sink, out, scratch, scale, handle):
     pass
 
 
@@ -219,7 +124,7 @@ def _attend_mxfp8_fake(q, swa, indices, lengths, indexed, indexed_indices, index
     "flare::compressed_mla_mxfp8_wo",
     mutates_args=("values", "scale_rows", "scale_mma", "scratch"),
 )
-def _attend_mxfp8_wo(
+def _attend_mxfp8(
     q: torch.Tensor, swa: torch.Tensor, indices: torch.Tensor, lengths: torch.Tensor,
     indexed: torch.Tensor | None, indexed_indices: torch.Tensor | None,
     indexed_lengths: torch.Tensor | None, page_table: torch.Tensor | None,
@@ -238,23 +143,21 @@ def _attend_mxfp8_wo(
             positions=positions, cos_sin_cache=cos_sin_cache, mxfp8_heads_per_group=hpg)
 
 
-@_attend_mxfp8_wo.register_fake
-def _attend_mxfp8_wo_fake(q, swa, indices, lengths, indexed, indexed_indices, indexed_lengths,
-                          page_table, sink, positions, cos_sin_cache, values, scale_rows, scale_mma,
-                          scratch, scale, handle):
+@_attend_mxfp8.register_fake
+def _attend_mxfp8_fake(q, swa, indices, lengths, indexed, indexed_indices, indexed_lengths,
+                       page_table, sink, positions, cos_sin_cache, values, scale_rows, scale_mma,
+                       scratch, scale, handle):
     pass
 
 
 class PreparedCompressedMLA:
     def __init__(self, query, window, indices, lengths, sink, output, *, indexed=None,
-                 indexed_indices=None, indexed_lengths=None, page_table=None, request_ids=None,
+                 indexed_indices=None, indexed_lengths=None, page_table=None,
                  window_page_size=128, indexed_page_size=64, mode="decode", session, name, workspace,
                  cache_format="deepseek_v41", decode_row_capacity=None, compute_mode="auto",
-                 mxfp8_wo_bases=None, positions=None, cos_sin_cache=None, mxfp8_heads_per_group=None,
-                 q_angles_present=False, mxfp8_inv_rope_heads_per_group=0):
+                 mxfp8_wo_bases=None, positions=None, cos_sin_cache=None, mxfp8_heads_per_group=None):
         validate_mla_compute_mode(compute_mode)
         self.fused_mxfp8_wo = mxfp8_wo_bases is not None
-        self.mxfp8_inv_rope_heads_per_group = int(mxfp8_inv_rope_heads_per_group)
         width = 0 if indexed_indices is None else indexed_indices.shape[1]
         caps_kwargs = dict(
             device=query.device, num_q_heads=query.shape[1], max_q_rows=query.shape[0],
@@ -264,7 +167,6 @@ class PreparedCompressedMLA:
             cache_format=cache_format, mode=mode, decode_row_capacity=decode_row_capacity,
             compute_mode=compute_mode,
         )
-        inv_params = inspect.signature(mla.invocation_from_tensors).parameters
         if self.fused_mxfp8_wo:
             if not supports_fused_mxfp8_wo():
                 raise ValueError("installed b12x compressed_sparse_mla does not support fused_mxfp8_wo")
@@ -327,11 +229,10 @@ class PreparedCompressedMLA:
                 )
             mxfp8_wo_out = wo_projection.input_rows_from_bases(*mxfp8_wo_bases, groups=groups)
             caps_kwargs["fused_mxfp8_wo"] = True
-            inv_kw = {"q_angles_present": True} if (q_angles_present and "q_angles_present" in inv_params) else {}
             invocation = mla.invocation_from_tensors(
                 q=query, swa_k_cache=window, indexed_k_cache=indexed, attn_sink=sink,
                 mxfp8_wo_out=mxfp8_wo_out, positions=positions, cos_sin_cache=cos_sin_cache,
-                mxfp8_heads_per_group=hpg, **inv_kw,
+                mxfp8_heads_per_group=hpg,
             )
             fixture_kwargs = dict(
                 fused_mxfp8_wo=True,
@@ -343,20 +244,10 @@ class PreparedCompressedMLA:
         else:
             if positions is not None or cos_sin_cache is not None or mxfp8_heads_per_group is not None:
                 raise ValueError("positions, cos_sin_cache, and mxfp8_heads_per_group require mxfp8_wo_bases")
-            inv_kw = {}
-            if q_angles_present and "q_angles_present" in inv_params:
-                inv_kw["q_angles_present"] = True
-            if self.mxfp8_inv_rope_heads_per_group > 0:
-                if "mxfp8_inv_rope_heads_per_group" not in inv_params:
-                    raise ValueError(
-                        "fused MXFP8 inv-RoPE MLA requires b12x with invocation_from_tensors(mxfp8_inv_rope_heads_per_group)"
-                    )
-                inv_kw["mxfp8_inv_rope_heads_per_group"] = self.mxfp8_inv_rope_heads_per_group
-                output = None
             invocation = mla.invocation_from_tensors(
-                q=query, swa_k_cache=window, indexed_k_cache=indexed, attn_sink=sink, out=output, **inv_kw,
+                q=query, swa_k_cache=window, indexed_k_cache=indexed, attn_sink=sink, out=output,
             )
-            fixture_kwargs = {"mxfp8_inv_rope_heads_per_group": self.mxfp8_inv_rope_heads_per_group}
+            fixture_kwargs = {}
         caps = mla.Caps(**caps_kwargs)
         self.plan = mla.plan(caps, invocation=invocation)
         self.query, self.window, self.indexed, self.output = query, window, indexed, output
@@ -364,74 +255,30 @@ class PreparedCompressedMLA:
         self.positions, self.cos_sin_cache = positions, cos_sin_cache
         self.inputs = dict(q=query, swa_indices=indices, swa_lengths=lengths,
             indexed_indices=indexed_indices, indexed_lengths=indexed_lengths, indexed_page_table=page_table)
-        if request_ids is not None:
-            self.inputs["indexed_request_ids"] = request_ids
         self.sink, self.scale = sink, query.shape[-1] ** -.5
         self.workspace = workspace
-        self.device = query.device
 
         def prepare(state):
-            if not getattr(session, "prime", True):
-                scratch = planned_scratch(state.scratch_specs(), workspace)
-                binding = state.bind_for_preparation(scratch=scratch, **self.inputs)
-
-                def _unprimed():
-                    raise RuntimeError("PreparedCompressedMLA.prepare_call run() invoked when session.prime is False")
-
-                return PreparedCall(run=_unprimed, owners=prime_owners(workspace, scratch, binding))
             inputs = benchmark_inputs()
             scratch = planned_scratch(state.scratch_specs(), workspace)
-            uses_rope = state_uses_q_rope(state)
-            uses_mxfp8 = state_uses_mxfp8_inv_rope_out(state)
-            bind_args = dict(inputs.binding)
-            if uses_rope and _mla_bind_accepts_q_angles():
-                bind_args["q_angles"] = inputs.q_angles
-            binding = state.bind_for_preparation(scratch=scratch, **bind_args)
-            q_angles = inputs.q_angles if uses_rope else None
-            run_kw = {"q_angles": q_angles} if (uses_rope and _mla_forward_accepts_q_angles()) else {}
+            binding = state.bind_for_preparation(scratch=scratch, **inputs.binding)
             if self.fused_mxfp8_wo:
-                return PreparedCall(
-                    run=lambda: state.run(
-                        binding, swa_k_cache=inputs.window, indexed_k_cache=inputs.indexed,
-                        attn_sink=inputs.sink, sm_scale=self.scale,
-                        mxfp8_wo_out=inputs.mxfp8_wo_out, positions=inputs.positions,
-                        cos_sin_cache=inputs.cos_sin_cache,
-                        mxfp8_heads_per_group=inputs.mxfp8_heads_per_group, **run_kw,
-                    ),
-                    owners=prime_owners(workspace, inputs, scratch, binding),
-                )
-            if uses_mxfp8:
-                run_kw["out_mxfp8_values"] = inputs.out_mxfp8_values
-                run_kw["out_mxfp8_scale_mma"] = inputs.out_mxfp8_scale_mma
-                run_kw["inv_rope_angles"] = inputs.q_angles
-            out_arg = None if uses_mxfp8 else inputs.out
-            return PreparedCall(
-                run=lambda: state.run(
+                return PreparedCall(run=lambda: state.run(
                     binding, swa_k_cache=inputs.window, indexed_k_cache=inputs.indexed,
-                    attn_sink=inputs.sink, sm_scale=self.scale, out=out_arg, **run_kw,
-                ),
-                owners=prime_owners(workspace, inputs, scratch, binding),
-            )
+                    attn_sink=inputs.sink, sm_scale=self.scale,
+                    mxfp8_wo_out=inputs.mxfp8_wo_out, positions=inputs.positions,
+                    cos_sin_cache=inputs.cos_sin_cache,
+                    mxfp8_heads_per_group=inputs.mxfp8_heads_per_group),
+                    owners=prime_owners(workspace, inputs, scratch, binding))
+            return PreparedCall(run=lambda: state.run(binding, swa_k_cache=inputs.window, indexed_k_cache=inputs.indexed,
+                attn_sink=inputs.sink, sm_scale=self.scale, out=inputs.out),
+                owners=prime_owners(workspace, inputs, scratch, binding))
 
-        benchmark_inputs = candidate_inputs(partial(
-            Inputs, query, window, indexed, self.inputs,
-            cache_format, window_page_size, indexed_page_size, **fixture_kwargs,
-        ), session=session)
+        benchmark_inputs = candidate_inputs(partial(Inputs, query, window, indexed, self.inputs,
+            cache_format, window_page_size, indexed_page_size, **fixture_kwargs), session=session)
         declare(session, (self.plan.request(name=name, prepare_call=prepare,
             benchmark_call=partial(benchmark_call, inputs=benchmark_inputs, workspace=workspace)),))
         register_finalizer(session, self.rebind, workspace=workspace)
-
-    def uses_q_rope(self) -> bool:
-        from b12x.preparation.types import require_prepared
-
-        state = require_prepared(self.plan, "attention.compressed_sparse_mla", self.device)
-        return state_uses_q_rope(state)
-
-    def uses_mxfp8_inv_rope_out(self) -> bool:
-        from b12x.preparation.types import require_prepared
-
-        state = require_prepared(self.plan, "attention.compressed_sparse_mla", self.device)
-        return state_uses_mxfp8_inv_rope_out(state)
 
     def rebind(self):
         self.scratch = planned_scratch(self.plan.scratch_specs(), self.workspace)
@@ -443,11 +290,7 @@ class PreparedCompressedMLA:
             self.output_layout = None
             self.mxfp8_bases_layout = tuple((tuple(t.shape), t.dtype) for t in self.mxfp8_wo_bases)
         else:
-            self.output_layout = (
-                None
-                if self.output is None
-                else (tuple(self.output.shape), tuple(self.output.stride()), self.output.dtype)
-            )
+            self.output_layout = tuple(self.output.shape), tuple(self.output.stride()), self.output.dtype
             self.mxfp8_bases_layout = None
         register_finalizer(session, self._finalize_functional)
         return self
@@ -458,12 +301,10 @@ class PreparedCompressedMLA:
         self.mxfp8_wo_bases = self.positions = self.cos_sin_cache = None
 
     def __call__(self, query=None, indices=None, lengths=None, *, indexed_indices=None,
-                 indexed_lengths=None, page_table=None, request_ids=None, window=None, q_angles=None,
-                 positions=None, cos_sin_cache=None,
-                 wo_scratch=None, wo_handle=None, inv_rope_angles=None):
+                 indexed_lengths=None, page_table=None, window=None,
+                 positions=None, cos_sin_cache=None):
         if self.inputs is not None:
-            return self._bound_call(q_angles=q_angles, wo_scratch=wo_scratch,
-                                    wo_handle=wo_handle, inv_rope_angles=inv_rope_angles)
+            return self._bound_call()
         scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
         if self.fused_mxfp8_wo:
             if positions is None or cos_sin_cache is None:
@@ -472,47 +313,26 @@ class PreparedCompressedMLA:
                 torch.empty(shape, dtype=dtype, device=query.device)
                 for shape, dtype in self.mxfp8_bases_layout
             )
-            _attend_mxfp8_wo(query, self.window if window is None else window, indices, lengths, self.indexed,
+            _attend_mxfp8(query, self.window if window is None else window, indices, lengths, self.indexed,
                 indexed_indices, indexed_lengths, page_table, self.sink, positions, cos_sin_cache,
                 values, scale_rows, scale_mma, scratch, self.scale, self.plan.handle)
             return values, scale_rows, scale_mma
-        if wo_scratch is not None:
-            if wo_handle is None or inv_rope_angles is None:
-                raise ValueError("fused MXFP8 MLA requires wo_scratch, wo_handle, and inv_rope_angles together")
-            _attend_mxfp8(
-                query, self.window if window is None else window, indices, lengths, self.indexed,
-                indexed_indices, indexed_lengths, page_table, self.sink, wo_scratch, scratch,
-                inv_rope_angles, self.scale, self.plan.handle, wo_handle, q_angles, request_ids,
-            )
-            return wo_scratch
         shape, stride, dtype = self.output_layout
         output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
-        _attend(query, self.window if window is None else window, indices, lengths, self.indexed,
-                indexed_indices, indexed_lengths, page_table, self.sink, output, scratch, self.scale,
-                self.plan.handle, q_angles, request_ids)
+        _attend(query, self.window if window is None else window, indices, lengths, self.indexed, indexed_indices, indexed_lengths,
+                page_table, self.sink, output, scratch, self.scale, self.plan.handle)
         return output
 
-    def _bound_call(self, *, q_angles=None, wo_scratch=None, wo_handle=None, inv_rope_angles=None):
+    def _bound_call(self):
         args = self.inputs
         if self.fused_mxfp8_wo:
             values, scale_rows, scale_mma = self.mxfp8_wo_bases
-            _attend_mxfp8_wo(self.query, self.window, args["swa_indices"], args["swa_lengths"], self.indexed,
+            _attend_mxfp8(self.query, self.window, args["swa_indices"], args["swa_lengths"], self.indexed,
                 args["indexed_indices"], args["indexed_lengths"], args["indexed_page_table"],
                 self.sink, self.positions, self.cos_sin_cache,
                 values, scale_rows, scale_mma, self.scratch, self.scale, self.plan.handle)
             return self.mxfp8_wo_bases
-        if wo_scratch is not None:
-            if wo_handle is None or inv_rope_angles is None:
-                raise ValueError("fused MXFP8 MLA requires wo_scratch, wo_handle, and inv_rope_angles together")
-            _attend_mxfp8(
-                self.query, self.window, args["swa_indices"], args["swa_lengths"], self.indexed,
-                args["indexed_indices"], args["indexed_lengths"], args["indexed_page_table"],
-                self.sink, wo_scratch, self.scratch, inv_rope_angles, self.scale,
-                self.plan.handle, wo_handle, q_angles, args.get("indexed_request_ids"),
-            )
-            return wo_scratch
         _attend(self.query, self.window, args["swa_indices"], args["swa_lengths"], self.indexed,
-                args["indexed_indices"], args["indexed_lengths"], args["indexed_page_table"],
-                self.sink, self.output, self.scratch, self.scale, self.plan.handle, q_angles,
-                args.get("indexed_request_ids"))
+            args["indexed_indices"], args["indexed_lengths"], args["indexed_page_table"],
+            self.sink, self.output, self.scratch, self.scale, self.plan.handle)
         return self.output

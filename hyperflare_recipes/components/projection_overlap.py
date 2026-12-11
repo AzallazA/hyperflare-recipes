@@ -38,12 +38,6 @@ def register_tc_gemv_rope(plan, *, head_dim: int, rope_dim: int = 64) -> bool:
 
 def _run_mxfp8_with_rope(source, values, scales, gain, activation_scale, scale_kind,
                          output, workspace, plan_handle, angles, head_dim, rope_dim, stream):
-    if angles is None:
-        from hyperflare_recipes.components.sm103_projection import packed_out_workspace
-
-        packed_out_workspace(source, values, scales, gain, activation_scale, output, workspace,
-                             ("none", "multiplier", "reciprocal")[scale_kind], None, plan_handle, "any")
-        return
     entry = _TC_GEMV_ROPE_RUNNERS.get((plan_handle, head_dim, rope_dim))
     if entry is None:
         from b12x.preparation.types import plan_from_handle
@@ -81,7 +75,7 @@ def _run_mxfp8_with_rope(source, values, scales, gain, activation_scale, scale_k
 def _mxfp8_projection_rope(source: torch.Tensor, values: torch.Tensor, scales: torch.Tensor,
                            gain: torch.Tensor | None, activation_scale: torch.Tensor | None,
                            scale_kind: int, output: torch.Tensor, workspace: torch.Tensor,
-                           plan_handle: int, angles: torch.Tensor | None, head_dim: int, rope_dim: int) -> None:
+                           plan_handle: int, angles: torch.Tensor, head_dim: int, rope_dim: int) -> None:
     _run_mxfp8_with_rope(source, values, scales, gain, activation_scale, scale_kind,
                          output, workspace, plan_handle, angles, head_dim, rope_dim,
                          torch.cuda.current_stream(source.device))
@@ -94,16 +88,14 @@ def _fake_mxfp8_projection_rope(source, values, scales, gain, activation_scale, 
 
 
 def run_mxfp8_projection_rope(projection: QuantizedProjection, source: torch.Tensor,
-                              angles: torch.Tensor, *, head_dim: int, rope_dim: int = 64,
-                              weight=None) -> torch.Tensor:
+                              angles: torch.Tensor, *, head_dim: int, rope_dim: int = 64) -> torch.Tensor:
     """Run a functional QuantizedProjection with fused RoPE when tc_gemv was selected."""
     from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
-    active_weight = projection.weight if weight is None else weight
-    values, scales, gain, fp4 = _weight_parts(active_weight)
+    values, scales, gain, fp4 = _weight_parts(projection.weight)
     if scales.dtype == torch.float8_e8m0fnu:
         scales = scales.view(torch.uint8)
-    kind = ("none", "multiplier", "reciprocal").index(active_weight.global_scale_kind if fp4 else "none")
+    kind = ("none", "multiplier", "reciprocal").index(projection.weight.global_scale_kind if fp4 else "none")
     shape, stride, dtype = projection.output_layout
     output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
     workspace = torch.empty(projection.workspace_nbytes, dtype=torch.uint8, device=source.device)
@@ -400,7 +392,7 @@ class ConcurrentProjectionChain:
 
 def _run_encoded_with_rope(values_base, mma_base, weight_values, weight_mma_base,
                            output, workspace, dense_handle, angles, head_dim, rope_dim, *, stream=None):
-    if angles is not None and run_encoded_dense_rope(
+    if run_encoded_dense_rope(
         values_base, mma_base, weight_values, weight_mma_base, output,
         dense_handle, angles, head_dim, rope_dim, rope_split=True, stream=stream,
     ):
@@ -410,8 +402,6 @@ def _run_encoded_with_rope(values_base, mma_base, weight_values, weight_mma_base
 
     gemm.mxfp8_mm_bases(values_base, mma_base, weight_values, weight_mma_base,
                         output, workspace, plan=plan_from_handle(dense_handle))
-    if angles is None:
-        return
     heads = output.shape[-1] // head_dim
     view = output.view(output.shape[0], heads, head_dim)
     per_cta = 8 if heads % 8 == 0 else 4
@@ -423,7 +413,7 @@ def _run_encoded_with_rope(values_base, mma_base, weight_values, weight_mma_base
 @torch.library.custom_op("flare::start_attention_query_rope", mutates_args=("q_out", "workspace"))
 def _start_attn_q_rope(query_low: torch.Tensor, q_w: torch.Tensor, q_s: torch.Tensor,
                        q_gain: torch.Tensor | None, q_act_scale: torch.Tensor | None,
-                       q_scale_kind: int, q_out: torch.Tensor, layer_angles: torch.Tensor | None,
+                       q_scale_kind: int, q_out: torch.Tensor, layer_angles: torch.Tensor,
                        workspace: torch.Tensor, q_plan: int, head_dim: int, rope_dim: int,
                        stream: int) -> None:
     auxiliary = torch.cuda.ExternalStream(stream, device=query_low.device)
@@ -442,7 +432,7 @@ def _fake_start_attn_q_rope(query_low, q_w, q_s, q_gain, q_act_scale, q_scale_ki
 @torch.library.custom_op("flare::start_attention_preencoded_rope", mutates_args=("q_out", "workspace"))
 def _start_attn_preencoded_rope(query_low: torch.Tensor, q_w: torch.Tensor, q_s: torch.Tensor,
                                 q_out: torch.Tensor, values_base: torch.Tensor, row_base: torch.Tensor,
-                                mma_base: torch.Tensor, layer_angles: torch.Tensor | None,
+                                mma_base: torch.Tensor, layer_angles: torch.Tensor,
                                 workspace: torch.Tensor, q_plan: int, head_dim: int, rope_dim: int,
                                 stream: int) -> None:
     auxiliary = torch.cuda.ExternalStream(stream, device=query_low.device)
@@ -459,7 +449,7 @@ def _fake_start_attn_preencoded_rope(query_low, q_w, q_s, q_out, values_base, ro
 
 
 @torch.library.custom_op("flare::join_attention_query_rope", mutates_args=("q_out", "workspace"))
-def _join_attn_q_rope(query_low: torch.Tensor, layer_angles: torch.Tensor | None,
+def _join_attn_q_rope(query_low: torch.Tensor, layer_angles: torch.Tensor,
                       dependency: torch.Tensor, q_out: torch.Tensor,
                       workspace: torch.Tensor, stream: int) -> None:
     torch.cuda.current_stream(query_low.device).wait_stream(
@@ -472,7 +462,7 @@ def _fake_join_attn_q_rope(query_low, layer_angles, dependency, q_out, workspace
 
 
 @torch.library.custom_op("flare::join_attention_preencoded_rope", mutates_args=("q_out", "workspace"))
-def _join_attn_preencoded_rope(query_low: torch.Tensor, layer_angles: torch.Tensor | None,
+def _join_attn_preencoded_rope(query_low: torch.Tensor, layer_angles: torch.Tensor,
                                dependency: torch.Tensor, q_out: torch.Tensor,
                                values_base: torch.Tensor, row_base: torch.Tensor,
                                mma_base: torch.Tensor, workspace: torch.Tensor, stream: int) -> None:
@@ -499,7 +489,7 @@ _PENDING_INDEX_EVENTS: dict[int, object] = {}
 )
 def _start_attn_aux_indexed(
     query_low: torch.Tensor, source: torch.Tensor,
-    layer_angles: torch.Tensor | None, index_angles: torch.Tensor,
+    layer_angles: torch.Tensor, index_angles: torch.Tensor,
     q_w: torch.Tensor, q_s: torch.Tensor, q_gain: torch.Tensor | None,
     q_act_scale: torch.Tensor | None, q_scale_kind: int, q_plan: int,
     q_values_base: torch.Tensor | None, q_mma_base: torch.Tensor | None,
@@ -595,7 +585,7 @@ def _fake_join_attn_aux_indexer(
     mutates_args=("q_out", "workspace"),
 )
 def _join_attn_aux_indexed(
-    query_low: torch.Tensor, layer_angles: torch.Tensor | None,
+    query_low: torch.Tensor, layer_angles: torch.Tensor,
     dependency: torch.Tensor,
     q_values_base: torch.Tensor | None, q_row_base: torch.Tensor | None, q_mma_base: torch.Tensor | None,
     q_out: torch.Tensor, workspace: torch.Tensor, stream: int, handle: int,

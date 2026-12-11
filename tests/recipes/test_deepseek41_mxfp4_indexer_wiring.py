@@ -678,7 +678,6 @@ def test_mxfp4_select_zero_alloc_error_and_fallback_cuda():
         mxfp4_indexer._select(
             packed, scales, weights, cache, token_pt, lengths, active, output, scratch,
             None, None, None, None, None, selector.plan.handle,
-            None, selector.merge_state,
         )
         torch.cuda.synchronize()
 
@@ -688,7 +687,6 @@ def test_mxfp4_select_zero_alloc_error_and_fallback_cuda():
         mxfp4_indexer._select(
             packed, scales, weights, cache, token_pt, lengths, active, output, scratch,
             None, None, None, None, None, selector.plan.handle,
-            None, selector.merge_state,
         )
         torch.cuda.synchronize()
         assert torch.cuda.memory_allocated(device) == before_alloc
@@ -702,7 +700,6 @@ def test_mxfp4_select_zero_alloc_error_and_fallback_cuda():
             mxfp4_indexer._select(
                 packed, scales, weights, cache, compact_pt, lengths, active, output, scratch,
                 None, None, None, None, req_ids, selector.plan.handle,
-                None, selector.merge_state,
             )
         torch.cuda.synchronize()
         assert torch.cuda.memory_allocated(device) == before_err_alloc
@@ -937,7 +934,6 @@ def test_mxfp4_sm120_parity_and_scratch_accounting_cuda():
             mxfp4_indexer._select(
                 packed, scales, mq_w, mq_cache, mq_compact_pt, mq_len, mq_act, mq_out, scratch,
                 None, None, None, None, mq_req_ids, mq_dense_sel.plan.handle,
-                None, mq_dense_sel.merge_state,
             )
             torch.cuda.synchronize()
             before_alloc = torch.cuda.memory_allocated(device)
@@ -945,7 +941,6 @@ def test_mxfp4_sm120_parity_and_scratch_accounting_cuda():
             mxfp4_indexer._select(
                 packed, scales, mq_w, mq_cache, mq_compact_pt, mq_len, mq_act, mq_out, scratch,
                 None, None, None, None, mq_req_ids, mq_dense_sel.plan.handle,
-                None, mq_dense_sel.merge_state,
             )
             torch.cuda.synchronize()
             assert torch.cuda.memory_allocated(device) == before_alloc

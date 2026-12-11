@@ -8,7 +8,6 @@ directly by ``b12x.quantization.mla_norm_mxfp8``.
 """
 
 import inspect
-import weakref
 from dataclasses import fields as dataclass_fields
 
 import torch
@@ -84,27 +83,18 @@ def padded_mma_layout(layout):
     return None if values_shape[0] % 128 == 0 else (tuple(mma_shape), mma_dtype)
 
 
-# Process-local weak table keeping split-K write_scale_rows overrides off
-# PreparedMLANormQuant instances so Dynamo ForwardCache guards_state stays picklable.
-_SPLIT_K_WRITE_SCALE_ROWS: weakref.WeakKeyDictionary[
-    object, weakref.WeakKeyDictionary[object, bool]
-] = weakref.WeakKeyDictionary()
+# Pickle-safe per-projection override attribute so split-K write_scale_rows
+# survives compile-worker serialization and participates in Dynamo attribute guards.
+_SPLIT_K_WRITE_SCALE_ROWS_ATTR = "_mla_split_k_write_scale_rows"
 
 
-def _set_split_k_write_scale_rows(owner: object, projection: object, value: bool) -> None:
-    entries = _SPLIT_K_WRITE_SCALE_ROWS.get(owner)
-    if entries is None:
-        entries = weakref.WeakKeyDictionary()
-        _SPLIT_K_WRITE_SCALE_ROWS[owner] = entries
-    entries[projection] = bool(value)
+def _set_split_k_write_scale_rows(projection: object, value: bool) -> None:
+    setattr(projection, _SPLIT_K_WRITE_SCALE_ROWS_ATTR, bool(value))
 
 
-@torch._dynamo.assume_constant_result
-def _get_split_k_write_scale_rows(owner: object, projection: object, default: bool) -> bool:
-    entries = _SPLIT_K_WRITE_SCALE_ROWS.get(owner)
-    if entries is None:
-        return bool(default)
-    return bool(entries.get(projection, default))
+def _get_split_k_write_scale_rows(projection: object, default: bool) -> bool:
+    override = getattr(projection, _SPLIT_K_WRITE_SCALE_ROWS_ATTR, None)
+    return bool(default) if override is None else bool(override)
 
 
 class PreparedMLANormQuant:
@@ -328,7 +318,7 @@ class PreparedMLANormQuant:
             skip_q8=skip_q8,
         ))
         if ok:
-            _set_split_k_write_scale_rows(self, projection, wsr)
+            _set_split_k_write_scale_rows(projection, wsr)
         return ok
 
     def project_and_normalize(self, projection, source, encoded_bases, *, mma_pads=None,
@@ -337,7 +327,7 @@ class PreparedMLANormQuant:
                               skip_q8=False):
         if swa_cache is None and not write_kv:
             raise ValueError("project_and_normalize requires write_kv=True when swa_cache is None")
-        wsr = _get_split_k_write_scale_rows(self, projection, self.write_scale_rows)
+        wsr = _get_split_k_write_scale_rows(projection, self.write_scale_rows)
         query, kv, bases = self._allocate_outputs(source.device, mma_pads)
         shape, stride, dtype = projection.output_layout
         projected = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)

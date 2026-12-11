@@ -134,6 +134,9 @@ class PreparedMHC:
     coefficients and projection weights use FP32. Runtime calls use fixed shapes.
     ``max_rows_per_call`` bounds the row working set of each sequential call;
     b12x autotunes those shapes, and calls reuse the same temporary workspace.
+    ``in_place_post_pre=True`` is best-effort per prepared tactic, contiguous
+    residual, and ``>= 128``-row chunk (falling back to out-of-place buffers
+    with identical semantics when a tactic or short tail chunk is ineligible).
     """
 
     _partial_shape: tuple[int, ...] | None = None
@@ -187,7 +190,7 @@ class PreparedMHC:
                     f"in_place_post_pre requires tokens >= {POST_PRE_INPLACE_MIN_TOKENS}, got {tokens}"
                 )
             if bool(in_place_post_pre) and not can_inplace_post_pre:
-                raise RuntimeError(
+                raise ValueError(
                     "in_place_post_pre=True requires b12x norm.mhc in-place post_pre support (flashinfer#343)"
                 )
             self.in_place_post_pre = bool(in_place_post_pre)
