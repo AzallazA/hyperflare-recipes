@@ -183,6 +183,17 @@ def test_side_streams_view_aliasing_and_overlapping_launch_rejection(monkeypatch
         assert waited == [("default", 0, ev0)]
         assert handle not in side_streams._EVENTS
 
+        # target_stream == 0 during CUDA graph capture raises RuntimeError without retiring _EVENTS[handle].
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, "is_available", lambda: True)
+            mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            ev_cap = _FakeEvent()
+            side_streams._EVENTS[handle] = ev_cap
+            with pytest.raises(RuntimeError, match="legacy default stream during CUDA graph capture"):
+                wait_on_impl(cuda_dep, [y], handle, 0, True)
+            assert side_streams._EVENTS.get(handle) is ev_cap
+            side_streams._EVENTS.pop(handle, None)
+
         ev1 = _FakeEvent()
         side_streams._EVENTS[handle] = ev1
         wait_on_impl(cuda_dep, [y], handle, 777, True)

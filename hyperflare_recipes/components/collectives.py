@@ -1942,10 +1942,21 @@ class PreparedChunkedAllReduce:
 
             if isinstance(runtime, pcie.DmaAllReduce):
                 row_bytes = source[0].numel() * source.element_size()
-                ar_max_bytes = getattr(runtime, "all_reduce_max_bytes", 0) or runtime.max_bytes
+                ar_max = getattr(runtime, "all_reduce_max_bytes", None)
+                ar_max_bytes = runtime.max_bytes if ar_max is None else ar_max
+                if ar_max_bytes <= 0:
+                    raise ValueError(
+                        f"DmaAllReduce runtime does not support all_reduce (all_reduce_max_bytes={ar_max_bytes})"
+                    )
                 step = min(rows, ar_max_bytes // row_bytes)
+                if step < 1:
+                    raise ValueError(
+                        f"one reduction row ({row_bytes} bytes) exceeds DmaAllReduce all_reduce capacity ({ar_max_bytes} bytes)"
+                    )
                 while step > 1 and not runtime.should_allreduce(source[:step]):
                     step -= 1
+                if not runtime.should_allreduce(source[:step]):
+                    raise ValueError("DmaAllReduce runtime rejected even a single reduction row")
             else:
                 # One-shot pools answer through their stream channel; hierarchical runtimes directly.
                 accepts = (runtime.for_stream().should_allreduce

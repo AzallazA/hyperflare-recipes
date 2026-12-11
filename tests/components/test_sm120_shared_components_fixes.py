@@ -766,21 +766,34 @@ def test_mxfp4_indexer_fixture_benchmark_call_skips_merge_state_when_zero(monkey
             bind_calls.append(dict(kwargs))
             return SimpleNamespace(bound=kwargs)
 
-        return SimpleNamespace(
-            query=SimpleNamespace(operands={"persistent_merge_state": torch.empty((1,), dtype=torch.int32)}),
-            layout=SimpleNamespace(merge_state_numel=numel, views=(), scratch_specs=lambda: ()),
-            bind=fake_bind,
-            run=lambda _binding: None,
+        scratch_calls: list[bool] = []
+
+        def fake_scratch_specs(*, persistent_merge_state: bool = False):
+            scratch_calls.append(persistent_merge_state)
+            return ()
+
+        return (
+            SimpleNamespace(
+                query=SimpleNamespace(operands={"persistent_merge_state": torch.empty((1,), dtype=torch.int32)}),
+                layout=SimpleNamespace(merge_state_numel=numel, scratch_specs=fake_scratch_specs),
+                bind=fake_bind,
+                run=lambda _binding: None,
+            ),
+            scratch_calls,
         )
 
-    call_zero = mxfp4_fixture.benchmark_call(make_state(0), arguments={}, session=None, workspace=None)
+    state_zero, scratch_zero = make_state(0)
+    call_zero = mxfp4_fixture.benchmark_call(state_zero, arguments={}, session=None, workspace=None)
     assert "persistent_merge_state" not in bind_calls[-1]
+    assert scratch_zero == [False]
     assert len(call_zero.owners) == 3
 
-    call_nonzero = mxfp4_fixture.benchmark_call(make_state(64), arguments={}, session=None, workspace=None)
+    state_nonzero, scratch_nonzero = make_state(64)
+    call_nonzero = mxfp4_fixture.benchmark_call(state_nonzero, arguments={}, session=None, workspace=None)
     pms = bind_calls[-1].get("persistent_merge_state")
     assert isinstance(pms, torch.Tensor)
     assert pms.shape == (64,) and pms.dtype == torch.int32
+    assert scratch_nonzero == [True]
     assert len(call_nonzero.owners) == 4
 
 
@@ -799,6 +812,11 @@ def test_shared_components_opt_in_defaults_are_false():
     assert inspect.signature(paged_batch.PreparedBatch.__init__).parameters["fuse_decode_prologue"].default is False
     assert paged_batch.PreparedBatch.fuse_decode_prologue is False
     assert inspect.signature(vocabulary_sampling.PreparedVocabularySoftmax.__init__).parameters["fused_summary"].default is False
+    assert (
+        inspect.signature(mxfp4_indexer.PreparedMXFP4Indexer.__init__).parameters["persistent_merge_state_max_rows"].default
+        == 0
+    )
+    assert not hasattr(mxfp4_indexer, "_FALLBACK_DSA_MERGE_STATE")
     assert not hasattr(moe, "_b12x_dynamic_supports_strided_a")
 
 
@@ -2116,6 +2134,171 @@ def test_create_dma_all_reduce_runtime_has_no_unused_all_reduce_capable_kwarg():
 
     sig = inspect.signature(collectives.create_dma_all_reduce_runtime)
     assert "all_reduce_capable" not in sig.parameters
+
+
+def test_mxfp4_indexer_persistent_merge_state_opt_in_fail_fast_and_session_lifetime(monkeypatch):
+    """persistent_merge_state is opt-in, fails fast without b12x support, and scopes non-CoreStorage state to session."""
+    import gc
+
+    rows, blocks = 8, 16
+    query = torch.zeros((rows, 32, 128), dtype=torch.bfloat16)
+    weights = torch.ones((rows, 32), dtype=torch.float32)
+    cache = torch.zeros((blocks, 64 * 68), dtype=torch.uint8)
+    pages = torch.zeros((rows, blocks), dtype=torch.int32)
+    lengths = torch.full((rows,), 640, dtype=torch.int32)
+    active = torch.tensor([640], dtype=torch.int32)
+    output = torch.empty((rows, 512), dtype=torch.int32)
+
+    declared_caps: list[dict] = []
+    declared_invocations: list[dict] = []
+
+    monkeypatch.setattr(mxfp4_indexer, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mxfp4_indexer, "register_finalizer", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        mxfp4_indexer.dsa,
+        "Caps",
+        lambda **kw: declared_caps.append(kw) or SimpleNamespace(**kw),
+    )
+    monkeypatch.setattr(
+        mxfp4_indexer.dsa,
+        "invocation_from_tensors",
+        lambda _caps, **kw: declared_invocations.append(kw) or SimpleNamespace(operands=kw),
+    )
+    monkeypatch.setattr(
+        mxfp4_indexer.dsa,
+        "plan",
+        lambda _caps, invocation=None: SimpleNamespace(request=lambda **kw: kw, handle=1),
+    )
+
+    def _bind_with_pms(plan, *, scratch, persistent_merge_state=None):
+        return None
+
+    def _bind_without_pms(plan, *, scratch):
+        return None
+
+    # Default persistent_merge_state_max_rows == 0 leaves persistent merge state off even when b12x supports it.
+    monkeypatch.setattr(mxfp4_indexer.dsa, "bind", _bind_with_pms)
+    idx_default = mxfp4_indexer.PreparedMXFP4Indexer(
+        query, weights, cache, pages, lengths, active, output,
+        page_size=64, session=SimpleNamespace(), name="idx.default", workspace=SimpleNamespace(), mode="decode",
+    )
+    assert idx_default._declared_persistent_merge_state is False
+    assert "persistent_merge_state" not in declared_invocations[-1]
+
+    # Explicit opt-in enables declaration when rows <= max_rows and b12x supports persistent_merge_state.
+    idx_opt_in = mxfp4_indexer.PreparedMXFP4Indexer(
+        query, weights, cache, pages, lengths, active, output,
+        page_size=64, session=SimpleNamespace(), name="idx.opt_in", workspace=SimpleNamespace(), mode="decode",
+        persistent_merge_state_max_rows=16,
+    )
+    assert idx_opt_in._declared_persistent_merge_state is True
+    assert "persistent_merge_state" in declared_invocations[-1]
+
+    # Invalid negative or boolean thresholds raise ValueError.
+    for bad_max_rows in (-1, True, False):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            mxfp4_indexer.PreparedMXFP4Indexer(
+                query, weights, cache, pages, lengths, active, output,
+                page_size=64, session=SimpleNamespace(), name="idx.bad", workspace=SimpleNamespace(), mode="decode",
+                persistent_merge_state_max_rows=bad_max_rows,
+            )
+
+    # Explicit persistent_merge_state_max_rows > 0 fails fast when b12x lacks persistent_merge_state support.
+    monkeypatch.setattr(mxfp4_indexer.dsa, "bind", _bind_without_pms)
+    with pytest.raises(RuntimeError, match="persistent_merge_state support"):
+        mxfp4_indexer.PreparedMXFP4Indexer(
+            query, weights, cache, pages, lengths, active, output,
+            page_size=64, session=SimpleNamespace(), name="idx.unsupported", workspace=SimpleNamespace(), mode="decode",
+            persistent_merge_state_max_rows=16,
+        )
+
+    # Outside CoreStorage, shared_dsa_merge_state requires a weakrefable session and releases state on session GC.
+    with pytest.raises(RuntimeError, match="active CoreStorage or preparation session"):
+        mxfp4_indexer.shared_dsa_merge_state("cpu", min_elements=32, session=None)
+    with pytest.raises(RuntimeError, match="weakrefable preparation session"):
+        mxfp4_indexer.shared_dsa_merge_state("cpu", min_elements=32, session=object())
+
+    class _FakeSession:
+        pass
+
+    sess = _FakeSession()
+    buf_small = mxfp4_indexer.shared_dsa_merge_state("cpu", min_elements=32, session=sess)
+    buf_reused = mxfp4_indexer.shared_dsa_merge_state("cpu", min_elements=16, session=sess)
+    assert buf_reused is buf_small and buf_small.shape == (32,)
+    buf_grown = mxfp4_indexer.shared_dsa_merge_state("cpu", min_elements=64, session=sess)
+    assert buf_grown.shape == (64,)
+    assert sess in mxfp4_indexer._SESSION_DSA_MERGE_STATE
+    del buf_small, buf_reused, buf_grown, sess
+    gc.collect()
+    assert len(mxfp4_indexer._SESSION_DSA_MERGE_STATE) == 0
+
+
+def test_chunked_allreduce_dma_rejects_explicit_zero_undersized_and_rejected_row(monkeypatch):
+    """PreparedChunkedAllReduce honors explicit all_reduce_max_bytes == 0 and guards step < 1 / should_allreduce."""
+    from b12x.comm import pcie
+    from hyperflare_recipes.components import collectives
+
+    class _FakeDmaRuntime(pcie.DmaAllReduce):
+        def __init__(self, *, max_bytes: int, all_reduce_max_bytes, accept_max_rows: int = 8):
+            self.max_bytes = max_bytes
+            if all_reduce_max_bytes is not _UNSET:
+                self.all_reduce_max_bytes = all_reduce_max_bytes
+            self._accept_max_rows = accept_max_rows
+
+        def should_allreduce(self, tensor):
+            return int(tensor.shape[0]) <= self._accept_max_rows
+
+    _UNSET = object()
+    # 4 rows x 8 bf16 = 16 bytes per row (64 bytes total).
+    source = torch.zeros((4, 8), dtype=torch.bfloat16)
+    output = torch.zeros((4, 8), dtype=torch.bfloat16)
+
+    # Explicit all_reduce_max_bytes == 0 must not fall back to runtime.max_bytes.
+    rt_zero = _FakeDmaRuntime(max_bytes=1024, all_reduce_max_bytes=0)
+    with pytest.raises(ValueError, match="does not support all_reduce"):
+        collectives.PreparedChunkedAllReduce(
+            source, output, runtime=rt_zero, session=None, coordinator=None, name="ar.zero"
+        )
+
+    # 0 < all_reduce_max_bytes < row_bytes (8 < 16) must raise ValueError instead of crashing in range(..., 0).
+    rt_undersized = _FakeDmaRuntime(max_bytes=1024, all_reduce_max_bytes=8)
+    with pytest.raises(ValueError, match="exceeds DmaAllReduce all_reduce capacity"):
+        collectives.PreparedChunkedAllReduce(
+            source, output, runtime=rt_undersized, session=None, coordinator=None, name="ar.undersized"
+        )
+
+    # Even when step >= 1 by byte budget, should_allreduce(source[:1]) == False must raise ValueError.
+    rt_reject_row = _FakeDmaRuntime(max_bytes=1024, all_reduce_max_bytes=64, accept_max_rows=0)
+    with pytest.raises(ValueError, match="rejected even a single reduction row"):
+        collectives.PreparedChunkedAllReduce(
+            source, output, runtime=rt_reject_row, session=None, coordinator=None, name="ar.reject_row"
+        )
+
+    # Missing all_reduce_max_bytes (None) falls back to runtime.max_bytes and chunks properly.
+    created_slices: list[int] = []
+
+    class _StubPart:
+        fused_addend = False
+        dynamic_live_rows = False
+
+        def __init__(self, src, _dst, **_kw):
+            created_slices.append(int(src.shape[0]))
+
+    monkeypatch.setattr(collectives, "PreparedAllReduce", _StubPart)
+    rt_none = _FakeDmaRuntime(max_bytes=32, all_reduce_max_bytes=None, accept_max_rows=2)
+    chunked = collectives.PreparedChunkedAllReduce(
+        source, output, runtime=rt_none, session=None, coordinator=None, name="ar.none"
+    )
+    assert chunked.bounds == [(0, 2), (2, 4)]
+    assert created_slices == [2, 2]
+
+    created_slices.clear()
+    rt_unset = _FakeDmaRuntime(max_bytes=32, all_reduce_max_bytes=_UNSET, accept_max_rows=1)
+    chunked_unset = collectives.PreparedChunkedAllReduce(
+        source, output, runtime=rt_unset, session=None, coordinator=None, name="ar.unset"
+    )
+    assert chunked_unset.bounds == [(0, 1), (1, 2), (2, 3), (3, 4)]
+    assert created_slices == [1, 1, 1, 1]
 
 
 @pytest.mark.skipif(

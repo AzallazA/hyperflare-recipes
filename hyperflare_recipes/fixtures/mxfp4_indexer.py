@@ -123,16 +123,22 @@ def benchmark_call(state, *, arguments, session, workspace):
         (isinstance(operands, dict) or hasattr(operands, "get"))
         and operands.get("persistent_merge_state") is not None
     )
+    from hyperflare_recipes.components.mxfp4_indexer import (
+        _indexer_scratch_specs,
+        _layout_merge_state_elements,
+    )
+
     merge_state = None
     if needs_pms:
-        from hyperflare_recipes.components.mxfp4_indexer import _layout_merge_state_elements
-
         need_elems = _layout_merge_state_elements(getattr(state, "layout", None), state=state)
         if need_elems > 0:
             merge_state = torch.zeros(
                 (need_elems,), dtype=torch.int32, device=inputs.query.device
             )
-    scratch = planned_scratch(state.layout.scratch_specs(), workspace)
+    scratch = planned_scratch(
+        _indexer_scratch_specs(state.layout, persistent_merge_state=merge_state is not None),
+        workspace,
+    )
     bind_kwargs = dict(inputs.bind_arguments(state))
     if merge_state is not None:
         bind_kwargs["persistent_merge_state"] = merge_state

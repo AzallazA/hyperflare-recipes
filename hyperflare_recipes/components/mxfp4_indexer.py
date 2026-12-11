@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import inspect
-import math
 import threading
 import weakref
 from functools import cache, partial
@@ -27,7 +26,7 @@ from ignition.preparation.tuning import declare, register_finalizer
 
 _DSA_MERGE_STATE_LOCK = threading.Lock()
 _PERSISTENT_DSA_MERGE_STATE: WeakKeyDictionary = WeakKeyDictionary()
-_FALLBACK_DSA_MERGE_STATE: dict[tuple[str, int | None], torch.Tensor] = {}
+_SESSION_DSA_MERGE_STATE: WeakKeyDictionary = WeakKeyDictionary()
 _SESSION_INDEXERS: WeakKeyDictionary = WeakKeyDictionary()
 _STORAGE_INDEXERS: WeakKeyDictionary = WeakKeyDictionary()
 
@@ -66,7 +65,6 @@ def _dsa_bind_supports_request_mapping() -> bool:
         return False
 
 
-@cache
 def _dsa_bind_supports_persistent_merge_state() -> bool:
     try:
         return "persistent_merge_state" in inspect.signature(dsa.bind).parameters
@@ -74,13 +72,14 @@ def _dsa_bind_supports_persistent_merge_state() -> bool:
         return False
 
 
-@cache
-def _dsa_caps_persistent_merge_state_field() -> str | None:
+def supports_persistent_merge_state() -> bool:
+    """Return True when public ``b12x.attention.dsa_indexer.bind`` accepts ``persistent_merge_state``."""
+    return _dsa_bind_supports_persistent_merge_state()
+
+
+def _dsa_caps_supports_persistent_merge_state() -> bool:
     fields = getattr(dsa.Caps, "__dataclass_fields__", None) or {}
-    for candidate in ("persistent_merge_state", "external_merge_state"):
-        if candidate in fields:
-            return candidate
-    return None
+    return "persistent_merge_state" in fields
 
 
 def _state_supports_persistent_merge_state(state=None) -> bool:
@@ -110,45 +109,14 @@ def _state_uses_multiquery(state) -> bool:
 
 
 def _layout_merge_state_elements(layout, state=None) -> int:
-    if state is not None:
-        sm = getattr(state, "merge_state_numel", None)
-        if callable(sm):
-            return int(sm())
-        if sm is not None:
-            return int(sm)
-    if layout is None:
-        return 0
-    lm = getattr(layout, "merge_state_numel", None)
-    if callable(lm):
-        return int(lm())
-    if lm is not None:
-        return int(lm)
-    for attr in ("merge_state_elements", "persistent_merge_state_elements"):
-        val = getattr(layout, attr, None)
-        if val is not None:
-            return int(val)
-    nbytes = getattr(layout, "merge_state_nbytes", None)
-    if nbytes is not None:
-        return (int(nbytes) + 3) // 4
-    shape = getattr(layout, "merge_state_shape", None)
-    if shape is not None:
-        return int(math.prod(int(d) for d in shape))
-    spec = getattr(layout, "merge_state_spec", None)
-    if spec is not None:
-        spec_nbytes = getattr(spec, "nbytes", None)
-        if spec_nbytes is not None:
-            return (int(spec_nbytes) + 3) // 4
-        spec_shape = getattr(spec, "shape", None)
-        spec_dtype = getattr(spec, "dtype", torch.int32)
-        if spec_shape is not None:
-            return (int(math.prod(int(d) for d in spec_shape)) * spec_dtype.itemsize + 3) // 4
-    for entry in getattr(layout, "views", ()):
-        if len(entry) >= 3 and entry[0] == "merge_state":
-            v_shape, v_dtype = entry[1], entry[2]
-            numel = int(math.prod(int(d) for d in v_shape))
-            if v_dtype != torch.int32:
-                return (numel * v_dtype.itemsize + 3) // 4
-            return numel
+    for obj in (state, layout):
+        if obj is None:
+            continue
+        numel = getattr(obj, "merge_state_numel", None)
+        if callable(numel):
+            return int(numel())
+        if numel is not None:
+            return int(numel)
     return 0
 
 
@@ -181,8 +149,14 @@ def _indexer_scratch_specs(plan_or_layout, *, persistent_merge_state: bool = Fal
     return fn()
 
 
-def shared_dsa_merge_state(device, *, min_elements: int, like=None) -> torch.Tensor:
-    """Return one shared persistent zero-initialized 1D int32 ``merge_state`` buffer for ``device``."""
+def shared_dsa_merge_state(device, *, min_elements: int, like=None, session=None) -> torch.Tensor:
+    """Return one shared persistent zero-initialized 1D int32 ``merge_state`` buffer for ``device``.
+
+    When ``CoreStorage`` is active on CUDA, the buffer is allocated via ``persistent_zeros``
+    and tracked in ``_PERSISTENT_DSA_MERGE_STATE`` so ``dsa_merge_state_zero_ranges()`` exports
+    its zero-init span. Outside ``CoreStorage`` (e.g. standalone unit tests), an active
+    weakrefable preparation ``session`` is required so buffer lifetime is bounded to the session.
+    """
     from torch._subclasses.fake_tensor import FakeTensor
 
     needed = max(int(min_elements), 1)
@@ -206,10 +180,20 @@ def shared_dsa_merge_state(device, *, min_elements: int, like=None) -> torch.Ten
                 buf = persistent_zeros((needed,), torch.int32, dev)
                 bufs.append(buf)
             return buf
-        buf = _FALLBACK_DSA_MERGE_STATE.get(dev_key)
+        if session is None:
+            raise RuntimeError(
+                "shared_dsa_merge_state requires an active CoreStorage or preparation session"
+            )
+        try:
+            by_dev = _SESSION_DSA_MERGE_STATE.setdefault(session, {})
+        except TypeError as exc:
+            raise RuntimeError(
+                "shared_dsa_merge_state requires a weakrefable preparation session when CoreStorage is inactive"
+            ) from exc
+        buf = by_dev.get(dev_key)
         if buf is None or int(buf.numel()) < needed:
             buf = torch.zeros((needed,), dtype=torch.int32, device=dev)
-            _FALLBACK_DSA_MERGE_STATE[dev_key] = buf
+            by_dev[dev_key] = buf
         return buf
 
 
@@ -610,8 +594,13 @@ class PreparedMXFP4Indexer:
         mode="decode",
         examples=None,
         example_role=None,
-        persistent_merge_state_max_rows: int = 16,
+        persistent_merge_state_max_rows: int = 0,
     ):
+        if isinstance(persistent_merge_state_max_rows, bool) or persistent_merge_state_max_rows < 0:
+            raise ValueError(
+                "persistent_merge_state_max_rows must be a non-negative integer, "
+                f"got {persistent_merge_state_max_rows!r}"
+            )
         if request_ids is not None and query_start_loc is not None:
             raise ValueError("specify at most one of request_ids or query_start_loc")
         self.has_request_ids = request_ids is not None
@@ -671,17 +660,21 @@ class PreparedMXFP4Indexer:
         else:
             self.packed = buffers.zeros(packed, torch.uint8)
             self.scales = buffers.full(scales, 127, torch.uint8)
+        if persistent_merge_state_max_rows > 0 and not _dsa_bind_supports_persistent_merge_state():
+            raise RuntimeError(
+                "persistent_merge_state_max_rows > 0 requires public b12x dsa.bind persistent_merge_state support"
+            )
         self._declared_persistent_merge_state = bool(
             candidates_out is None
             and mode != "prefill"
             and persistent_merge_state_max_rows > 0
             and query.shape[0] <= persistent_merge_state_max_rows
-            and _dsa_bind_supports_persistent_merge_state()
         )
-        caps_extra = {}
-        pms_field = _dsa_caps_persistent_merge_state_field()
-        if pms_field is not None and self._declared_persistent_merge_state:
-            caps_extra[pms_field] = True
+        caps_extra = (
+            {"persistent_merge_state": True}
+            if self._declared_persistent_merge_state and _dsa_caps_supports_persistent_merge_state()
+            else {}
+        )
         caps = dsa.Caps(
             device=query.device,
             num_q_heads=query.shape[1],
@@ -806,7 +799,9 @@ class PreparedMXFP4Indexer:
             except Exception:
                 continue
             session_max = max(session_max, _state_needs_persistent_merge_state(other_state))
-        self.merge_state = shared_dsa_merge_state(self._device, min_elements=session_max)
+        self.merge_state = shared_dsa_merge_state(
+            self._device, min_elements=session_max, session=self._session
+        )
         return self.merge_state
 
     def rebind(self):

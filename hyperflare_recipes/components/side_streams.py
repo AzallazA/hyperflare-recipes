@@ -276,11 +276,14 @@ def _wait_on(
     event = _EVENTS.get(handle)
     if event is None:
         raise RuntimeError("side-stream wait_on without a preceding launch of the same task")
-    stream = (
-        torch.cuda.default_stream(dependency.device)
-        if target_stream == 0
-        else torch.cuda.ExternalStream(target_stream, device=dependency.device)
-    )
+    if target_stream == 0:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "side-stream wait_on(target_stream=0) cannot target the legacy default stream during CUDA graph capture"
+            )
+        stream = torch.cuda.default_stream(dependency.device)
+    else:
+        stream = torch.cuda.ExternalStream(target_stream, device=dependency.device)
     stream.wait_event(event)
     if retire:
         _EVENTS.pop(handle, None)

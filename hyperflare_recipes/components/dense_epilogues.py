@@ -838,7 +838,7 @@ class PreparedFusedSwiGLUDown:
             if tensor is not None:
                 record_numeric_tensor(tensor)
 
-        val_shape, _normal_row_shape, mma_shape = dense_rows_storage_shapes_aligned(
+        val_shape, _, mma_shape = dense_rows_storage_shapes_aligned(
             self.rows, self.padded_k, k_alignment=self.k_alignment
         )
         # Downstream DenseGemm consumes scale_mma exclusively, so scale_rows writes are
