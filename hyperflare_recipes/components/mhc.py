@@ -186,7 +186,11 @@ class PreparedMHC:
                 raise ValueError(
                     f"in_place_post_pre requires tokens >= {POST_PRE_INPLACE_MIN_TOKENS}, got {tokens}"
                 )
-            self.in_place_post_pre = bool(in_place_post_pre) and can_inplace_post_pre
+            if bool(in_place_post_pre) and not can_inplace_post_pre:
+                raise RuntimeError(
+                    "in_place_post_pre=True requires b12x norm.mhc in-place post_pre support (flashinfer#343)"
+                )
+            self.in_place_post_pre = bool(in_place_post_pre)
         if emit_mxfp8 and not supports_finalize_mxfp8():
             raise ValueError("installed b12x norm.mhc does not support emit_mxfp8")
         self.emit_mxfp8 = bool(emit_mxfp8)

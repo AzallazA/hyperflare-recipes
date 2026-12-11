@@ -2154,11 +2154,12 @@ def test_mxfp4_indexer_persistent_merge_state_opt_in_fail_fast_and_session_lifet
 
     monkeypatch.setattr(mxfp4_indexer, "declare", lambda *_a, **_kw: None)
     monkeypatch.setattr(mxfp4_indexer, "register_finalizer", lambda *_a, **_kw: None)
-    monkeypatch.setattr(
-        mxfp4_indexer.dsa,
-        "Caps",
-        lambda **kw: declared_caps.append(kw) or SimpleNamespace(**kw),
-    )
+    def _fake_caps(**kw):
+        declared_caps.append(kw)
+        return SimpleNamespace(**kw)
+
+    _fake_caps.__dataclass_fields__ = {"persistent_merge_state": object()}
+    monkeypatch.setattr(mxfp4_indexer.dsa, "Caps", _fake_caps)
     monkeypatch.setattr(
         mxfp4_indexer.dsa,
         "invocation_from_tensors",
@@ -2299,6 +2300,36 @@ def test_chunked_allreduce_dma_rejects_explicit_zero_undersized_and_rejected_row
     )
     assert chunked_unset.bounds == [(0, 1), (1, 2), (2, 3), (3, 4)]
     assert created_slices == [1, 1, 1, 1]
+
+
+def test_mhc_in_place_post_pre_fails_fast_when_b12x_support_absent(monkeypatch):
+    monkeypatch.setattr(mhc, "supports_inplace_post_pre", lambda: False)
+    rows, hidden = 128, 64
+    branch = torch.zeros((rows, hidden), dtype=torch.bfloat16)
+    residual = torch.zeros((rows, 4, hidden), dtype=torch.bfloat16)
+    post = torch.zeros((rows, 4), dtype=torch.float32)
+    comb = torch.zeros((rows, 4, 4), dtype=torch.float32)
+    weights = mhc.MHCWeights(
+        fn=torch.zeros((24, 4 * hidden), dtype=torch.float32),
+        scale=torch.zeros((3,), dtype=torch.float32),
+        base=torch.zeros((24,), dtype=torch.float32),
+        norm=torch.ones((hidden,), dtype=torch.bfloat16),
+    )
+    scratch = SimpleNamespace()
+    with pytest.raises(RuntimeError, match="in_place_post_pre=True requires b12x"):
+        mhc.PreparedMHC(
+            (branch, residual, post, comb),
+            weights,
+            scratch,
+            session=None,
+            name="mhc.failfast",
+            workspace=None,
+            rms_eps=1e-6,
+            hc_eps=1e-6,
+            sinkhorn_iters=20,
+            norm_eps=1e-6,
+            in_place_post_pre=True,
+        )
 
 
 @pytest.mark.skipif(

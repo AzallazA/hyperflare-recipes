@@ -72,11 +72,6 @@ def _dsa_bind_supports_persistent_merge_state() -> bool:
         return False
 
 
-def supports_persistent_merge_state() -> bool:
-    """Return True when public ``b12x.attention.dsa_indexer.bind`` accepts ``persistent_merge_state``."""
-    return _dsa_bind_supports_persistent_merge_state()
-
-
 def _dsa_caps_supports_persistent_merge_state() -> bool:
     fields = getattr(dsa.Caps, "__dataclass_fields__", None) or {}
     return "persistent_merge_state" in fields
@@ -660,9 +655,13 @@ class PreparedMXFP4Indexer:
         else:
             self.packed = buffers.zeros(packed, torch.uint8)
             self.scales = buffers.full(scales, 127, torch.uint8)
-        if persistent_merge_state_max_rows > 0 and not _dsa_bind_supports_persistent_merge_state():
+        if persistent_merge_state_max_rows > 0 and not (
+            _dsa_bind_supports_persistent_merge_state()
+            and _dsa_caps_supports_persistent_merge_state()
+        ):
             raise RuntimeError(
-                "persistent_merge_state_max_rows > 0 requires public b12x dsa.bind persistent_merge_state support"
+                "persistent_merge_state_max_rows > 0 requires public b12x dsa.Caps and dsa.bind "
+                "persistent_merge_state support"
             )
         self._declared_persistent_merge_state = bool(
             candidates_out is None
@@ -672,7 +671,7 @@ class PreparedMXFP4Indexer:
         )
         caps_extra = (
             {"persistent_merge_state": True}
-            if self._declared_persistent_merge_state and _dsa_caps_supports_persistent_merge_state()
+            if self._declared_persistent_merge_state
             else {}
         )
         caps = dsa.Caps(
