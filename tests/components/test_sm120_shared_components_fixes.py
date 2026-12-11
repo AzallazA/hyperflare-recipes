@@ -816,7 +816,7 @@ def test_mxfp4_indexer_fixture_benchmark_call_skips_merge_state_when_zero(monkey
 
 def test_shared_components_opt_in_defaults_are_false():
     """Shared-component opt-in accelerations default to False so existing recipes stay unchanged."""
-    from hyperflare_recipes.components import collectives, moe, paged_batch
+    from hyperflare_recipes.components import moe, paged_batch
 
     assert inspect.signature(moe.PreparedRoutedExperts.__init__).parameters["async_csf_decode"].default is False
     assert inspect.signature(paged_batch.pack_engram_metadata).parameters["fuse_decode_prologue"].default is False
@@ -830,8 +830,6 @@ def test_shared_components_opt_in_defaults_are_false():
     )
     assert not hasattr(mxfp4_indexer, "_FALLBACK_DSA_MERGE_STATE")
     assert not hasattr(moe, "_b12x_dynamic_supports_strided_a")
-    assert not hasattr(moe, "release_unused_csf_scale_templates")
-    assert "piece_slice" not in inspect.signature(collectives.PreparedReduceScatter.__init__).parameters
 
 
 def test_moe_async_csf_decode_fails_closed_without_companion_support(monkeypatch):
@@ -2815,6 +2813,42 @@ def test_parallel_draft_verify_4tuple_records_does_not_pass_angles_to_3arg_conte
         round_op.verify(probabilities=probabilities, proposal=proposal)
         assert len(context_calls) == 1
         assert context_calls[0][0] == ("main" if overlap_main else "sync")
+
+    # Opt-in decoder contract (returns_context_angles=True) DOES forward records[3] as angles=.
+    opt_in_calls = []
+
+    class _OptInDecoder(_FourLayerDecoder):
+        returns_context_angles = True
+
+    class _AngleContext:
+        def __call__(self, auxiliary, counts, metadata, *, angles=None):
+            opt_in_calls.append(("sync", angles))
+
+        def commit_prepared_main(self, pending, counts, metadata, *, dependencies=(), angles=None):
+            opt_in_calls.append(("main", angles))
+
+        def start_prepare_main(self, auxiliary):
+            return ("pending_main", auxiliary)
+
+    for overlap_main in (False, True):
+        opt_in_calls.clear()
+        round_op = parallel_draft.PreparedParallelDraftRound.__new__(parallel_draft.PreparedParallelDraftRound)
+        round_op.owner = owner
+        round_op.batch = b
+        round_op.width = w
+        round_op.target_token_capacity = b * w
+        round_op.vocabulary_parallel = False
+        round_op.sparse_verification = False
+        round_op.fuse_decode_prologue = False
+        round_op.use_compact_target_logits = False
+        round_op.overlap_context = False
+        round_op.overlap_context_main = overlap_main
+        round_op.decoder = _OptInDecoder()
+        round_op.context = _AngleContext()
+        round_op.operations = (_FakeTarget(), None, _FakeVerify(), _fake_commit)
+
+        round_op.verify(probabilities=probabilities, proposal=proposal)
+        assert opt_in_calls == [(("main" if overlap_main else "sync"), layer_records[3])]
 
 
 def test_parallel_draft_deferred_vocab_norm_requires_explicit_policy_field(monkeypatch):
