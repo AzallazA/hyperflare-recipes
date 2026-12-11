@@ -697,8 +697,20 @@ class PreparedDS41TrellisMXLayerMegakernel:
             return _reject(source.device, tokens, f"router={tuple(router.shape)} top_k={top_k}", tag=tag)
 
         sm_count = torch.cuda.get_device_properties(source.device).multi_processor_count
-        if sm_count < 160:
-            return _reject(source.device, tokens, f"sm_count={sm_count} < 160", tag=tag)
+        max_rows_regime = _resolve_trellismx_regime(tokens)
+        max_tgs = max(1, (max_rows_regime + 7) // 8)
+        gate_kp = 20 if max_tgs == 1 else 10
+        gate_tasks_per_tg = (experts // 64) * gate_kp
+        max_mix_tiles = (max_rows_regime + 7) // 8
+        min_grid = max(160, gate_tasks_per_tg + max_mix_tiles, max_mix_tiles + 1)
+        grid_ctas = sm_count * 2
+        if grid_ctas < min_grid:
+            return _reject(
+                source.device,
+                tokens,
+                f"grid_ctas={grid_ctas} (sm_count={sm_count}, cps=2) < {min_grid}",
+                tag=tag,
+            )
         vcb = getattr(expert_weights, "vision_correction", None)
         if vcb is not None and (
             vcb.dtype != torch.float32 or not vcb.is_contiguous() or tuple(vcb.shape) != (experts,)

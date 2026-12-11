@@ -393,9 +393,8 @@ class PrefillSchedulePolicy:
 class DecodeFusionPolicy:
     """Typed decode/verify graph catalog, overlap, reduce-norm, and CuTe megakernel policy."""
 
-    # Speculative graph catalog & SM120 wave alignment.
+    # Speculative graph catalog budget and token-capacity pruning.
     spec_graph_budget: int = 64
-    packed_align_sm120: bool = False
     prune_wide_p64: bool = False
 
     # Prologue, rotary, glue, and MMA scale padding.
@@ -711,7 +710,6 @@ class DeepSeek41TP3Policy:
 
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
-                packed_align_sm120=True,
                 prune_wide_p64=True,
                 fuse_decode_prologue=True,
                 rotary_once=True,
@@ -826,7 +824,6 @@ class DeepSeek41TP3Policy:
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
-                packed_align_sm120=True,
                 prune_wide_p64=False,
                 fuse_decode_prologue=True,
                 rotary_once=True,
@@ -951,7 +948,6 @@ class DeepSeek41TP3Policy:
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
-                packed_align_sm120=True,
                 prune_wide_p64=False,
                 fuse_decode_prologue=True,
                 rotary_once=True,
@@ -1032,7 +1028,6 @@ class DeepSeek41TP3Policy:
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
-                packed_align_sm120=True,
                 prune_wide_p64=False,
                 fuse_decode_prologue=True,
                 rotary_once=True,

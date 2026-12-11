@@ -51,9 +51,13 @@ from hyperflare_recipes.components.collectives import create_all_gather_runtime,
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation import core_snapshot
 try:
-    from ignition.preparation.examples import declaration_summary, set_declaration_pool
+    from ignition.preparation.examples import (
+        flush_declaration_pool,
+        retire_declaration_pools,
+        set_declaration_pool,
+    )
 except ImportError:
-    declaration_summary = set_declaration_pool = None
+    flush_declaration_pool = retire_declaration_pools = set_declaration_pool = None
 from ignition.preparation.execution import (
     GraphSignature,
     TunedBinding,
@@ -105,13 +109,6 @@ _CONTEXT = partial(PreparedContext, compact_prefill=True)
 _CONTEXT_DFLY2 = partial(PreparedDFly2Context, compact_prefill=True)
 ENGRAM_SINGLE_CHUNK_DECODE_TOKENS = 320
 FORWARD_NAMESPACE_KEYS = ("cute_megakernel", "steering")
-_SM120_PACKED_ANCHORS: tuple[tuple[int, int], ...] = ((6, 32), (16, 47), (16, 64))
-_SM120_PACKED_P64_ANCHORS: tuple[tuple[int, int], ...] = ((12, 32), (12, 62))
-_SM120_PACKED_SNAPS: dict[tuple[int, int], int] = {
-    (8, 48): 47,
-    (12, 31): 32,
-    (12, 58): 62,
-}
 
 
 def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict[str, object]:
@@ -226,69 +223,15 @@ def _pack_dataclass_persistent(obj, *, host_allocator=None, host_fields=()):
     return (replace(obj, **updates) if updates else obj), tuple(host_regions)
 
 
-def _apply_sm120_packed_fallback(shapes, *, batches, width, capacity, graph_budget, extra_anchors=()):
-    """Pure-Python SM120 anchor + snap fallback when ignition lacks aligned_sm120 kwargs."""
-    bounds = {b: (b + 1, min(capacity, b * width)) for b in batches if b + 1 <= min(capacity, b * width)}
-    out = set(shapes)
-    for b, tok in (*_SM120_PACKED_ANCHORS, *extra_anchors):
-        if b in bounds:
-            lo, hi = bounds[b]
-            if lo < tok < hi and (b, tok) not in out and len(out) < graph_budget:
-                out.add((b, tok))
-    snapped = set()
-    for b, tok in sorted(out):
-        target = _SM120_PACKED_SNAPS.get((b, tok), tok)
-        lo, hi = bounds[b]
-        if lo <= target <= hi and (b, target) not in out and (b, target) not in snapped:
-            snapped.add((b, target))
-        else:
-            snapped.add((b, tok))
-    return tuple(sorted(snapped))
-
-
-def _call_packed_speculative_shapes(
-    packed_fn, max_active, width, capacity, graph_budget, *, batches=None, aligned=False,
-    extra_shapes=(), snap_shapes=None,
-):
-    params = inspect.signature(packed_fn).parameters
-    kw = {}
-    if batches is not None:
-        kw["batches"] = batches
-    if "aligned_sm120" in params:
-        kw["aligned_sm120"] = bool(aligned)
-        if aligned and extra_shapes and "extra_shapes" in params:
-            kw["extra_shapes"] = tuple(extra_shapes)
-        if aligned and snap_shapes and "snap_shapes" in params:
-            kw["snap_shapes"] = dict(snap_shapes)
-        return packed_fn(max_active, width, capacity, graph_budget, **kw)
-    shapes = packed_fn(max_active, width, capacity, graph_budget, **kw)
-    if not aligned:
-        return shapes
-    eff_batches = batch_capacities(max_active) if batches is None else batches
-    eff_cap = speculative_token_capacity(max_active, width, capacity)
-    return _apply_sm120_packed_fallback(
-        shapes, batches=eff_batches, width=width, capacity=eff_cap,
-        graph_budget=graph_budget, extra_anchors=extra_shapes,
-    )
-
-
 def packed_shapes(max_active, width, token_capacity, graph_budget, policy: DeepSeek41TP3Policy | None):
     from ignition.components.capacity import packed_speculative_shapes
 
-    aligned = bool(policy is not None and policy.decode.packed_align_sm120)
     prune_p64 = bool(policy is not None and policy.decode.prune_wide_p64)
     cap = token_capacity
     if prune_p64:
         eff_cap = cap if cap is not None else max(request_capacity(max_active), width)
         cap = min(eff_cap, 64)
-    extra_anchors = (
-        (*_SM120_PACKED_ANCHORS, *(_SM120_PACKED_P64_ANCHORS if (cap is not None and cap <= 64) else ()))
-        if aligned else ()
-    )
-    shapes = _call_packed_speculative_shapes(
-        packed_speculative_shapes, max_active, width, cap, graph_budget,
-        aligned=aligned, extra_shapes=extra_anchors,
-    )
+    shapes = packed_speculative_shapes(max_active, width, cap, graph_budget)
     if prune_p64:
         shapes = tuple(sorted(s for s in shapes if s[1] <= 64))
     return shapes
@@ -2442,7 +2385,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()
         if policy is not None:
-            session.set_indexer_bench_cap_bytes(int(policy.memory.indexer_bench_mib) << 20)
+            from hyperflare_recipes.fixtures.mxfp4_indexer import set_benchmark_cache_bytes
+
+            set_benchmark_cache_bytes(session, int(policy.memory.indexer_bench_mib) << 20)
         if not (tight_tp3_resident and policy.memory.unmap_dynamic_during_compile):
             session.register_benchmark_resource("continuations", pool, restore=pool.clear_for_preparation)
         arena = ScratchArena(device, overlap=config.stream_overlap)
@@ -2459,8 +2404,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 examples,
                 _new_examples_pool(),
                 exclude_prefixes=("vision.", "ds41_wgather."),
-                pool_factory=_new_examples_pool,
-                flush_bytes=examples_flush,
             )
         else:
             def _new_examples_pool():
@@ -2742,10 +2685,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields,
                             enabled=enabled, encoder_only=encoder_only)
             if examples_pools:
-                for _ep in examples_pools:
+                if flush_declaration_pool is not None:
+                    flush_declaration_pool(examples, next_pool=_new_examples_pool())
+                for _ep in examples_pools[:-1]:
                     if _ep.pool is not None and not _ep.unbacked:
                         _ep.release_backing()
-                examples[("declaration_tensor.pool",)] = _new_examples_pool()
                 release_unused()
                 torch.cuda.empty_cache()
             packed_meta_ctx = _new_examples_pool() if (packed_shapes and examples_flush > 0) else contextlib.nullcontext()
@@ -2802,11 +2746,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 )
         examples_released = False
         if examples_pools:
+            if flush_declaration_pool is not None:
+                flush_declaration_pool(examples)
             for _ep in examples_pools:
                 if _ep.pool is not None and not _ep.unbacked:
                     _ep.release_backing()
-            examples.pop(("declaration_tensor.pool",), None)
-            examples.pop(("declaration_tensor.pool_factory",), None)
             examples_released = True
             release_unused()
             torch.cuda.empty_cache()
@@ -2872,10 +2816,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                  f"{torch.cuda.memory_reserved(device) >> 20} MiB reserved, "
                  f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free")
         progress(f"Graph operand allocation by operation: {catalog_bytes}")
-        if declaration_summary is not None and examples:
-            shared = declaration_summary(examples)
-            progress(f"Shared declaration examples: {shared['roles']} roles, {shared['allocated'] >> 20} MiB allocated, "
-                     f"{shared['largest'] >> 20} MiB largest per role, {shared['superseded'] >> 20} MiB superseded")
 
     def release_dynamic_regions():
         if not (tight_tp3_resident and policy.memory.unmap_dynamic_during_compile and config.compile_decoder):
@@ -2961,6 +2901,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if callable(_clear_ws):
                 _clear_ws()
             torch.cuda.empty_cache()
+            if retire_declaration_pools is not None:
+                retire_declaration_pools(examples)
             for _sp in (*prefill_scratch_pools, *scored_scratch_pools, *examples_pools, vision_scratch_pool):
                 if _sp is not None and _sp.pool is not None:
                     _sp.retire(discard_unbacked=True)

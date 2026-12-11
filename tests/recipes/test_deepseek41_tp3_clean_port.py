@@ -6,7 +6,7 @@
 Covers all six clean architectural modules on CPU (``CUDA_VISIBLE_DEVICES=""``):
 1. Typed policy & planner accounting (``tp3_policy.py``, ``config.py``, ``recipe.py``)
 2. Zero-replication attention weight gather roundtrip (``components/weight_gather.py``)
-3. Host offload, packed prefill 1024 cap, SM120 wave catalog & bootstrap helpers
+3. Host offload, packed prefill 1024 cap & bootstrap helpers
 4. Native ``b12x`` CuTe megakernel geometry & CSF validation (``ds41_mxfp4_megakernel.py``)
 5. Collectives deltas, indexer bench cap, vocabulary sampling & decoder helpers
 6. Clean-architecture invariants (zero ``FLARE_DS41_*`` env vars, zero ``brrr/``).
@@ -144,7 +144,6 @@ def test_tp3_resident_18k_policy_defaults():
     # Decode fusion & native CuTe megakernel.
     d = pol.decode
     assert d.spec_graph_budget == 64
-    assert d.packed_align_sm120 is True
     assert d.prune_wide_p64 is True
     assert d.fuse_decode_prologue is True
     assert d.rotary_once is True
@@ -229,7 +228,6 @@ def test_tp4_resident_16k_c64_policy_defaults():
     # Verified TP=4 decode / mHC / Engram / DSA / J_PN gains for C=64.
     d = pol_tp4.decode
     assert d.spec_graph_budget == 80
-    assert d.packed_align_sm120 is True
     assert d.prune_wide_p64 is False
     assert d.fuse_decode_prologue is True
     assert d.rotary_once is True
@@ -689,7 +687,7 @@ def test_weight_gather_tp3_sharded_pack_and_reconstruct_bit_exact():
 # ---------------------------------------------------------------------------
 
 
-def test_packed_prefill_1024_cap_and_sm120_wave_catalog():
+def test_packed_prefill_1024_cap_and_packed_speculative_pruning():
     assert NON_AR_PACKED_PREFILL_MAX_TOKENS == 1024
     shapes_cap = packed_prefill_shapes(
         enabled=True,
@@ -701,12 +699,10 @@ def test_packed_prefill_1024_cap_and_sm120_wave_catalog():
     assert shapes_cap == ((4, 128, 512), (8, 128, 1024), (16, 128, 1024))
 
     pol = DeepSeek41TP3Policy.resolve(world_size=3, prefill_chunk_size=18432, row_shard_prefill=True, row_shard_attention=True)
-    sm120_shapes = packed_shapes(64, 6, 96, 64, pol)
-    assert len(sm120_shapes) <= 64
-    assert (6, 32) in sm120_shapes
-    assert (16, 47) in sm120_shapes
-    assert (16, 64) in sm120_shapes
-    assert not any(batch > 16 and tokens > 64 for batch, tokens in sm120_shapes)
+    pruned_shapes = packed_shapes(64, 6, 96, 64, pol)
+    assert 0 < len(pruned_shapes) <= 64
+    assert all(tokens <= 64 for _, tokens in pruned_shapes)
+    assert not any(batch > 16 and tokens > 64 for batch, tokens in pruned_shapes)
 
     # Forward namespace & exclusion keys cleanly use cute_megakernel + steering (zero brrr!).
     assert FORWARD_NAMESPACE_KEYS == ("cute_megakernel", "steering")
@@ -899,6 +895,15 @@ def test_collectives_signatures_indexer_cap_and_misc_helpers():
     assert mxfp4_indexer_fixture.resolve_benchmark_cache_bytes(sess_a) == (48 << 20)
     assert mxfp4_indexer_fixture.resolve_benchmark_cache_bytes(sess_b) == (32 << 20)
     assert mxfp4_indexer_fixture.resolve_benchmark_cache_bytes(SimpleNamespace()) == (96 << 20)
+    class _WeakSession:
+        pass
+    ws = _WeakSession()
+    mxfp4_indexer_fixture.set_benchmark_cache_bytes(ws, 24 << 20)
+    assert mxfp4_indexer_fixture.resolve_benchmark_cache_bytes(ws) == (24 << 20)
+    mxfp4_indexer_fixture.set_benchmark_cache_bytes(ws, None)
+    assert mxfp4_indexer_fixture.resolve_benchmark_cache_bytes(ws) == (96 << 20)
+    with pytest.raises(ValueError, match="positive integer"):
+        mxfp4_indexer_fixture.set_benchmark_cache_bytes(ws, 0)
     with pytest.raises(ValueError, match="indexer_bench_cap_bytes"):
         mxfp4_indexer_fixture.resolve_benchmark_cache_bytes(SimpleNamespace(indexer_bench_cap_bytes=0))
 
