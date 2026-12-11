@@ -12,7 +12,6 @@ bit-exact BF16 output parity.
 
 from __future__ import annotations
 
-import inspect
 import math
 import weakref
 
@@ -745,14 +744,6 @@ def _align_streamk_nbytes(nbytes: int) -> int:
     return 0 if raw <= 0 else ((raw + 3) // 4) * 4
 
 
-def _swiglu_down_query_supports_write_scale_rows() -> bool:
-    """Return True when ``FusedSwiGLUDownQuery`` accepts the ``write_scale_rows`` opt-out."""
-    try:
-        return "write_scale_rows" in inspect.signature(FusedSwiGLUDownQuery).parameters
-    except (TypeError, ValueError):
-        return False
-
-
 def _carve_sk_workspace(
     ref_ws,
     bases_nbytes: int,
@@ -801,7 +792,12 @@ class PreparedFusedSwiGLUDown:
     Replaces separate hyperconnection.run_swiglu + activation quantization + down
     projection when the down weight is MXFP8 and the row count is in the quantized
     regime. Supports unpadded K%64==0 weights (k_alignment=64) and an optional
-    BF16 residual addend fused into the GEMM epilogue.
+    BF16 residual addend fused into the non-Stream-K GEMM epilogue. When b12x
+    autotuning selects a Stream-K (``uses_128x256``) candidate, residual addends
+    are applied via an explicit post-GEMM BF16 ``output + residual`` add
+    (introducing a BF16 round-trip instead of FP32 epilogue accumulation);
+    autotune benchmarks include the residual path so Stream-K only wins when
+    the combined GEMM + unfused residual add beats the fused residual kernel.
     """
 
     is_fused_swiglu_down = True
@@ -842,14 +838,14 @@ class PreparedFusedSwiGLUDown:
             if tensor is not None:
                 record_numeric_tensor(tensor)
 
-        val_shape, normal_row_shape, mma_shape = dense_rows_storage_shapes_aligned(
+        val_shape, _normal_row_shape, mma_shape = dense_rows_storage_shapes_aligned(
             self.rows, self.padded_k, k_alignment=self.k_alignment
         )
-        supports_skip_scale_rows = _swiglu_down_query_supports_write_scale_rows()
-        row_shape = (1, 1) if supports_skip_scale_rows else normal_row_shape
+        # Downstream DenseGemm consumes scale_mma exclusively, so scale_rows writes are
+        # disabled explicitly (flashinfer#342) and only a (1, 1) placeholder is allocated.
         self.encoded_layout = (
             (val_shape, torch.float8_e4m3fn),
-            (row_shape, torch.uint8),
+            ((1, 1), torch.uint8),
             (mma_shape, torch.uint8),
         )
         device = gate_up.device
@@ -862,7 +858,7 @@ class PreparedFusedSwiGLUDown:
             workspace, self.encoded_layout, self.rows, device
         )
         limit_finite = limit != float("inf")
-        query_kwargs = dict(
+        query = FusedSwiGLUDownQuery(
             rows=self.rows,
             width=self.width,
             padded_k=self.padded_k,
@@ -874,10 +870,8 @@ class PreparedFusedSwiGLUDown:
             swiglu_alpha=float(swiglu_alpha),
             swiglu_beta=float(swiglu_beta),
             residual_capable=self.supports_residual,
+            write_scale_rows=False,
         )
-        if supports_skip_scale_rows:
-            query_kwargs["write_scale_rows"] = False
-        query = FusedSwiGLUDownQuery(**query_kwargs)
         self._query = query
         self._sm_count = sm_count_decl
         self.plan = blockscaled.plan_swiglu_down(
@@ -929,6 +923,7 @@ class PreparedFusedSwiGLUDown:
                 raise RuntimeError(
                     "fused SwiGLU down declaration examples were already released"
                 )
+            bench_residual = self.supports_residual and ref_output.is_contiguous()
 
             def make_inputs():
                 gen = torch.Generator(device=device).manual_seed(4123)
@@ -941,9 +936,20 @@ class PreparedFusedSwiGLUDown:
                     )
                     * 0.125
                 )
-                return seed, torch.empty_like(ref_gate_up), torch.empty_like(ref_output)
+                res_buf = (
+                    torch.randn(
+                        ref_output.shape,
+                        dtype=ref_output.dtype,
+                        device=device,
+                        generator=gen,
+                    )
+                    * 0.125
+                    if bench_residual
+                    else None
+                )
+                return seed, torch.empty_like(ref_gate_up), torch.empty_like(ref_output), res_buf
 
-            seed, inp, out_buf = benchmark_resource(
+            seed, inp, out_buf, res_buf = benchmark_resource(
                 session, ("swiglu_down", name), make_inputs
             )
             active_bases = _mxfp8_bases_from_workspace(
@@ -952,7 +958,13 @@ class PreparedFusedSwiGLUDown:
             sk_ws = _carve_sk_workspace(
                 ref_workspace, bases_nbytes, self.streamk_bytes_for_state(state), device
             )
-            sk_kw = {"streamk_workspace": sk_ws} if sk_ws is not None else {}
+            run_kw = {}
+            if sk_ws is not None:
+                run_kw["streamk_workspace"] = sk_ws
+            if res_buf is not None:
+                # Benchmark residual-capable plans with a residual addend so autotune compares
+                # non-Stream-K fused FP32 residual against Stream-K + unfused BF16 output.add_.
+                run_kw["residual"] = res_buf
             return PreparedCall(
                 run=lambda: state.run(
                     inp,
@@ -962,7 +974,7 @@ class PreparedFusedSwiGLUDown:
                     ref_parts[0],
                     ref_parts[1],
                     out_buf,
-                    **sk_kw,
+                    **run_kw,
                 ),
                 output=out_buf,
                 produce=lambda: inp.copy_(seed),
@@ -970,6 +982,7 @@ class PreparedFusedSwiGLUDown:
                     seed,
                     inp,
                     out_buf,
+                    *((res_buf,) if res_buf is not None else ()),
                     *prime_owners(
                         ref_workspace,
                         *active_bases,
@@ -1104,8 +1117,9 @@ class PreparedFusedSwiGLUDown:
         else:
             values, scale_rows, scale_mma = self.encoded_bases
             sk_ws = self.streamk_workspace
-        # Fused residual epilogue is only supported on the non-Stream-K kernel; when Stream-K
-        # is active (sk_ws is not None), run the Stream-K op and apply the residual add explicitly.
+        # Fused FP32-accumulated residual epilogue is only supported on the non-Stream-K kernel;
+        # when Stream-K is active (sk_ws is not None), run the Stream-K op and apply an explicit
+        # BF16 ``output + residual`` add (with a BF16 round-trip between GEMM output and add).
         if (
             residual is not None
             and self.supports_residual

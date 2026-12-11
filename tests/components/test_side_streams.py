@@ -239,6 +239,65 @@ def test_side_streams_view_aliasing_and_overlapping_launch_rejection(monkeypatch
         side_streams._TASKS.pop(handle, None)
 
 
+def test_side_streams_wait_on_accepts_symint_and_rejects_bool_and_negative(monkeypatch):
+    """Task.wait_on and _fake_wait_on accept torch.SymInt handles while rejecting bool and negative int."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from hyperflare_recipes.components import side_streams
+
+    task = side_streams.Task.__new__(side_streams.Task)
+    task.run = lambda inputs, outputs: None
+    task.purpose = "symint_wait_on_test"
+    task.low_priority = False
+    task.high_priority = False
+    task.stream_handle = 1234
+    task.handle = next(side_streams._HANDLES)
+    side_streams._TASKS[task.handle] = task
+
+    try:
+        recorded: list[tuple[int, object, bool]] = []
+        monkeypatch.setattr(
+            side_streams,
+            "_wait_on",
+            lambda dep, outs, handle, target_stream, retire: recorded.append((handle, target_stream, retire)),
+        )
+
+        dep_cpu = torch.zeros(1)
+        out_cpu = torch.zeros(2)
+
+        # Concrete non-negative ints pass; negative ints, bools, and non-ints are rejected.
+        task.wait_on(0, dep_cpu, (out_cpu,))
+        task.wait_on(42, dep_cpu, (out_cpu,), retire=True)
+        assert recorded == [(task.handle, 0, False), (task.handle, 42, True)]
+
+        for bad in (-1, -99, True, False, "0", 1.5, None):
+            with pytest.raises(ValueError, match="non-negative integer stream handle"):
+                task.wait_on(bad, dep_cpu, (out_cpu,))
+            with pytest.raises(ValueError, match="non-negative integer stream handle"):
+                side_streams._fake_wait_on(dep_cpu, [out_cpu], task.handle, bad, False)
+
+        # Symbolic torch.SymInt stream handles pass both Task.wait_on and _fake_wait_on under FakeTensorMode.
+        shape_env = ShapeEnv()
+        sym_stream = shape_env.create_unbacked_symint()
+        assert isinstance(sym_stream, torch.SymInt)
+
+        with FakeTensorMode(shape_env=shape_env):
+            cuda_fake_dep = torch.empty((1,), dtype=torch.bfloat16, device="cuda")
+            cuda_fake_out = torch.empty((4,), dtype=torch.bfloat16, device="cuda")
+            task.wait_on(sym_stream, cuda_fake_dep, (cuda_fake_out,), retire=True)
+            assert recorded[-1] == (task.handle, sym_stream, True)
+            side_streams._fake_wait_on(cuda_fake_dep, [cuda_fake_out], task.handle, sym_stream, True)
+            side_streams._fake_wait_on(cuda_fake_dep, [cuda_fake_out], task.handle, 0, False)
+            side_streams._fake_wait_on(cuda_fake_dep, [cuda_fake_out], task.handle, 1234, False)
+
+        # Eager _wait_on runtime still rejects non-concrete SymInt/bool/negative values.
+        with pytest.raises(ValueError, match="non-negative integer stream handle"):
+            side_streams._validate_stream_handle(sym_stream, allow_symint=False)
+    finally:
+        side_streams._EVENTS.pop(task.handle, None)
+        side_streams._TASKS.pop(task.handle, None)
+
+
 def test_side_streams_symbolic_zero_dim_byte_span_never_inverts():
     """Symbolic dim >= 0 that may be 0 must clamp (dim - 1) at 0 instead of shrinking hi < lo."""
     from torch._subclasses.fake_tensor import FakeTensorMode

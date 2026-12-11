@@ -14,7 +14,6 @@ import triton.language as tl
 from ignition.components.sampling import ERROR, RUNNING
 from ignition.components.state import gather_rows, scatter_rows
 from ignition.preparation import compilation as _compilation  # noqa: F401 (registers flare::snapshot)
-from ignition.preparation.persistent import persistent_zeros
 from hyperflare_recipes.components.steering import gather_token_steering_scale
 from hyperflare_recipes.components.token_state import PreparedTokenState
 
@@ -268,7 +267,7 @@ def _pack_engram_metadata_kernel(
     BLOCK_R: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ):
-    """1-warp lightweight Engram metadata pack for early L1 publish before validation (0 B stack)."""
+    """1-warp lightweight Engram metadata pack for post-validation early L1 publish (0 B stack)."""
     r = tl.arange(0, BLOCK_R)
     in_r = r < ROWS
     slot = tl.load(RowSlotIds + r, mask=in_r, other=0).to(tl.int64)

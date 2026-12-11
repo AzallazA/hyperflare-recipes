@@ -72,10 +72,15 @@ def _run_shared_expert(
 
     def project(value, index, output):
         bases = encoded[encoding_offsets[index] : encoding_offsets[index + 1]]
-        if quantizers[index] < 0 or (index == 0 and external_encoded and not quantizers[0]):
+        if index == 0 and external_encoded and not quantizers[0]:
             from b12x import gemm
             from b12x.preparation.types import plan_from_handle
 
+            if len(external_encoded) < 3:
+                raise ValueError(
+                    "shared-expert external_encoded must provide (values, scale_rows, scale_mma) "
+                    f"tensors, got {len(external_encoded)}"
+                )
             a_values = external_encoded[0]
             if not a_values.is_contiguous() and not getattr(gemm, "MXFP8_MM_BASES_SUPPORTS_STRIDED_A", False):
                 if not bases:
@@ -708,6 +713,15 @@ class ConcurrentSharedExpert:
 
     def start(self, source, *, encoded_bases=None, anchors=(), out_projected=None):
         if self.outputs is None:
+            if encoded_bases is not None:
+                ext_enc = list(encoded_bases)
+                if len(ext_enc) < 3:
+                    raise ValueError(
+                        "shared-expert encoded_bases must provide (values, scale_rows, scale_mma) "
+                        f"tensors, got {len(ext_enc)}"
+                    )
+            else:
+                ext_enc = []
             outputs = [
                 out_projected
                 if (idx == 2 and out_projected is not None)
@@ -722,7 +736,6 @@ class ConcurrentSharedExpert:
                 encoded[offset : offset + 3] = list(
                     allocate_mxfp8_activation_bases(layout, int(source.shape[0]), source.device)
                 )
-            ext_enc = list(encoded_bases) if encoded_bases is not None else []
             pending = PendingSharedExpert(source, outputs, workspace, encoded, ext_enc)
             sk_offset = int(getattr(self, "streamk_offset", 0))
             sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
@@ -775,6 +788,8 @@ class ConcurrentSharedExpert:
             for anchor in anchors:
                 order_barrier(anchor, [outputs[2]])
             return pending
+        if encoded_bases is not None:
+            raise ValueError("shared-expert encoded_bases is only supported in functional mode")
         sk_offset = int(getattr(self, "streamk_offset", 0))
         sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
         _start_shared_expert(

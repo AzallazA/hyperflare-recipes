@@ -207,7 +207,6 @@ def test_mla_norm_quant_split_k_write_scale_rows_single_source_of_truth(monkeypa
     op.device = torch.device("cpu")
     op.plan = SimpleNamespace(handle=11)
     op.write_scale_rows = True
-    op._split_k_write_scale_rows = weakref.WeakKeyDictionary()
     op.weights = (torch.ones(1280, dtype=torch.bfloat16), torch.ones(512, dtype=torch.bfloat16))
     op.layouts = (
         ((4, 1280), torch.bfloat16),
@@ -219,6 +218,9 @@ def test_mla_norm_quant_split_k_write_scale_rows_single_source_of_truth(monkeypa
 
     from b12x.preparation import types as b12x_types
 
+    # Trigger lazy import of mla_norm_mxfp8._preparation before monkeypatching require_prepared
+    # so _preparation does not bind the temporary mock across subsequent CUDA tests.
+    getattr(mla_norm_quant.mla_norm_mxfp8, "prepare_reduce_norm", None)
     monkeypatch.setattr(mla_norm_quant, "supports_reduce_norm", lambda: True)
     monkeypatch.setattr(b12x_types, "require_prepared", lambda plan, *_a: plan)
     monkeypatch.setattr(
@@ -275,10 +277,10 @@ def test_mla_norm_quant_split_k_write_scale_rows_single_source_of_truth(monkeypa
     # WeakKeyDictionary drops entries automatically once a projection is collected (no id() reuse hazard).
     temp_proj = _Proj(100)
     assert op.prepare_split_k_projection(temp_proj, write_scale_rows=False) is True
-    assert len(op._split_k_write_scale_rows) == 2
+    assert len(mla_norm_quant._SPLIT_K_WRITE_SCALE_ROWS[op]) == 2
     del temp_proj
     gc.collect()
-    assert len(op._split_k_write_scale_rows) == 1
+    assert len(mla_norm_quant._SPLIT_K_WRITE_SCALE_ROWS[op]) == 1
 
 
 def test_mla_norm_quant_split_k_project_and_normalize_fullgraph_compile(monkeypatch):
@@ -286,7 +288,6 @@ def test_mla_norm_quant_split_k_project_and_normalize_fullgraph_compile(monkeypa
     op = mla_norm_quant.PreparedMLANormQuant.__new__(mla_norm_quant.PreparedMLANormQuant)
     op.device = torch.device("cpu")
     op.write_scale_rows = True
-    op._split_k_write_scale_rows = weakref.WeakKeyDictionary()
     op.plan = SimpleNamespace(handle=7)
     op.weights = (torch.ones(1280), torch.ones(512))
     op.layouts = (
@@ -304,6 +305,7 @@ def test_mla_norm_quant_split_k_project_and_normalize_fullgraph_compile(monkeypa
     def fake_run_reduce_norm(*_args, write_scale_rows, **_kwargs):
         seen_wsr.append(bool(write_scale_rows))
 
+    getattr(mla_norm_quant.mla_norm_mxfp8, "prepare_reduce_norm", None)
     monkeypatch.setattr(mla_norm_quant, "supports_reduce_norm", lambda: True)
     monkeypatch.setattr(b12x_types, "require_prepared", lambda plan, *_a: plan)
     monkeypatch.setattr(mla_norm_quant.mla_norm_mxfp8, "prepare_reduce_norm", lambda *_a, **_kw: True, raising=False)
@@ -512,14 +514,15 @@ def test_vocabulary_projection_non_divisible_gather_uses_main_plus_tail(monkeypa
             self.output = None
             return self
 
-        def __call__(self, source):
+        def __call__(self, source, output=None):
             self.calls += 1
             assert source.shape[0] == self.rows
             # Simulate world=2 gather by concatenating [source, source + 100].
             gathered = torch.cat([source, source + 100.0], dim=1)
-            if self.output is not None:
-                self.output.copy_(gathered)
-                return self.output
+            dst = self.output if output is None else output
+            if dst is not None:
+                dst.copy_(gathered)
+                return dst
             return gathered
 
     class _FakeUnquantizedProjection:
@@ -1044,7 +1047,7 @@ def test_expert_overlap_missing_activation_plan_raises(monkeypatch):
             _FakeStream(),
             [],
             [0, 0, 0],
-            [-1, 0],
+            [0, 0],
             external_encoded=enc,
         )
 
@@ -1714,9 +1717,8 @@ def test_mhc_in_place_pre_defaults_false_and_opt_in_works(monkeypatch):
         mhc.PreparedMHC((branch, residual, post, comb), weights, scratch, in_place_pre=True, **common)
 
 
-def test_dense_epilogues_write_scale_rows_probe_and_unified_scratch_layout(monkeypatch):
-    """PreparedFusedSwiGLUDown probes write_scale_rows support and unifies Stream-K scratch sizing."""
-    from dataclasses import dataclass
+def test_dense_epilogues_write_scale_rows_contract_and_unified_scratch_layout(monkeypatch):
+    """PreparedFusedSwiGLUDown declares write_scale_rows=False unconditionally and unifies Stream-K scratch sizing."""
     from b12x.gemm.blockscaled import MXFP8LinearWeight
     from b12x.quantization import mxfp8
     from ignition.preparation.scratch import ScratchArena
@@ -1736,21 +1738,8 @@ def test_dense_epilogues_write_scale_rows_probe_and_unified_scratch_layout(monke
         padded_in_features=width,
     )
 
-    @dataclass(frozen=True)
-    class _LegacyQuery:
-        rows: int
-        width: int
-        padded_k: int
-        out_features: int
-        limit_finite: bool
-        limit: float
-        round_silu: bool
-        clamp_after_silu: bool
-        swiglu_alpha: float
-        swiglu_beta: float
-        residual_capable: bool
-
     captured_queries: list[object] = []
+    captured_requests: list[dict[str, object]] = []
 
     class _FakePlan:
         def __init__(self, query, scratch_bytes):
@@ -1758,13 +1747,13 @@ def test_dense_epilogues_write_scale_rows_probe_and_unified_scratch_layout(monke
             self._scratch_bytes = scratch_bytes
             self._prepared = None
 
-        def request(self, **_kw):
+        def request(self, **kw):
+            captured_requests.append(kw)
             return SimpleNamespace()
 
         def memory_requirements(self):
             return SimpleNamespace(scratch_nbytes=self._scratch_bytes)
 
-    monkeypatch.setattr(dense_epilogues, "FusedSwiGLUDownQuery", _LegacyQuery)
     monkeypatch.setattr(
         dense_epilogues.blockscaled,
         "plan_swiglu_down",
@@ -1773,26 +1762,62 @@ def test_dense_epilogues_write_scale_rows_probe_and_unified_scratch_layout(monke
     monkeypatch.setattr(dense_epilogues, "declare", lambda _s, _r: None)
     monkeypatch.setattr(dense_epilogues, "register_finalizer", lambda *_a, **_kw: None)
     monkeypatch.setattr(dense_epilogues.blockscaled, "swiglu_down_streamk_bytes", lambda *_a, **_kw: 21, raising=False)
+    monkeypatch.setattr(dense_epilogues, "supports_dense_residual_epilogue", lambda: True)
 
-    assert dense_epilogues._swiglu_down_query_supports_write_scale_rows() is False
     fused = dense_epilogues.PreparedFusedSwiGLUDown(
         torch.zeros((rows, 2 * width), dtype=torch.bfloat16),
         weight,
         torch.zeros((rows, out_features), dtype=torch.bfloat16),
         session=object(),
-        name="sk.legacy_probe",
+        name="sk.write_scale_rows_contract",
         workspace=ScratchArena(torch.device("cpu"), overlap=False),
     )
-    _, normal_row_shape, _ = dense_epilogues.dense_rows_storage_shapes_aligned(
-        rows, width, k_alignment=fused.k_alignment
-    )
-    assert isinstance(captured_queries[-1], _LegacyQuery)
-    assert fused.encoded_layout[1] == (normal_row_shape, torch.uint8)
+    assert captured_queries[-1].write_scale_rows is False
+    assert fused.encoded_layout[1] == ((1, 1), torch.uint8)
 
     # Unified scratch_layout matches expert_overlap._fused_swiglu_down_scratch_layout.
     fused.plan._prepared = SimpleNamespace(state=SimpleNamespace(uses_128x256=True))
     assert fused.scratch_layout() == (fused._bases_nbytes, 24)
     assert expert_overlap._fused_swiglu_down_scratch_layout(fused) == fused.scratch_layout()
+
+    # _benchmark_call includes residual when supports_residual=True for both non-Stream-K and Stream-K states.
+    bench_fn = captured_requests[-1]["benchmark_call"]
+    seen_calls: list[dict[str, object]] = []
+
+    class _RecordingState:
+        def __init__(self, uses_128x256: bool):
+            self.uses_128x256 = uses_128x256
+
+        def run(self, *_args, **kw):
+            seen_calls.append(kw)
+
+    call_dp = bench_fn(_RecordingState(False))
+    call_dp.run()
+    assert "residual" in seen_calls[-1]
+    assert "streamk_workspace" not in seen_calls[-1]
+    assert any(o is seen_calls[-1]["residual"] for o in call_dp.owners)
+
+    call_sk = bench_fn(_RecordingState(True))
+    call_sk.run()
+    assert "residual" in seen_calls[-1]
+    assert "streamk_workspace" in seen_calls[-1]
+    assert any(o is seen_calls[-1]["residual"] for o in call_sk.owners)
+    assert seen_calls[-1]["streamk_workspace"].dtype == torch.float32
+
+    # When supports_residual=False, _benchmark_call omits residual.
+    monkeypatch.setattr(dense_epilogues, "supports_dense_residual_epilogue", lambda: False)
+    dense_epilogues.PreparedFusedSwiGLUDown(
+        torch.zeros((rows, 2 * width), dtype=torch.bfloat16),
+        weight,
+        torch.zeros((rows, out_features), dtype=torch.bfloat16),
+        session=object(),
+        name="sk.no_residual",
+        workspace=ScratchArena(torch.device("cpu"), overlap=False),
+    )
+    bench_no_res = captured_requests[-1]["benchmark_call"](_RecordingState(True))
+    bench_no_res.run()
+    assert "residual" not in seen_calls[-1]
+    assert "streamk_workspace" in seen_calls[-1]
 
 
 def test_collectives_has_live_rows_fails_fast_and_validates_metadata(monkeypatch):
@@ -1976,6 +2001,121 @@ def test_packed_speculation_fused_gather_cross_rank_divergence_cuda():
     sub_bad[3] = False
     _, valid_sub = unpack(torch.cat([r0, pack_rank(conf, active, slots, pl, sub_bad)]), sub)
     assert not valid_sub.any()
+
+
+# ---------------------------------------------------------------------------
+# Round-5 fixes: PreparedMLANormQuant pickling, vocabulary_sampling fence
+# constexpr (no TRITON_INTERPRET env switch), expert_overlap encoded_bases
+# validation, and collectives create_dma_all_reduce_runtime cleanup
+# ---------------------------------------------------------------------------
+
+
+def test_mla_norm_quant_picklable_and_weakref_table_cleanup(monkeypatch):
+    """PreparedMLANormQuant stores split-K write_scale_rows out-of-band so pickle round-trips cleanly."""
+    import gc
+    import pickle
+
+    op = mla_norm_quant.PreparedMLANormQuant.__new__(mla_norm_quant.PreparedMLANormQuant)
+    op.device = torch.device("cpu")
+    op.plan = None
+    op.write_scale_rows = True
+    op.weights = (torch.ones(1280, dtype=torch.bfloat16), torch.ones(512, dtype=torch.bfloat16))
+    op.query = None
+    op.kv = None
+    op.encoded_bases = None
+    op.encoded = None
+    op.kv_rope_dim = 0
+    op.fuse_kv_rope = False
+    op.split_angles = False
+    op.write_qbf = True
+
+    class _DummyProj:
+        def __init__(self):
+            self.plan = None
+
+    proj = _DummyProj()
+    getattr(mla_norm_quant.mla_norm_mxfp8, "prepare_reduce_norm", None)
+    monkeypatch.setattr(mla_norm_quant, "supports_reduce_norm", lambda: True)
+    monkeypatch.setattr("b12x.preparation.types.require_prepared", lambda p, *_a: p)
+    monkeypatch.setattr(
+        mla_norm_quant.mla_norm_mxfp8,
+        "prepare_reduce_norm",
+        lambda *_a, **_kw: True,
+        raising=False,
+    )
+
+    assert op.prepare_split_k_projection(proj, write_scale_rows=False) is True
+    assert not any(isinstance(v, weakref.WeakKeyDictionary) for v in op.__dict__.values())
+    assert mla_norm_quant._get_split_k_write_scale_rows(op, proj, True) is False
+
+    # Instance must pickle and unpickle cleanly (required by torch._dynamo.package ForwardCache guards_state).
+    restored = pickle.loads(pickle.dumps(op))
+    assert isinstance(restored, mla_norm_quant.PreparedMLANormQuant)
+    assert restored.write_scale_rows is True
+    assert mla_norm_quant._get_split_k_write_scale_rows(restored, proj, True) is True
+
+    # Dropping projection and owner cleans up weakref entries automatically.
+    del proj
+    gc.collect()
+    assert op in mla_norm_quant._SPLIT_K_WRITE_SCALE_ROWS
+    assert len(mla_norm_quant._SPLIT_K_WRITE_SCALE_ROWS[op]) == 0
+    del op
+    gc.collect()
+    assert restored not in mla_norm_quant._SPLIT_K_WRITE_SCALE_ROWS
+
+
+def test_vocabulary_sampling_no_env_switch_and_explicit_fence_constexpr():
+    """vocabulary_sampling exposes no TRITON_INTERPRET env switch and defaults EMIT_GPU_FENCE=True."""
+    import inspect
+
+    assert not hasattr(vocabulary_sampling, "_TRITON_INTERPRET")
+    assert "os" not in vocabulary_sampling.__dict__
+
+    for fn in (
+        vocabulary_sampling._gpu_release_fence,
+        vocabulary_sampling._gpu_acquire_fence,
+        vocabulary_sampling._score_tiles,
+        vocabulary_sampling._score_tiles_markov_batched,
+        vocabulary_sampling._score_tiles_markov_batched_t,
+    ):
+        sig = inspect.signature(fn.fn)
+        assert "EMIT_GPU_FENCE" in sig.parameters
+        assert sig.parameters["EMIT_GPU_FENCE"].default is True
+
+
+def test_expert_overlap_start_validates_encoded_bases_and_bound_mode(monkeypatch):
+    """ConcurrentSharedExpert.start validates encoded_bases length in functional mode and rejects it in bound mode."""
+    source = torch.zeros((4, 8), dtype=torch.bfloat16)
+
+    # Bound mode must reject non-None encoded_bases.
+    bound = expert_overlap.ConcurrentSharedExpert.__new__(expert_overlap.ConcurrentSharedExpert)
+    bound.outputs = [torch.zeros((4, 16)), torch.zeros((4, 8)), torch.zeros((4, 8))]
+    with pytest.raises(ValueError, match="only supported in functional mode"):
+        bound.start(source, encoded_bases=(torch.zeros(1), torch.zeros(1), torch.zeros(1)))
+
+    # Functional mode must reject encoded_bases with fewer than 3 tensors before invoking custom ops.
+    func = expert_overlap.ConcurrentSharedExpert.__new__(expert_overlap.ConcurrentSharedExpert)
+    func.outputs = None
+    func.output_layouts = (
+        ((4, 16), (16, 1), torch.bfloat16),
+        ((4, 8), (8, 1), torch.bfloat16),
+        ((4, 8), (8, 1), torch.bfloat16),
+    )
+    func.workspace_nbytes = 16
+    func.encoded_layouts = ()
+    func.fused_down_layout = None
+    for bad in ((), (torch.zeros(1),), (torch.zeros(1), torch.zeros(1))):
+        with pytest.raises(ValueError, match="values, scale_rows, scale_mma"):
+            func.start(source, encoded_bases=bad)
+
+
+def test_create_dma_all_reduce_runtime_has_no_unused_all_reduce_capable_kwarg():
+    """create_dma_all_reduce_runtime no longer carries a fail-open unused all_reduce_capable parameter."""
+    import inspect
+    from hyperflare_recipes.components import collectives
+
+    sig = inspect.signature(collectives.create_dma_all_reduce_runtime)
+    assert "all_reduce_capable" not in sig.parameters
 
 
 @pytest.mark.skipif(

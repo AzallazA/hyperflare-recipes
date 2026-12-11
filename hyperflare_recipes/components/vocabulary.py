@@ -109,6 +109,7 @@ class PreparedVocabularyProjection:
         if columns < output.shape[1]:
             raise ValueError("vocabulary shards must cover every output token")
         self.gather_rows = min(rows, output.shape[0])
+        self.gather_columns = columns
         max_rows = None if runtime is None else getattr(runtime, "max_batch_size", None)
         if max_rows is None or self.gather_rows <= max_rows:
             self.gather_chunk = self.gather_rows
@@ -178,13 +179,21 @@ class PreparedVocabularyProjection:
                 gathered = self.gather(projected[:self.gather_rows])
             else:
                 full_end = self.gather_rows - self.gather_remainder
-                chunks = [
-                    self.gather(projected[start:start + self.gather_chunk])
-                    for start in range(0, full_end, self.gather_chunk)
-                ]
+                gathered = torch.empty(
+                    (self.gather_rows, self.gather_columns),
+                    dtype=projected.dtype,
+                    device=source.device,
+                )
+                for start in range(0, full_end, self.gather_chunk):
+                    self.gather(
+                        projected[start:start + self.gather_chunk],
+                        output=gathered[start:start + self.gather_chunk],
+                    )
                 if self.gather_remainder:
-                    chunks.append(self.gather_tail(projected[full_end:self.gather_rows]))
-                gathered = torch.cat(chunks, dim=0)
+                    self.gather_tail(
+                        projected[full_end:self.gather_rows],
+                        output=gathered[full_end:self.gather_rows],
+                    )
             if row_indices is None and not self.padded:
                 return gathered
             shape, stride, dtype = self.output_layout

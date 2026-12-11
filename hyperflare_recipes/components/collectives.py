@@ -249,7 +249,6 @@ def create_dma_all_reduce_runtime(
     hidden_size,
     ipc=None,
     element_bytes=2,
-    all_reduce_capable=True,
 ):
     """Allocate a b12x copy-engine ring for prefill reductions in caller-owned shared storage."""
     from b12x.comm.pcie import DmaAllReduce
@@ -258,10 +257,12 @@ def create_dma_all_reduce_runtime(
         raise ValueError("all-reduce capacities must be positive integers")
     if element_bytes not in (2, 4):
         raise ValueError("all-reduce storage must use two- or four-byte elements")
-    kwargs = dict(exchange_group=group, device=device, max_bytes=max_tokens * hidden_size * element_bytes, ipc=ipc)
-    if not all_reduce_capable and _accepts_keyword(DmaAllReduce, "all_reduce_capable"):
-        kwargs["all_reduce_capable"] = False
-    return DmaAllReduce(**kwargs)
+    return DmaAllReduce(
+        exchange_group=group,
+        device=device,
+        max_bytes=max_tokens * hidden_size * element_bytes,
+        ipc=ipc,
+    )
 
 
 def create_prefill_dma_all_reduce_runtime(
@@ -2008,9 +2009,9 @@ class PreparedChunkedAllReduce:
             if getattr(part, "dynamic_live_rows", False):
                 part_rows = end - begin
                 part_live = (
-                    live_rows.clamp(0, part_rows).to(torch.int32)
+                    live_rows.clamp(0, part_rows)
                     if begin == 0
-                    else (live_rows - begin).clamp(0, part_rows).to(torch.int32)
+                    else (live_rows - begin).clamp(0, part_rows)
                 )
                 part_kw["live_rows"] = part_live
             part(source[lo:hi], output[lo:hi], **part_kw)

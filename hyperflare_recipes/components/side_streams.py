@@ -79,6 +79,19 @@ def streams_on(device, purposes=None):
     )
 
 
+def _validate_stream_handle(target_stream, *, allow_symint: bool) -> None:
+    if isinstance(target_stream, bool):
+        raise ValueError(
+            f"side-stream wait_on requires a non-negative integer stream handle, got {target_stream!r}"
+        )
+    if allow_symint and isinstance(target_stream, torch.SymInt):
+        return
+    if type(target_stream) is not int or target_stream < 0:
+        raise ValueError(
+            f"side-stream wait_on requires a non-negative integer stream handle, got {target_stream!r}"
+        )
+
+
 class Task:
     """A registered side-stream task: ``run(inputs, outputs)`` on the stream named ``purpose`` of ``device``."""
 
@@ -113,8 +126,7 @@ class Task:
         a trailing :meth:`join` to retire the in-flight event. Pass ``retire=True`` for a terminal
         handoff when no trailing ``join`` will follow.
         """
-        if type(target_stream_handle) is not int or target_stream_handle < 0:
-            raise ValueError(f"side-stream wait_on requires a non-negative integer stream handle, got {target_stream_handle!r}")
+        _validate_stream_handle(target_stream_handle, allow_symint=True)
         _check_disjoint(dependency, (), outputs, check_storage=not torch.compiler.is_compiling())
         _wait_on(dependency, list(outputs), self.handle, target_stream_handle, bool(retire))
         return outputs
@@ -258,10 +270,7 @@ def _wait_on(
     target_stream: int,
     retire: bool = False,
 ) -> None:
-    if type(target_stream) is not int or target_stream < 0:
-        raise ValueError(
-            f"side-stream wait_on requires a non-negative integer stream handle, got {target_stream!r}"
-        )
+    _validate_stream_handle(target_stream, allow_symint=False)
     if not dependency.is_cuda:
         raise ValueError(f"side-stream wait_on requires a CUDA dependency tensor, got {dependency.device}")
     event = _EVENTS.get(handle)
@@ -280,10 +289,7 @@ def _wait_on(
 
 @_wait_on.register_fake
 def _fake_wait_on(dependency, outputs, handle, target_stream, retire=False):
-    if type(target_stream) is not int or target_stream < 0:
-        raise ValueError(
-            f"side-stream wait_on requires a non-negative integer stream handle, got {target_stream!r}"
-        )
+    _validate_stream_handle(target_stream, allow_symint=True)
     _check_disjoint(dependency, (), outputs, check_storage=True)
     if not dependency.is_cuda:
         raise ValueError(f"side-stream wait_on requires a CUDA dependency tensor, got {dependency.device}")

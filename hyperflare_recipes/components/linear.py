@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 from functools import partial
-import inspect
 
 import torch
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
@@ -268,9 +267,7 @@ class UnquantizedProjection:
                 (source, weight, output, output if bias is None else bias),
                 self.grid, **self.options).compiled
             return
-        self._gemv_supports_alpha = "alpha" in inspect.signature(bf16_gemv.query_from_call).parameters
-        self._gemv_supports_flags = "flags" in inspect.signature(bf16_gemv.mm).parameters
-        query_extra = {"alpha": self.alpha} if self._gemv_supports_alpha else {}
+        query_extra = {"alpha": self.alpha} if self.alpha != 1.0 else {}
         query = bf16_gemv.query_from_call(source, weight, out=output, bias=bias, **query_extra)
         self.plan = _overridden(bf16_gemv.plan, query, plan_override)
         self.weight = weight
@@ -287,7 +284,12 @@ class UnquantizedProjection:
 
     def _finalize_persistent_flags(self) -> None:
         """Allocate a dedicated per-instance pre-zeroed persistent flags buffer for split-K TC-GEMV."""
-        if self.dense or self.persistent_flags is not None or not self._gemv_supports_flags:
+        if (
+            self.dense
+            or self.fused
+            or self.persistent_flags is not None
+            or self._device.type != "cuda"
+        ):
             return
         from b12x.preparation.types import require_prepared
         from ignition.preparation.persistent import persistent_zeros
@@ -354,13 +356,12 @@ class UnquantizedProjection:
                     self._program = program
                 launch_triton(decode_gemv._decode_gemv, program, args, self.grid, **self.options)
             return output
-        flags_kw = {"flags": self.persistent_flags} if getattr(self, "_gemv_supports_flags", False) else {}
-        if getattr(self, "alpha", 1.0) != 1.0 and getattr(self, "_gemv_supports_alpha", False):
-            return bf16_gemv.mm(source, rhs, out=output, plan=self.plan, bias=self.bias, alpha=self.alpha, **flags_kw)
-        out = bf16_gemv.mm(source, rhs, out=output, plan=self.plan, bias=self.bias, **flags_kw)
+        extra = {}
+        if getattr(self, "persistent_flags", None) is not None:
+            extra["flags"] = self.persistent_flags
         if getattr(self, "alpha", 1.0) != 1.0:
-            out.mul_(self.alpha)
-        return out
+            extra["alpha"] = self.alpha
+        return bf16_gemv.mm(source, rhs, out=output, plan=self.plan, bias=self.bias, **extra)
 
     def __call__(self, source: torch.Tensor, output: torch.Tensor | None = None,
                  *, weight: torch.Tensor | None = None) -> torch.Tensor:
@@ -508,20 +509,13 @@ class QuantizedProjection:
 
             values_shape, row_shape, mma_shape = mxfp8.dense_rows_storage_shapes(rows, columns)
             if encoded is None:
-                skip_scale_rows = (
-                    rows >= 128
-                    and "write_scale_rows" in inspect.signature(mxfp8.query_from_call).parameters
-                )
                 self.encoded_bases = (allocate("values", values_shape, torch.float8_e4m3fn),
                                       allocate("scale_rows", row_shape, torch.uint8),
                                       allocate("scale_mma", mma_shape, torch.uint8))
                 self.encoded = mxfp8.dense_rows_from_bases(*self.encoded_bases)
-                # When skip_scale_rows is True, encoded.scale_rows stays zero-filled: rows >= 128
-                # MXFP8 dense GEMMs consume scale_mma exclusively and never read scale_rows.
-                quant_extra = {"write_scale_rows": False} if skip_scale_rows else {}
                 self.quantizer_plan = mxfp8.plan(mxfp8.query_from_call(
                     source, self.encoded.values, self.encoded.scale_rows, self.encoded.scale_mma,
-                    min_amax=mxfp8_min_amax, release_dependents=rhs_prefetch_ready, **quant_extra))
+                    min_amax=mxfp8_min_amax, release_dependents=rhs_prefetch_ready))
             else:
                 self.encoded_bases = (encoded.values, encoded.scale_rows.view(torch.uint8),
                                       mxfp8.dense_scale_storage(encoded.scale_mma))

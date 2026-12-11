@@ -1061,7 +1061,7 @@ def test_prepared_mlp_fused_swiglu_down_zero_ulp_residual_and_make_fx(monkeypatc
 
     # Install materialized CPU mock state on the native plan so require_prepared succeeds on CPU.
     plan = prepared.fused_swiglu_down.plan
-    query_kwargs = dict(
+    query = dense_epilogues.FusedSwiGLUDownQuery(
         rows=rows,
         width=width,
         padded_k=width,
@@ -1073,10 +1073,8 @@ def test_prepared_mlp_fused_swiglu_down_zero_ulp_residual_and_make_fx(monkeypatc
         swiglu_alpha=1.0,
         swiglu_beta=0.0,
         residual_capable=True,
+        write_scale_rows=False,
     )
-    if dense_epilogues._swiglu_down_query_supports_write_scale_rows():
-        query_kwargs["write_scale_rows"] = False
-    query = dense_epilogues.FusedSwiGLUDownQuery(**query_kwargs)
     cpu_state = fake_materialize(query, torch.device("cpu"))
     plan._install(
         SimpleNamespace(
@@ -1670,15 +1668,9 @@ def test_prepared_fused_swiglu_down_uses_scratch_arena_and_releases_decl_refs(
         name="shared.down",
         workspace=arena,
     )
-    if dense_epilogues._swiglu_down_query_supports_write_scale_rows():
-        # write_scale_rows=False is declared explicitly and shrinks row_shape to (1, 1) on BOTH CPU and CUDA.
-        assert fused.plan.query.write_scale_rows is False
-        assert fused.encoded_layout[1] == ((1, 1), torch.uint8)
-    else:
-        _, normal_row_shape, _ = dense_epilogues.dense_rows_storage_shapes_aligned(
-            rows, width, k_alignment=fused.k_alignment
-        )
-        assert fused.encoded_layout[1] == (normal_row_shape, torch.uint8)
+    # write_scale_rows=False is declared explicitly and shrinks row_shape to (1, 1) on BOTH CPU and CUDA.
+    assert fused.plan.query.write_scale_rows is False
+    assert fused.encoded_layout[1] == ((1, 1), torch.uint8)
     expected_nbytes = dense_epilogues._mxfp8_activation_bases_nbytes(
         fused.encoded_layout
     )

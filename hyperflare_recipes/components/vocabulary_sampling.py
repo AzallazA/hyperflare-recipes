@@ -9,8 +9,6 @@ reduction records need separate scratch. Correction tiles evaluate all prepared
 positions together, sharing the selected-token prefix calculation.
 """
 
-import os
-
 import torch
 import triton
 import triton.language as tl
@@ -29,9 +27,6 @@ NORM_STATS_WORDS = 4
 _WORDS = tl.constexpr(SUMMARY_WORDS)
 _RAW_STAT_WORD = tl.constexpr(SUMMARY_WORDS - 2)
 _TARGET_DOMAIN = tl.constexpr(TARGET_RNG_DOMAIN)
-# Skip inline PTX `fence.acq_rel.gpu` only under Triton's single-threaded CPU interpreter
-# (matching recipes/inkling2_parallax/*), where inline PTX is unsupported.
-_TRITON_INTERPRET = tl.constexpr(os.environ.get("TRITON_INTERPRET", "0").strip() == "1")
 
 DEFAULT_VERIFY_SCORE_BLOCK = 2048
 ALLOWED_VERIFY_SCORE_BLOCKS = (256, 512, 1024, 2048)
@@ -42,15 +37,17 @@ ALLOWED_MARKOV_BATCHED_OPTS = (0, 1, 2, 3)
 
 
 @triton.jit
-def _gpu_release_fence():
+def _gpu_release_fence(EMIT_GPU_FENCE: tl.constexpr = True):
     """All-lane GPU-scope acquire-release fence before a Thread-0 atomic arrival increment.
 
     Triton lowers scalar ``tl.atomic_add(..., sem="acq_rel", scope="gpu")`` onto Thread 0
     only; under SM120 PTX memory-ordering rules, a preceding ``bar.sync`` orders CTA threads
     locally but does not release Threads 1..N-1's ``Partials``/``RawStats`` stores to GPU
     scope unless every writing thread executes ``fence.acq_rel.gpu`` prior to the barrier.
+    ``EMIT_GPU_FENCE`` defaults to ``True`` for all GPU execution and may be set to ``False``
+    explicitly by CPU Triton-interpreter unit tests where inline PTX is unsupported.
     """
-    if not _TRITON_INTERPRET:
+    if EMIT_GPU_FENCE:
         _ = tl.inline_asm_elementwise(
             "fence.acq_rel.gpu; mov.u32 $0, 0;",
             "=r",
@@ -62,7 +59,7 @@ def _gpu_release_fence():
 
 
 @triton.jit
-def _gpu_acquire_fence():
+def _gpu_acquire_fence(EMIT_GPU_FENCE: tl.constexpr = True):
     """All-lane GPU-scope acquire-release fence after broadcasting a Thread-0 atomic arrival count.
 
     Triton executes scalar ``tl.atomic_add(..., sem="acq_rel", scope="gpu")`` on Thread 0 only
@@ -70,7 +67,7 @@ def _gpu_acquire_fence():
     at GPU scope, so weak ``ld.global.cg`` loads in ``_reduce_row_summary_cg`` can observe stale
     ``Partials``/``RawStats`` without an all-lane ``fence.acq_rel.gpu;`` + CTA barrier.
     """
-    if not _TRITON_INTERPRET:
+    if EMIT_GPU_FENCE:
         _ = tl.inline_asm_elementwise(
             "fence.acq_rel.gpu; mov.u32 $0, 0;",
             "=r",
@@ -381,6 +378,7 @@ def _score_tiles(
     RAW_TILES: tl.constexpr = 0,
     RAW_PAD: tl.constexpr = 0,
     HAS_CONFIDENCE: tl.constexpr = False,
+    EMIT_GPU_FENCE: tl.constexpr = True,
 ):
     if HAS_GATE:
         if tl.load(Gate) == 0:
@@ -526,12 +524,12 @@ def _score_tiles(
     if HAS_CONFIDENCE:
         tl.store(partial + 5 * BLOCKS, mass2)
     if FUSE_SUMMARY:
-        _gpu_release_fence()
+        _gpu_release_fence(EMIT_GPU_FENCE)
         tl.debug_barrier()
         arrived = tl.atomic_add(ArrivalCounts + lane_row, 1, sem="acq_rel", scope="gpu")
         if arrived == BLOCKS - 1:
             tl.atomic_xchg(ArrivalCounts + lane_row, 0, sem="release", scope="gpu")
-            _gpu_acquire_fence()
+            _gpu_acquire_fence(EMIT_GPU_FENCE)
             _reduce_row_summary_cg(
                 Partials,
                 Summary,
@@ -606,6 +604,7 @@ def _score_tiles_markov_batched(
     SUMMARY_PAD: tl.constexpr = 1,
     OPT_BATCHED_SUMMARY: tl.constexpr = True,
     HAS_CONFIDENCE: tl.constexpr = False,
+    EMIT_GPU_FENCE: tl.constexpr = True,
 ):
     """Multi-row 2D-vectorized Tensor-Core Markov proposal scorer sharing Head loads across ROWS_PER_CTA requests."""
     if HAS_GATE:
@@ -867,14 +866,14 @@ def _score_tiles_markov_batched(
                     tl.broadcast_to(neutral[None, :], (16, _WORDS)),
                     tl.broadcast_to(inactive_mask[:, None], (16, _WORDS)),
                 )
-        _gpu_release_fence()
+        _gpu_release_fence(EMIT_GPU_FENCE)
         tl.debug_barrier()
         if OPT_BATCHED_SUMMARY:
             group_id = tl.program_id(1)
             arrived = tl.atomic_add(ArrivalCounts + group_id, 1, sem="acq_rel", scope="gpu")
             if arrived == BLOCKS - 1:
                 tl.atomic_xchg(ArrivalCounts + group_id, 0, sem="release", scope="gpu")
-                _gpu_acquire_fence()
+                _gpu_acquire_fence(EMIT_GPU_FENCE)
                 _reduce_rows_summary_cg_2d(
                     Partials,
                     Summary,
@@ -894,7 +893,7 @@ def _score_tiles_markov_batched(
             done_bits = tl.sum(tl.where(done, 1 << cols, 0), 0)
             if done_bits != 0:
                 tl.atomic_xchg(ArrivalCounts + r_idx, 0, mask=done, sem="release", scope="gpu")
-                _gpu_acquire_fence()
+                _gpu_acquire_fence(EMIT_GPU_FENCE)
                 for i in range(ROWS_PER_CTA):
                     if (done_bits & (1 << i)) != 0:
                         _reduce_row_summary_cg(
@@ -971,6 +970,7 @@ def _score_tiles_markov_batched_t(
     SUMMARY_PAD: tl.constexpr = 1,
     OPT_BATCHED_SUMMARY: tl.constexpr = True,
     HAS_CONFIDENCE: tl.constexpr = False,
+    EMIT_GPU_FENCE: tl.constexpr = True,
 ):
     """Transposed ``(16, BLOCK=128)`` Tensor-Core Markov proposal scorer (OPT=3).
 
@@ -1206,14 +1206,14 @@ def _score_tiles_markov_batched_t(
                     tl.broadcast_to(neutral[None, :], (16, _WORDS)),
                     tl.broadcast_to(inactive_mask[:, None], (16, _WORDS)),
                 )
-        _gpu_release_fence()
+        _gpu_release_fence(EMIT_GPU_FENCE)
         tl.debug_barrier()
         if OPT_BATCHED_SUMMARY:
             group_id = tl.program_id(1)
             arrived = tl.atomic_add(ArrivalCounts + group_id, 1, sem="acq_rel", scope="gpu")
             if arrived == BLOCKS - 1:
                 tl.atomic_xchg(ArrivalCounts + group_id, 0, sem="release", scope="gpu")
-                _gpu_acquire_fence()
+                _gpu_acquire_fence(EMIT_GPU_FENCE)
                 _reduce_rows_summary_cg_2d(
                     Partials,
                     Summary,
@@ -1233,7 +1233,7 @@ def _score_tiles_markov_batched_t(
             done_bits = tl.sum(tl.where(done, 1 << rows, 0), 0)
             if done_bits != 0:
                 tl.atomic_xchg(ArrivalCounts + r_idx, 0, mask=done, sem="release", scope="gpu")
-                _gpu_acquire_fence()
+                _gpu_acquire_fence(EMIT_GPU_FENCE)
                 for i in range(ROWS_PER_CTA):
                     if (done_bits & (1 << i)) != 0:
                         _reduce_row_summary_cg(
