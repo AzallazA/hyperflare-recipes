@@ -33,6 +33,7 @@ from .speculation import (
     PreparedSpeculativeDistributions,
     PreparedStochasticVerification,
 )
+from .vocabulary_logprobs import _verify_valid_and_logprobs_gate_kernel
 from ignition.components.state import save_hidden
 
 
@@ -412,6 +413,10 @@ class PreparedParallelDraftRound:
         self.fuse_decode_prologue = (
             bool(getattr(decode_policy, "fuse_decode_prologue", False))
             if fuse_decode_prologue is None else bool(fuse_decode_prologue)
+        )
+        self.overlap_logprobs = bool(
+            getattr(decode_policy, "logprob_single_exchange", False)
+            or getattr(decode_policy, "fuse_decode_prologue", False)
         )
         self.point_mass_proposal = bool(point_mass_proposal and self.vocabulary_parallel and not generate_proposals)
         vocabulary_top_k = getattr(owner, "vocabulary_top_k", None)
@@ -938,14 +943,21 @@ class PreparedParallelDraftRound:
         compact_target = self.use_compact_target_logits
         self.overlap_context = bool(
             self.context is not None
+            and getattr(self.context, "side_task", None) is None
             and getattr(self.context, "can_overlap_with", None) is not None
             and self.context.can_overlap_with(o.sampling_runtime, o.logprob_runtime, o.result_runtime)
         )
         self.overlap_context_main = bool(
             not self.overlap_context
             and self.context is not None
+            and getattr(self.context, "side_task", None) is None
             and getattr(self.context, "can_overlap_main", None) is not None
             and self.context.can_overlap_main()
+        )
+        self._logprob_runtime_disjoint = bool(
+            self.context is None
+            or getattr(self.context, "gather", None) is None
+            or o.logprob_runtime is not getattr(self.context, "runtime", None)
         )
         logits = self.decoder.local_logits if compact_target else self.decoder.local_logits.view(b, w, -1)
         from ignition.preparation.scratch import bind_scratch
@@ -993,7 +1005,7 @@ class PreparedParallelDraftRound:
             o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows, o.frame,
             vocabulary=o.requests.vocab_size, offset=start, runtime=o.logprob_runtime, session=o.session,
             coordinator=o.collectives["coordinator"], name=self.name + ".logprobs", raw_lse=raw_lse,
-            **logprobs_kwargs)
+            overlap_logprobs=getattr(self, "overlap_logprobs", False), **logprobs_kwargs)
         commit = PreparedSpeculativeCommit(o.requests, verify.output, self.candidates,
             o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows,
             o.completion, o.frame, o.sequence, rng=o.rng, draft_context_lag=0,
@@ -1700,13 +1712,16 @@ class PreparedParallelDraftRound:
             hidden, logits, auxiliary, records = self.decoder(metadata, **decoder_kw)
         else:
             hidden, logits, auxiliary, records = self.decoder(metadata)
+        start = None if self.context is None else getattr(self.context, "start", None)
+        early = None if start is None else start(auxiliary)
         pending_context = None
         pending_context_main = None
         use_compact = self.use_compact_target_logits
-        if getattr(self, "overlap_context", False):
-            pending_context = self.context.start_prepare(auxiliary, metadata, anchors=(logits,))
-        elif getattr(self, "overlap_context_main", False):
-            pending_context_main = self.context.start_prepare_main(auxiliary, anchors=(logits,))
+        if early is None:
+            if getattr(self, "overlap_context", False):
+                pending_context = self.context.start_prepare(auxiliary, metadata, anchors=(logits,))
+            elif getattr(self, "overlap_context_main", False):
+                pending_context_main = self.context.start_prepare_main(auxiliary, anchors=(logits,))
         raw_lse = None
         limit_kwargs = {} if token_limits is None else {"token_limits": query_limits}
         if self.vocabulary_parallel:
@@ -1794,68 +1809,138 @@ class PreparedParallelDraftRound:
             acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
                 target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,
                 **verify_kwargs, **limit_kwargs)
-        if proposal_valid is not None:
+        logprobs_obj = getattr(commit, "logprobs", None)
+        can_overlap_logprobs = bool(
+            logprobs_obj is not None
+            and hasattr(logprobs_obj, "can_overlap")
+            and logprobs_obj.can_overlap()
+            and getattr(self, "_logprob_runtime_disjoint", True)
+            and logits.is_cuda
+            and 0 < b <= 64
+            and acceptance.valid.is_contiguous()
+            and (proposal_valid is None or proposal_valid.is_contiguous())
+            and row_slots.is_contiguous()
+            and o.inputs.live_rows.is_contiguous()
+            and o.completion is not None
+            and o.completion.requested is not None
+            and o.completion.requested.is_contiguous()
+        )
+        if can_overlap_logprobs:
+            precomputed_gate = torch.empty((1,), dtype=torch.int32, device=logits.device)
+            torch.library.wrap_triton(_verify_valid_and_logprobs_gate_kernel)[(1,)](
+                acceptance.valid,
+                acceptance.valid if proposal_valid is None else proposal_valid,
+                o.completion.requested,
+                row_slots,
+                o.inputs.live_rows,
+                precomputed_gate,
+                BATCH=b,
+                SLOTS=o.completion.records.shape[1],
+                PAD=max(16, triton.next_power_of_2(b)),
+                HAS_PROPOSAL_VALID=proposal_valid is not None,
+                num_warps=1,
+            )
+            logprobs_obj.arm_overlap(precomputed_gate)
+        elif proposal_valid is not None:
             acceptance.valid.logical_and_(proposal_valid)
         commit_kwargs = dict(limit_kwargs)
         if raw_lse is not None:
             commit_kwargs["raw_lse"] = raw_lse
-        if use_compact:
-            committed = commit(logits, acceptance=acceptance, inputs=proposal.candidates,
-                               sample_indices=metadata.sample_indices, **commit_kwargs)
-        else:
-            committed = commit(logits.view(b, w, -1), acceptance=acceptance, inputs=proposal.candidates, **commit_kwargs)
-        counts = committed.emitted_count
-        fused_hidden_commit = (w > 1 and getattr(self.decoder, "commits_hidden", False))
-        if fused_hidden_commit:
-            self.decoder.commit(counts, records, metadata,
-                                hidden=hidden, last_hidden=o.pool.last_hidden, width=w)
-        else:
-            if w > 1:
-                self.decoder.commit(counts, records, metadata)
-            from hyperflare_recipes.components.sm103_inkling2_seams_kernel import loaded_if_ready
-
-            seams = loaded_if_ready(hidden.device)
+        try:
+            if use_compact:
+                committed = commit(logits, acceptance=acceptance, inputs=proposal.candidates,
+                                   sample_indices=metadata.sample_indices, **commit_kwargs)
+            else:
+                committed = commit(logits.view(b, w, -1), acceptance=acceptance, inputs=proposal.candidates, **commit_kwargs)
+            counts = committed.emitted_count
+            pending_context_tail = None
             if (
-                not use_compact
-                and seams is not None
-                and hidden.is_cuda
-                and hidden.dtype == torch.bfloat16
-                and o.pool.last_hidden.dtype == torch.bfloat16
-                and (o.pool.last_hidden.shape[1] % 8) == 0
-                and (o.pool.last_hidden.stride(0) % 8) == 0
+                self.context is not None
+                and pending_context_main is not None
+                and getattr(self.context, "can_overlap_tail", lambda: False)()
             ):
-                seams.launch_fused_save_last_hidden_pdl(
-                    hidden.contiguous(),
-                    o.pool.last_hidden,
-                    metadata.state_rows.contiguous(),
-                    counts.contiguous(),
-                    int(b),
-                    int(w),
+                tail_deps = (
+                    ()
+                    if (can_overlap_logprobs or o.completion is None or o.completion.logprobs is None)
+                    else (o.completion.logprobs,)
                 )
+                pending_context_tail = self.context.start_context_tail(
+                    pending_context_main, counts, dependencies=tail_deps
+                )
+            fused_hidden_commit = (w > 1 and getattr(self.decoder, "commits_hidden", False))
+            if fused_hidden_commit:
+                self.decoder.commit(counts, records, metadata,
+                                    hidden=hidden, last_hidden=o.pool.last_hidden, width=w)
             else:
-                rows = torch.arange(b, device=hidden.device)
-                if getattr(self.decoder, "compact_head", False):
-                    idx = (metadata.query_start_loc[:-1] + (counts - 1).clamp_min(0)).long().clamp(0, hidden.shape[0] - 1)
-                    selected_hidden = hidden[idx]
-                elif use_compact:
-                    last_indices = metadata.sample_indices.view(b, w)[rows, (counts - 1).long().clamp_min(0)]
-                    last_indices = torch.where(counts > 0, last_indices, 0).clamp(0, hidden.shape[0] - 1)
-                    selected_hidden = hidden[last_indices]
+                if w > 1:
+                    self.decoder.commit(counts, records, metadata)
+                from hyperflare_recipes.components.sm103_inkling2_seams_kernel import loaded_if_ready
+
+                seams = loaded_if_ready(hidden.device)
+                if (
+                    not use_compact
+                    and seams is not None
+                    and hidden.is_cuda
+                    and hidden.dtype == torch.bfloat16
+                    and o.pool.last_hidden.dtype == torch.bfloat16
+                    and (o.pool.last_hidden.shape[1] % 8) == 0
+                    and (o.pool.last_hidden.stride(0) % 8) == 0
+                ):
+                    seams.launch_fused_save_last_hidden_pdl(
+                        hidden.contiguous(),
+                        o.pool.last_hidden,
+                        metadata.state_rows.contiguous(),
+                        counts.contiguous(),
+                        int(b),
+                        int(w),
+                    )
                 else:
-                    selected_hidden = hidden.view(b, w, o.weights.config.text["hidden_size"])[rows, (counts - 1).long().clamp_min(0)]
-                save_hidden(selected_hidden, o.pool.last_hidden, metadata.state_rows, counts > 0)
-        if self.context is not None:
-            if pending_context_main is not None:
-                deps = (
-                    (o.pool.last_hidden,)
-                    if (o.completion is None or o.completion.logprobs is None)
-                    else (o.completion.logprobs, o.pool.last_hidden)
+                    rows = torch.arange(b, device=hidden.device)
+                    if getattr(self.decoder, "compact_head", False):
+                        idx = (metadata.query_start_loc[:-1] + (counts - 1).clamp_min(0)).long().clamp(0, hidden.shape[0] - 1)
+                        selected_hidden = hidden[idx]
+                    elif use_compact:
+                        last_indices = metadata.sample_indices.view(b, w)[rows, (counts - 1).long().clamp_min(0)]
+                        last_indices = torch.where(counts > 0, last_indices, 0).clamp(0, hidden.shape[0] - 1)
+                        selected_hidden = hidden[last_indices]
+                    else:
+                        selected_hidden = hidden.view(b, w, o.weights.config.text["hidden_size"])[rows, (counts - 1).long().clamp_min(0)]
+                    save_hidden(selected_hidden, o.pool.last_hidden, metadata.state_rows, counts > 0)
+            if self.context is not None:
+                context_angles = (
+                    records[3]
+                    if (
+                        getattr(self.decoder, "returns_context_angles", False)
+                        and isinstance(records, tuple)
+                        and len(records) >= 4
+                    )
+                    else None
                 )
-                self.context.commit_prepared_main(
-                    pending_context_main, counts, metadata, dependencies=deps,
-                )
-            elif pending_context is not None:
-                self.context.commit_prepared(pending_context, counts, metadata)
-            else:
-                self.context(auxiliary, counts, metadata)
+                if pending_context_tail is not None:
+                    self.context.finish_context_tail(
+                        pending_context_tail, counts, metadata, dependencies=(o.pool.last_hidden,),
+                        **({} if context_angles is None else {"angles": context_angles}),
+                    )
+                elif pending_context_main is not None:
+                    deps = (
+                        (o.pool.last_hidden,)
+                        if (can_overlap_logprobs or o.completion is None or o.completion.logprobs is None)
+                        else (o.completion.logprobs, o.pool.last_hidden)
+                    )
+                    self.context.commit_prepared_main(
+                        pending_context_main, counts, metadata, dependencies=deps,
+                        **({} if context_angles is None else {"angles": context_angles}),
+                    )
+                elif pending_context is not None:
+                    self.context.commit_prepared(pending_context, counts, metadata)
+                else:
+                    extra = {}
+                    if early is not None:
+                        extra["pending"] = early
+                    if context_angles is not None:
+                        extra["angles"] = context_angles
+                    self.context(auxiliary, counts, metadata, **extra)
+        finally:
+            if can_overlap_logprobs:
+                logprobs_obj.join_overlap(o.pool.last_hidden)
         return metadata, acceptance, committed
