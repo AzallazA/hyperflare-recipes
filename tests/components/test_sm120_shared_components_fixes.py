@@ -3534,4 +3534,35 @@ def test_packed_speculation_roce_fused_gather_checks_padded_row_bytes(monkeypatc
     assert gather_calls == [row_bytes]
 
 
+def test_shared_column_reads_close_after_close_local_raises_runtime_error():
+    """SharedColumnReads.close() raises RuntimeError after close_local() to avoid barrier skips."""
+    from hyperflare_recipes.components.weights import SharedColumnReads
+
+    closed_handles = []
+    freed_ptrs = []
+    exchanges = []
+
+    class _FakePeerStorage:
+        def cudaIpcCloseMemHandle(self, handle):
+            closed_handles.append(handle)
+
+        def cudaFree(self, ptr):
+            freed_ptrs.append(ptr)
+
+    obj = SharedColumnReads.__new__(SharedColumnReads)
+    obj.rank = 0
+    obj.world = 2
+    obj.peer_storage = _FakePeerStorage()
+    obj.pointer = 0x1000
+    obj.bases = [0x1000, 0x2000]
+    obj._closed_locally = False
+    obj.exchange = lambda: exchanges.append("barrier")
+
+    obj.close_local()
+    obj.close_local()
+    assert exchanges == []
+    assert closed_handles == [0x2000]
+    assert freed_ptrs == [0x1000]
+    with pytest.raises(RuntimeError, match="cannot be called after close_local"):
+        obj.close()
 
