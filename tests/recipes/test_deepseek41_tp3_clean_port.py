@@ -117,6 +117,14 @@ def test_tp3_resident_18k_policy_defaults():
     assert p.rs_only_dma is True
     assert p.non_ar_packed_prefill_max_tokens == 1024
     assert p.prefill_graphs == default_tp3_prefill_ladder(18432)
+    assert 32 not in p.prefill_graphs
+    assert 64 in p.prefill_graphs
+    for chunk in (7680, 9216, 12288, 15360, 18432):
+        ladder = default_tp3_prefill_ladder(chunk)
+        assert ladder is not None
+        assert 32 not in ladder
+        assert ladder[:3] == (16, 64, 128)
+        assert all(bucket == 16 or bucket % 64 == 0 for bucket in ladder)
     assert p.prefill_skip_suffix == (18432,)
     assert p.weight_prepack is True
     assert p.phased_wg_l1_19 is True
