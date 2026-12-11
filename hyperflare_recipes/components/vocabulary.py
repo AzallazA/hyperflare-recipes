@@ -134,16 +134,15 @@ class PreparedVocabularyProjection:
         gather_dst = (
             self.gathered
             if self.gather_chunk >= self.gather_rows
-            else _alloc_gather((self.gather_chunk, columns))
+            else self.gathered[:self.gather_chunk]
         )
         self.gather = PreparedAllGather(local_output[:self.gather_chunk], gather_dst, runtime=runtime,
             session=session, coordinator=coordinator, name=f"{name}.gather")
         if self.gather_remainder:
             tail_start = self.gather_rows - self.gather_remainder
-            tail_dst = _alloc_gather((self.gather_remainder, columns))
             self.gather_tail = PreparedAllGather(
                 local_output[tail_start:self.gather_rows],
-                tail_dst,
+                self.gathered[tail_start:self.gather_rows],
                 runtime=runtime,
                 session=session,
                 coordinator=coordinator,
@@ -211,11 +210,15 @@ class PreparedVocabularyProjection:
         else:
             full_end = self.gather_rows - self.gather_remainder
             for start in range(0, full_end, self.gather_chunk):
-                chunk = self.gather(projected[start:start + self.gather_chunk])
-                self.gathered[start:start + self.gather_chunk].copy_(chunk)
+                self.gather(
+                    projected[start:start + self.gather_chunk],
+                    output=self.gathered[start:start + self.gather_chunk],
+                )
             if self.gather_remainder:
-                tail = self.gather_tail(projected[full_end:self.gather_rows])
-                self.gathered[full_end:self.gather_rows].copy_(tail)
+                self.gather_tail(
+                    projected[full_end:self.gather_rows],
+                    output=self.gathered[full_end:self.gather_rows],
+                )
             gathered = self.gathered
         if row_indices is not None:
             # Indexed reads materialize before the overlapping destination write.

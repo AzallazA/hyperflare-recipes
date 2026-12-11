@@ -726,6 +726,8 @@ class QuantizedProjection:
             from b12x.quantization import mxfp8
 
             if encoded_bases is None:
+                if prequantized:
+                    raise ValueError("prequantized=True requires caller-supplied encoded_bases")
                 if self.encoded is not None:
                     encoded_bases = self.encoded_bases
                 elif self.quantizer_plan is not None:
@@ -747,6 +749,8 @@ class QuantizedProjection:
             return output
         if encoded_bases is not None:
             raise ValueError("encoded_bases requires a prepared MXFP8 activation projection")
+        if prequantized:
+            raise ValueError("prequantized=True requires a prepared MXFP8 activation projection")
         if self.sm103:
             if weight is None:
                 values, scales, gain = self.parts

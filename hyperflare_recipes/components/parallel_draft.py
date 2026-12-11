@@ -561,8 +561,13 @@ class PreparedParallelDraftRound:
         self.drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
 
         local_vocab = o.scratch.local_logits.shape[-1] if self.vocabulary_parallel else o.requests.vocab_size
+        policy_deferred_vocab_norm = getattr(
+            decode_policy,
+            "deferred_vocab_norm",
+            getattr(policy, "deferred_vocab_norm", False),
+        )
         self.deferred_vocab_norm = (
-            bool(self.vocabulary_parallel and policy is not None)
+            bool(self.vocabulary_parallel and policy_deferred_vocab_norm)
             if deferred_vocab_norm is None
             else bool(self.vocabulary_parallel and deferred_vocab_norm)
         )
@@ -1840,7 +1845,6 @@ class PreparedParallelDraftRound:
                     selected_hidden = hidden.view(b, w, o.weights.config.text["hidden_size"])[rows, (counts - 1).long().clamp_min(0)]
                 save_hidden(selected_hidden, o.pool.last_hidden, metadata.state_rows, counts > 0)
         if self.context is not None:
-            context_angles = (records[3] if isinstance(records, tuple) and len(records) >= 4 else None)
             if pending_context_main is not None:
                 deps = (
                     (o.pool.last_hidden,)
@@ -1849,13 +1853,9 @@ class PreparedParallelDraftRound:
                 )
                 self.context.commit_prepared_main(
                     pending_context_main, counts, metadata, dependencies=deps,
-                    **({} if context_angles is None else {"angles": context_angles}),
                 )
             elif pending_context is not None:
                 self.context.commit_prepared(pending_context, counts, metadata)
             else:
-                extra = {}
-                if context_angles is not None:
-                    extra["angles"] = context_angles
-                self.context(auxiliary, counts, metadata, **extra)
+                self.context(auxiliary, counts, metadata)
         return metadata, acceptance, committed

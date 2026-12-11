@@ -357,6 +357,7 @@ def test_vocabulary_projection_non_divisible_gather_uses_main_plus_tail(monkeypa
             self.output = output
             self.name = name
             self.calls = 0
+            self.received_outputs = []
             created_gathers.append(self)
 
         def functional(self, *, session):
@@ -365,6 +366,7 @@ def test_vocabulary_projection_non_divisible_gather_uses_main_plus_tail(monkeypa
 
         def __call__(self, source, output=None):
             self.calls += 1
+            self.received_outputs.append(output)
             assert source.shape[0] == self.rows
             # Simulate world=2 gather by concatenating [source, source + 100].
             gathered = torch.cat([source, source + 100.0], dim=1)
@@ -408,11 +410,15 @@ def test_vocabulary_projection_non_divisible_gather_uses_main_plus_tail(monkeypa
     assert len(created_gathers) == 2
     assert [g.rows for g in created_gathers] == [6, 4]
 
-    # Bound mode
+    # Bound mode writes directly into slices of proj.gathered (no extra staging copy)
     bound_res = proj(source)
     expected = torch.cat([source[:, :4], source[:, :4] + 100.0], dim=1)
     assert torch.equal(bound_res, expected)
     assert [g.calls for g in created_gathers] == [1, 1]
+    assert created_gathers[0].received_outputs[0] is not None
+    assert created_gathers[0].received_outputs[0].data_ptr() == proj.gathered[:6].data_ptr()
+    assert created_gathers[1].received_outputs[0] is not None
+    assert created_gathers[1].received_outputs[0].data_ptr() == proj.gathered[6:10].data_ptr()
 
     # Functional mode
     proj.functional(session=None)
@@ -553,6 +559,11 @@ def test_block_fp8_contiguous_pair_packing_512b_aligned():
     sc_mma = sc_phys.permute(3, 4, 1, 5, 2, 0)
     rows = _Rows(values=vals, scale_rows=None, scale_mma=sc_mma, values_tiled=None)
 
+    # Verify pinned ignition.preparation.persistent.persistent_empty accepts alignment=.
+    from ignition.preparation.persistent import persistent_empty
+
+    assert "alignment" in inspect.signature(persistent_empty).parameters
+
     packed = block_fp8_weights._pack_mxfp8_pair_persistent(rows)
     assert torch.equal(packed.values.view(torch.uint8), vals.view(torch.uint8))
     assert torch.equal(
@@ -573,7 +584,7 @@ def test_block_fp8_contiguous_pair_packing_512b_aligned():
 
 def test_shared_components_opt_in_defaults_are_false():
     """Shared-component opt-in accelerations default to False so existing recipes stay unchanged."""
-    from hyperflare_recipes.components import moe, paged_batch
+    from hyperflare_recipes.components import collectives, moe, paged_batch
 
     assert inspect.signature(paged_batch.pack_engram_metadata).parameters["fuse_decode_prologue"].default is False
     assert inspect.signature(paged_batch.Metadata.pack).parameters["fuse_decode_prologue"].default is False
@@ -581,6 +592,8 @@ def test_shared_components_opt_in_defaults_are_false():
     assert paged_batch.PreparedBatch.fuse_decode_prologue is False
     assert inspect.signature(vocabulary_sampling.PreparedVocabularySoftmax.__init__).parameters["fused_summary"].default is False
     assert not hasattr(moe, "_b12x_dynamic_supports_strided_a")
+    assert not hasattr(moe, "release_unused_csf_scale_templates")
+    assert "piece_slice" not in inspect.signature(collectives.PreparedReduceScatter.__init__).parameters
 
 
 def test_dense_epilogues_list_tiler_guard_and_contiguous_scale_guard(monkeypatch):
@@ -857,8 +870,9 @@ def test_moe_skip_zero_scatter_public_predicate_and_fail_fast(monkeypatch):
 
 
 def test_vocabulary_projection_chunked_gather_uses_buffers_pool(monkeypatch):
-    """gather_dst and tail_dst route through buffers.zeros(...) when a buffer pool is supplied."""
+    """Chunked gather binds directly to self.gathered slices without extra staging copies."""
     pool_allocs: list[tuple[tuple[int, ...], torch.dtype]] = []
+    created_gathers = []
 
     class _FakeBuffers:
         def zeros(self, shape, dtype):
@@ -869,6 +883,7 @@ def test_vocabulary_projection_chunked_gather_uses_buffers_pool(monkeypatch):
         def __init__(self, source, output, **_kw):
             self.source = source
             self.output = output
+            created_gathers.append(self)
 
     class _FakeUnquantizedProjection:
         def __init__(self, *_a, **_kw):
@@ -881,9 +896,10 @@ def test_vocabulary_projection_chunked_gather_uses_buffers_pool(monkeypatch):
     source = torch.zeros((10, 8), dtype=torch.float32)
     weight = torch.zeros((4, 8), dtype=torch.float32)
     local_out = torch.empty((10, 4), dtype=torch.float32)
-    full_out = torch.empty((10, 8), dtype=torch.float32)
 
-    vocabulary.PreparedVocabularyProjection(
+    # Unpadded (columns == output.shape[1]): zero extra buffer allocations; gather targets slice full_out directly.
+    full_out = torch.empty((10, 8), dtype=torch.float32)
+    proj = vocabulary.PreparedVocabularyProjection(
         source,
         weight,
         local_out,
@@ -891,10 +907,31 @@ def test_vocabulary_projection_chunked_gather_uses_buffers_pool(monkeypatch):
         runtime=runtime,
         session=None,
         coordinator=None,
-        name="vocab.pool",
+        name="vocab.pool.unpadded",
         buffers=_FakeBuffers(),
     )
-    assert pool_allocs == [((6, 8), torch.float32), ((4, 8), torch.float32)]
+    assert pool_allocs == []
+    assert created_gathers[0].output.data_ptr() == full_out[:6].data_ptr()
+    assert created_gathers[1].output.data_ptr() == full_out[6:10].data_ptr()
+    assert proj.gathered.data_ptr() == full_out.data_ptr()
+
+    # Padded (columns > output.shape[1]): allocates only self.gathered via buffers.zeros, no per-chunk staging copies.
+    created_gathers.clear()
+    padded_out = torch.empty((10, 7), dtype=torch.float32)
+    proj_pad = vocabulary.PreparedVocabularyProjection(
+        source,
+        weight,
+        local_out,
+        padded_out,
+        runtime=runtime,
+        session=None,
+        coordinator=None,
+        name="vocab.pool.padded",
+        buffers=_FakeBuffers(),
+    )
+    assert pool_allocs == [((10, 8), torch.float32)]
+    assert created_gathers[0].output.data_ptr() == proj_pad.gathered[:6].data_ptr()
+    assert created_gathers[1].output.data_ptr() == proj_pad.gathered[6:10].data_ptr()
 
 
 def test_packed_speculation_missing_decode_policy_attr_defaults_false(monkeypatch):
@@ -1718,4 +1755,362 @@ def test_mhc_emit_mxfp8_public_only_cudagraph_cuda():
             assert torch.equal(sc_g, sc_ref)
         finally:
             graph.reset()
+
+
+# ---------------------------------------------------------------------------
+# Round-4 Autobot fixes: parallel_draft, linear, dspark, moe, weights
+# ---------------------------------------------------------------------------
+
+
+def test_parallel_draft_verify_4tuple_records_does_not_pass_angles_to_3arg_context(monkeypatch):
+    """Decoders returning a 4+-tuple of per-layer records work with 3-arg PreparedContext.__call__."""
+    from hyperflare_recipes.components import parallel_draft
+
+    b, w, hidden, vocab = 2, 2, 8, 6
+    layer_records = (("l0",), ("l1",), ("l2",), ("l3",))
+
+    class _FourLayerDecoder:
+        def __call__(self, metadata):
+            return (
+                torch.zeros((b * w, hidden), dtype=torch.bfloat16),
+                torch.zeros((b * w, vocab), dtype=torch.float32),
+                torch.zeros((b * w, 4), dtype=torch.bfloat16),
+                layer_records,
+            )
+
+        def commit(self, counts, records, metadata):
+            assert records is layer_records
+
+    context_calls = []
+
+    class _ThreeArgContext:
+        def __call__(self, auxiliary, counts, metadata):
+            context_calls.append(("sync", auxiliary, counts, metadata))
+
+        def commit_prepared_main(self, pending, counts, metadata, *, dependencies=()):
+            context_calls.append(("main", pending, counts, metadata, dependencies))
+
+        def start_prepare_main(self, auxiliary):
+            return ("pending_main", auxiliary)
+
+    monkeypatch.setattr(parallel_draft, "save_hidden", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        parallel_draft.Metadata,
+        "pack",
+        staticmethod(
+            lambda *_a, **_kw: SimpleNamespace(
+                state_rows=torch.zeros((b,), dtype=torch.int64),
+                sample_indices=torch.arange(b * w, dtype=torch.int64),
+                lengths=torch.full((b,), w, dtype=torch.int32),
+                query_start_loc=torch.tensor([0, w, 2 * w], dtype=torch.int32),
+            )
+        ),
+    )
+
+    owner = SimpleNamespace(
+        inputs=SimpleNamespace(
+            row_slot_ids=torch.arange(b, dtype=torch.int32),
+            query_lengths=torch.full((b,), w, dtype=torch.int32),
+            request_state_rows=torch.zeros((4, 1), dtype=torch.int64),
+            page_tables=torch.zeros((4, 2), dtype=torch.int32),
+            live_rows=torch.tensor([b], dtype=torch.int32),
+        ),
+        requests=SimpleNamespace(capacity=4),
+        weights=SimpleNamespace(config=SimpleNamespace(text={"hidden_size": hidden})),
+        pool=SimpleNamespace(last_hidden=torch.zeros((4, hidden), dtype=torch.bfloat16)),
+        completion=None,
+        logit_offset=0,
+    )
+
+    class _FakeTarget:
+        layout = {"probabilities": ((b, w, vocab), torch.float32), "valid": ((b, w), torch.bool)}
+
+        def run(self, *_a, **_kw):
+            pass
+
+    class _FakeVerify:
+        layout = {}
+
+        def run(self, *_a, **_kw):
+            return SimpleNamespace(valid=torch.ones((b, w), dtype=torch.bool))
+
+    def _fake_commit(*_a, **_kw):
+        return SimpleNamespace(emitted_count=torch.ones((b,), dtype=torch.int32))
+
+    proposal = SimpleNamespace(
+        before=torch.zeros((b,), dtype=torch.int64),
+        active=torch.ones((b,), dtype=torch.bool),
+        candidates=torch.zeros((b, w), dtype=torch.int64),
+        drafts=torch.zeros((b, w - 1), dtype=torch.int64),
+        valid=torch.ones((b, w - 1), dtype=torch.bool),
+        rotary_offsets=None,
+        features=None,
+        confidence=None,
+        early_embed_prefetched=False,
+    )
+    probabilities = torch.zeros((b, w - 1, vocab), dtype=torch.float32)
+
+    for overlap_main in (False, True):
+        context_calls.clear()
+        round_op = parallel_draft.PreparedParallelDraftRound.__new__(parallel_draft.PreparedParallelDraftRound)
+        round_op.owner = owner
+        round_op.batch = b
+        round_op.width = w
+        round_op.target_token_capacity = b * w
+        round_op.vocabulary_parallel = False
+        round_op.sparse_verification = False
+        round_op.fuse_decode_prologue = False
+        round_op.use_compact_target_logits = False
+        round_op.overlap_context = False
+        round_op.overlap_context_main = overlap_main
+        round_op.decoder = _FourLayerDecoder()
+        round_op.context = _ThreeArgContext()
+        round_op.operations = (_FakeTarget(), None, _FakeVerify(), _fake_commit)
+
+        round_op.verify(probabilities=probabilities, proposal=proposal)
+        assert len(context_calls) == 1
+        assert context_calls[0][0] == ("main" if overlap_main else "sync")
+
+
+def test_parallel_draft_deferred_vocab_norm_requires_explicit_policy_field(monkeypatch):
+    """Passing a policy for unrelated flags must not silently enable deferred_vocab_norm."""
+    from hyperflare_recipes.components import parallel_draft
+
+    monkeypatch.setattr(
+        parallel_draft,
+        "prepare_batch",
+        lambda *_a, **_kw: SimpleNamespace(
+            validation_input=torch.zeros((2, 2)), validation_sum=torch.zeros((2, 2))
+        ),
+    )
+    monkeypatch.setattr(parallel_draft, "PreparedAllReduce", lambda *_a, **_kw: SimpleNamespace())
+
+    def _make_round(policy):
+        owner = SimpleNamespace(
+            vocabulary_parallel_sampling=True,
+            vocabulary_top_k=None,
+            policy=policy,
+            pool=SimpleNamespace(backing=torch.zeros(1)),
+            inputs=SimpleNamespace(page_tables=torch.zeros((2, 4), dtype=torch.int32)),
+            weights=SimpleNamespace(
+                shard=SimpleNamespace(world_size=1),
+                config=SimpleNamespace(draft=SimpleNamespace(noise_token=0)),
+                draft=SimpleNamespace(markov_head=None),
+            ),
+            requests=SimpleNamespace(capacity=4, vocab_size=8),
+            tables=None,
+            scratch=SimpleNamespace(rows=lambda *_a: None, local_logits=torch.zeros((2, 8))),
+            draft_scratch=SimpleNamespace(rows=lambda *_a: None),
+            session=None,
+            workspace=None,
+            collectives={"runtime": None, "coordinator": None},
+            page_tokens=16,
+            block_size=1,
+            logit_offset=0,
+        )
+        forwards = SimpleNamespace(
+            decoder=lambda *_a, **_kw: SimpleNamespace(auxiliary=None),
+            context=lambda *_a, **_kw: None,
+            draft=lambda *_a, **_kw: None,
+        )
+        return parallel_draft.PreparedParallelDraftRound(
+            owner,
+            batch=1,
+            width=1,
+            name="pd.deferred_norm",
+            generate_proposals=False,
+            proposal_only=True,
+            forwards=forwards,
+        )
+
+    assert _make_round(None).deferred_vocab_norm is False
+    assert _make_round(SimpleNamespace(decode=SimpleNamespace(fuse_decode_prologue=True))).deferred_vocab_norm is False
+    assert _make_round(SimpleNamespace(deferred_vocab_norm=True)).deferred_vocab_norm is True
+    assert _make_round(SimpleNamespace(decode=SimpleNamespace(deferred_vocab_norm=True))).deferred_vocab_norm is True
+
+
+def test_quantized_projection_prequantized_validation():
+    """QuantizedProjection rejects prequantized=True without encoded_bases or on non-MXFP8 projections."""
+    from hyperflare_recipes.components.linear import QuantizedProjection
+
+    src = torch.zeros((4, 8), dtype=torch.bfloat16)
+    out = torch.zeros((4, 8), dtype=torch.bfloat16)
+    ws = torch.zeros((64,), dtype=torch.uint8)
+
+    # Functional MXFP8 projection with quantizer_plan: prequantized=True without encoded_bases must fail fast.
+    proj_func = QuantizedProjection.__new__(QuantizedProjection)
+    proj_func.output = None
+    proj_func.output_layout = ((4, 8), (8, 1), torch.bfloat16)
+    proj_func.workspace = None
+    proj_func.workspace_nbytes = 64
+    proj_func.bias = None
+    proj_func.encoded = None
+    proj_func.encoded_bases = None
+    proj_func.encoded_layout = (((4, 8), torch.float8_e4m3fn), ((4, 1), torch.uint8), ((1, 1), torch.uint8))
+    proj_func.quantizer_plan = object()
+    with pytest.raises(ValueError, match="prequantized=True requires caller-supplied encoded_bases"):
+        proj_func(src, prequantized=True)
+    with pytest.raises(ValueError, match="prequantized=True requires caller-supplied encoded_bases"):
+        proj_func.run_into(src, out, ws, prequantized=True)
+
+    # Bound MXFP8 projection: prequantized=True without encoded_bases must fail fast.
+    proj_bound = QuantizedProjection.__new__(QuantizedProjection)
+    proj_bound.output = out
+    proj_bound.workspace = ws
+    proj_bound.bias = None
+    proj_bound.encoded = object()
+    proj_bound.encoded_bases = (torch.zeros((4, 8), dtype=torch.uint8), None, torch.zeros((1, 1), dtype=torch.uint8))
+    proj_bound.encoded_layout = None
+    proj_bound.quantizer_plan = object()
+    with pytest.raises(ValueError, match="prequantized=True requires caller-supplied encoded_bases"):
+        proj_bound(src, prequantized=True)
+    with pytest.raises(ValueError, match="prequantized=True requires caller-supplied encoded_bases"):
+        proj_bound.run_into(src, out, ws, prequantized=True)
+
+    # Non-MXFP8 projection: prequantized=True must fail fast instead of being silently ignored.
+    proj_plain = QuantizedProjection.__new__(QuantizedProjection)
+    proj_plain.output = out
+    proj_plain.workspace = ws
+    proj_plain.bias = None
+    proj_plain.encoded = None
+    proj_plain.encoded_layout = None
+    proj_plain.sm103 = False
+    with pytest.raises(ValueError, match="prequantized=True requires a prepared MXFP8 activation projection"):
+        proj_plain(src, prequantized=True)
+    with pytest.raises(ValueError, match="prequantized=True requires a prepared MXFP8 activation projection"):
+        proj_plain.run_into(src, out, ws, prequantized=True)
+
+
+def test_dspark_fused_commit_records_stacked_kv_norm_weights_and_aligns_rsqrt(monkeypatch):
+    """PreparedContext.fused_commit records stacked kv_norm_weights and aligns 1D tl.rsqrt reduction."""
+    from hyperflare_recipes.components import dspark
+
+    # 1. Verify _draft_kv_commit_3l_kernel matches _context_kv_norm_rope_kernel's 1D (512,) tl.rsqrt reduction.
+    src_commit = inspect.getsource(dspark._draft_kv_commit_3l_kernel.fn)
+    assert "libdevice.rsqrt" not in src_commit
+    assert "tl.rsqrt(tl.sum(x_1d * x_1d, 0) / 512.0 + EPS)" in src_commit
+
+    # 2. Verify PreparedContext.__init__ records the stacked persistent self.kv_norm_weights tensor.
+    recorded: list[torch.Tensor] = []
+    monkeypatch.setattr(dspark, "record_numeric_tensor", lambda t: recorded.append(t))
+    monkeypatch.setattr(dspark, "persistent_copy", lambda t: t.clone())
+
+    class _FakeProj:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def functional(self, **_kw):
+            return self
+
+    class _FakeNorm:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def functional(self):
+            return self
+
+    monkeypatch.setattr(dspark, "QuantizedProjection", _FakeProj)
+    monkeypatch.setattr(dspark, "PreparedRMSNorm", _FakeNorm)
+    monkeypatch.setattr(dspark, "Rotary", lambda *_a, **_kw: SimpleNamespace(frequencies={False: torch.zeros(32)}))
+
+    kv_norms = [torch.ones((512,), dtype=torch.bfloat16) for _ in range(3)]
+    weights = SimpleNamespace(
+        config=SimpleNamespace(text={"hidden_size": 64, "rms_norm_eps": 1e-6}),
+        shard=SimpleNamespace(world_size=1),
+        draft=SimpleNamespace(
+            main_projection=torch.zeros((64, 192), dtype=torch.bfloat16),
+            context_kv=torch.zeros((1536, 64), dtype=torch.bfloat16),
+            main_norm=torch.ones((64,), dtype=torch.bfloat16),
+            layers=tuple(SimpleNamespace(attention={"kv_norm": w}) for w in kv_norms),
+        ),
+    )
+    aux = SimpleNamespace(shape=(4, 192), device=torch.device("cpu"), is_cuda=True)
+    metadata = SimpleNamespace(starts=torch.zeros(1, dtype=torch.int64), positions=torch.zeros(4, dtype=torch.int64))
+    pool = SimpleNamespace(window=lambda idx, draft=True: torch.zeros((2, 128, 528), dtype=torch.uint8))
+
+    ctx = dspark.PreparedContext(weights, aux, metadata, pool, session=None, name="ctx.test", workspace=None)
+    assert ctx.fused_commit is True
+    assert ctx.kv_norm_weights is not None
+    assert any(t is ctx.kv_norm_weights for t in recorded)
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"output": torch.zeros((4, 8), dtype=torch.bfloat16)},
+        {"skip_zero_scatter": True},
+        {"skip_w1_csf_decode": True},
+        {"scale_storage": []},
+        {"pre_phase2_stream": 1},
+        {"pre_phase2_event_slot": 1},
+        {"return_scale_storage": True},
+    ],
+)
+def test_moe_bound_mode_rejects_functional_only_kwargs(monkeypatch, bad_kwargs):
+    """Bound-mode PreparedRoutedExperts fails fast on any functional-only kwarg."""
+    from hyperflare_recipes.components import moe
+
+    ran = []
+    monkeypatch.setattr(moe.fused_moe, "run", lambda *, binding: ran.append(binding))
+
+    op = moe.PreparedRoutedExperts.__new__(moe.PreparedRoutedExperts)
+    op.output = torch.zeros((4, 8), dtype=torch.bfloat16)
+    op.binding = "bound_handle"
+
+    with pytest.raises(ValueError, match="bound PreparedRoutedExperts does not accept functional-only kwargs"):
+        op(**bad_kwargs)
+    assert ran == []
+
+    # Plain bound call still executes fused_moe.run and returns self.output.
+    assert op() is op.output
+    assert ran == ["bound_handle"]
+
+
+def test_shared_column_reads_close_after_close_local_raises_runtime_error():
+    """SharedColumnReads.close() raises RuntimeError after close_local() to avoid barrier skips."""
+    from hyperflare_recipes.components.weights import SharedColumnReads
+
+    closed_handles = []
+    freed_ptrs = []
+    exchanges = []
+
+    class _FakePeerStorage:
+        def cudaIpcCloseMemHandle(self, handle):
+            closed_handles.append(handle)
+
+        def cudaFree(self, ptr):
+            freed_ptrs.append(ptr)
+
+    def _make_shared():
+        obj = SharedColumnReads.__new__(SharedColumnReads)
+        obj.rank = 0
+        obj.world = 2
+        obj.peer_storage = _FakePeerStorage()
+        obj.pointer = 0x1000
+        obj.bases = [0x1000, 0x2000]
+        obj._closed_locally = False
+        obj.exchange = lambda: exchanges.append("barrier")
+        return obj
+
+    # Terminal close_local() releases without barriers, is idempotent, and forbids subsequent close().
+    s_local = _make_shared()
+    s_local.close_local()
+    s_local.close_local()
+    assert exchanges == []
+    assert closed_handles == [0x2000]
+    assert freed_ptrs == [0x1000]
+    with pytest.raises(RuntimeError, match="cannot be called after close_local"):
+        s_local.close()
+
+    # Collective close() runs both barriers, releases resources, and remains idempotent on repeat close().
+    closed_handles.clear()
+    freed_ptrs.clear()
+    exchanges.clear()
+    s_coll = _make_shared()
+    s_coll.close()
+    s_coll.close()
+    assert exchanges == ["barrier", "barrier"]
+    assert closed_handles == [0x2000]
+    assert freed_ptrs == [0x1000]
+
 

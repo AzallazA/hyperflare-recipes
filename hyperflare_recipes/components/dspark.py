@@ -256,15 +256,17 @@ def _draft_kv_commit_3l_kernel(
         tl.where(layer == 1, Cache1 + page * CACHE_STRIDE1 + off, Cache2 + page * CACHE_STRIDE2 + off),
     )
 
+    kv_base = KV + row * KV_STRIDE + layer.to(tl.int64) * 512
+    w_base = Weights + layer.to(tl.int64) * 512
+    col_1d = tl.arange(0, 512)
+    x_1d = tl.load(kv_base + col_1d).to(tl.float32)
+    w_1d = tl.load(w_base + col_1d).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(x_1d * x_1d, 0) / 512.0 + EPS)
+    v = tl.reshape((x_1d * inv * w_1d).to(tl.bfloat16).to(tl.float32), (16, 32))
+
     g = tl.arange(0, 16)[:, None]
     lane = tl.arange(0, 32)[None, :]
     cols = g * 32 + lane
-    kv_base = KV + row * KV_STRIDE + layer.to(tl.int64) * 512
-    w_base = Weights + layer.to(tl.int64) * 512
-    x = tl.load(kv_base + cols).to(tl.float32)
-    w = tl.load(w_base + cols).to(tl.float32)
-    inv = tl.extra.cuda.libdevice.rsqrt(tl.sum(x * x) / 512.0 + EPS)
-    v = (x * inv * w).to(tl.bfloat16).to(tl.float32)
 
     g_amax = tl.max(tl.abs(v), axis=1)
     raw_scale = tl.maximum(g_amax, 1e-4) * (1.0 / 448.0)
@@ -587,6 +589,7 @@ class PreparedContext:
             for weight in norm_weights:
                 record_numeric_tensor(weight)
             self.kv_norm_weights = persistent_copy(torch.stack(norm_weights, dim=0).contiguous())
+            record_numeric_tensor(self.kv_norm_weights)
             self.draft_windows = tuple(pool.window(index, draft=True) for index in range(3))
         else:
             if self.fused_stage_norm_rope:

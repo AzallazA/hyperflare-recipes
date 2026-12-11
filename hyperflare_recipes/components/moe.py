@@ -141,40 +141,6 @@ def record_routed_expert_tensors(experts) -> None:
                 record_numeric_tensor(plane.storage)
 
 
-def release_unused_csf_scale_templates(experts) -> None:
-    """Release expanded CSF scale scratch for layers whose b12x MoE execution was skipped."""
-    impl = getattr(experts, "_impl", experts)
-    if impl is None or getattr(impl, "nvfp4_csf", None) is None:
-        return
-    from copy import copy
-    from b12x.moe.fused_moe import release_weight_views, scale_templates
-
-    release_weight_views(impl)
-    if impl.w1_blockscale.is_meta:
-        return
-    metadata = scale_templates(impl)
-    object.__setattr__(impl, "_csf_scale_templates", metadata)
-    planes = tuple(layout.placeholder() for layout in metadata.planes)
-    object.__setattr__(impl, "w1_blockscale", planes[0])
-    object.__setattr__(impl, "w2_blockscale", planes[1])
-    if impl.representation is not None:
-        payload = copy(impl.representation.value)
-        for name, index, offset, layout in metadata.aliases:
-            object.__setattr__(
-                payload,
-                name,
-                planes[index]
-                .view(layout.dtype)
-                .as_strided(layout.shape, layout.stride, offset // layout.dtype.itemsize),
-            )
-        object.__setattr__(impl, "representation", replace(impl.representation, value=payload))
-    object.__setattr__(
-        impl,
-        "nvfp4_csf",
-        replace(impl.nvfp4_csf, active=metadata.active.placeholder()),
-    )
-
-
 def _prepare_scale_expansion(state, *, ids, experts, workspace):
     call = moe_fixtures.scale_expansion_call(state, ids=torch.zeros_like(ids), experts=experts)
     return replace(call, owners=prime_owners(workspace, *call.owners))
@@ -862,7 +828,21 @@ class PreparedRoutedExperts:
 
                 result = WeightedGroupSource(output, weights, ids, self.num_experts)
             return (result, call_scale_storage or call_scale_inputs) if return_scale_storage else result
+        if (
+            output is not None
+            or skip_zero_scatter
+            or skip_w1_csf_decode
+            or scale_storage is not None
+            or pre_phase2_stream != 0
+            or pre_phase2_event_slot != 0
+            or return_scale_storage
+        ):
+            raise ValueError(
+                "bound PreparedRoutedExperts does not accept functional-only kwargs "
+                "(output, skip_zero_scatter, skip_w1_csf_decode, scale_storage, "
+                "pre_phase2_stream, pre_phase2_event_slot, return_scale_storage)"
+            )
         fused_moe.run(binding=self.binding)
-        return (self.output, None) if return_scale_storage else self.output
+        return self.output
 
 

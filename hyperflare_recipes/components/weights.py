@@ -195,6 +195,7 @@ class SharedColumnReads:
         self.group, self.peer_storage, self.device = group, peer_storage, torch.device(device)
         self.rank, self.world = dist.get_rank(group), dist.get_world_size(group)
         self.capacity = capacity
+        self._closed_locally = False
         self.pointer = peer_storage.cudaMalloc(capacity)
         opened: list[int] = []
         try:
@@ -275,8 +276,7 @@ class SharedColumnReads:
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
 
-    def close_local(self):
-        """Release peer IPC handles and local staging allocation without a collective barrier (idempotent)."""
+    def _release_local(self):
         bases, self.bases = self.bases, []
         pointer, self.pointer = self.pointer, None
         for rank, base in enumerate(bases):
@@ -288,7 +288,19 @@ class SharedColumnReads:
         if pointer is not None:
             self.peer_storage.cudaFree(pointer)
 
+    def close_local(self):
+        """Terminal, non-collective teardown: release peer IPC handles and local staging without a barrier (idempotent).
+
+        Once ``close_local()`` has been called on a rank, collective ``close()`` must not be called on
+        this instance (calling ``close()`` afterward raises ``RuntimeError`` to prevent asymmetric
+        barrier skips across ranks).
+        """
+        self._closed_locally = True
+        self._release_local()
+
     def close(self):
+        if getattr(self, "_closed_locally", False):
+            raise RuntimeError("SharedColumnReads.close() cannot be called after close_local()")
         if self.pointer is None and not self.bases:
             return
         self.exchange()
@@ -297,7 +309,7 @@ class SharedColumnReads:
             if rank != self.rank and base is not None:
                 self.peer_storage.cudaIpcCloseMemHandle(base)
         self.exchange()
-        self.close_local()
+        self._release_local()
 
 
 def _record_nvfp4_linear_provenance(values, prefix, *, r0, r1, c0, c1):
