@@ -10502,6 +10502,7 @@ class PreparedDecoder:
     mma_pad_layouts = ()
     _mma_pads = None
     commits_hidden = True
+    returns_context_angles = True
     _compact_logits_requested = False
     compact_logits = False
 

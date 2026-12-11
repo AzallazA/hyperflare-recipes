@@ -429,6 +429,7 @@ class DecodeFusionPolicy:
 
     # Sampling, draft-head activation, & verification kernel tuning.
     vocab_fused_summary: bool = False
+    deferred_vocab_norm: bool = False
     markov_batched_opt: int = 3
     draft_head_auto_act: bool = False
     draft_head_act_scale: float = 1.0
@@ -736,6 +737,7 @@ class DeepSeek41TP3Policy:
                 context_side_stream=use_dspark_markov,
                 defer_aux_mhc=True,
                 vocab_fused_summary=use_vp,
+                deferred_vocab_norm=use_vp,
                 markov_batched_opt=3,
                 draft_head_auto_act=True,
                 verify_score_block=2048,
@@ -850,6 +852,7 @@ class DeepSeek41TP3Policy:
                 context_side_stream=use_dspark_markov,
                 defer_aux_mhc=True,
                 vocab_fused_summary=use_vp,
+                deferred_vocab_norm=use_vp,
                 markov_batched_opt=3,
                 draft_head_auto_act=True,
                 verify_score_block=2048,
@@ -974,6 +977,7 @@ class DeepSeek41TP3Policy:
                 context_side_stream=use_dspark_markov,
                 defer_aux_mhc=True,
                 vocab_fused_summary=use_vp,
+                deferred_vocab_norm=use_vp,
                 markov_batched_opt=3,
                 draft_head_auto_act=True,
                 verify_score_block=2048,
@@ -1054,6 +1058,7 @@ class DeepSeek41TP3Policy:
                 context_side_stream=use_dspark_markov,
                 defer_aux_mhc=True,
                 vocab_fused_summary=use_vp,
+                deferred_vocab_norm=use_vp,
                 markov_batched_opt=3,
                 draft_head_auto_act=True,
                 verify_score_block=2048,
