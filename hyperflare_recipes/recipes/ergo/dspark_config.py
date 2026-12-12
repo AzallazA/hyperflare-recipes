@@ -16,6 +16,12 @@ PAGE_TOKENS = 128
 DRAFT_DIRECTORY = "dspark"
 DSPARK_REPOSITORY = "Amazon-FMR/Ergo-dspark"
 DSPARK_REVISION = "dd6ea892381880c614a3b6167efb37ebd6dc781f"
+DSPARK_ALLOW_PATTERNS = (
+    "config.json",
+    "model.safetensors",
+    "model.safetensors.index.json",
+    "model-*.safetensors",
+)
 DSPARK_WEIGHT_BYTES = 6_476_228_114
 
 

@@ -30,6 +30,7 @@ from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from .kda import KDAScratch, PreparedGlmKDA
 from .mla import MLAScratch, PreparedGlmMLA
 from .moe import MoeScratch, PreparedGlmMoe
+from .steering import LayerSteering, steer_attention
 from .weights import MoEWeights
 
 
@@ -139,7 +140,8 @@ class PreparedGlmLayer:
                  replicated_attention=None, runtime_weights=False, full_attention_input=None,
                  rank_index=None, segment_eye=None, kda_segment_pool=None, kda_local_conv=None,
                  row_shard_buffers=None, contiguous_shards=False, mlp_quarters=False, gathered_mlp=None,
-                 num_valid_tokens=None, next_row_shard_attention=None):
+                 num_valid_tokens=None, next_row_shard_attention=None,
+                 steering: LayerSteering | None = None):
         if module.block_type not in ("linear_attention", "indexed_attention"):
             raise ValueError("prepared GLM layer requires canonical KDA or sparse MLA attention")
         self.module, self.scratch, self.output = module, scratch, output
@@ -149,6 +151,7 @@ class PreparedGlmLayer:
         self.row_shard_kda = False
         self.contiguous_shards = bool(contiguous_shards)
         self.mlp_quarters = bool(mlp_quarters)
+        self.steering = steering
         attention_mhc = _install_mhc(module.attn_hc, module.input_layernorm, residual_weights,
                                      "hc_attn", "input_layernorm")
         mlp_mhc = _install_mhc(module.ffn_hc, module.post_attention_layernorm, residual_weights,
@@ -573,9 +576,30 @@ class PreparedGlmLayer:
         self.scratch = self.output = None
         return self
 
+    def _apply_attention_steering(
+        self,
+        attention: torch.Tensor,
+        token_scale: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if self.steering is None:
+            return attention
+        if token_scale is None:
+            raise ValueError("steering-enabled GLM layer requires per-token scale metadata")
+        return steer_attention(attention, self.steering, token_scale)
+
+    def _split_quarter_scales(
+        self,
+        scale_a: torch.Tensor | None,
+        scale_b: torch.Tensor | None,
+        quarter_tokens: int,
+    ) -> tuple[torch.Tensor | None, ...]:
+        if scale_a is None or scale_b is None:
+            return (None, None, None, None)
+        return (*scale_a.split(quarter_tokens, dim=0), *scale_b.split(quarter_tokens, dim=0))
+
     def __call__(self, source, metadata, carry=None, *, records=None, pos_sh=None, attn_weights=None,
                  weight_gather=None, layer_index=None, next_layer_index=None, channel_token=None,
-                 num_valid_tokens=None):
+                 num_valid_tokens=None, token_scale=None):
         if self.has_carry:
             if carry is None:
                 raise ValueError("GLM post/pre layer requires runtime residual and mixing carry")
@@ -642,6 +666,7 @@ class PreparedGlmLayer:
             else:
                 attended = self.attention(attention_input, metadata, records=records)
             attention = self._sync_reduce(self.attention_reduce, attended, channel_token)
+        attention = self._apply_attention_steering(attention, token_scale)
         mlp_residual, mlp_post, mlp_comb, mlp_input = self.mlp_hc(
             attention, attention_residual, attention_post, attention_comb)
         if self.mlp_gather is not None:
@@ -672,7 +697,7 @@ class PreparedGlmLayer:
     def forward_pipelined(self, incoming, metadata, *, meta_a=None, meta_b=None,
                           pos_a=None, pos_b=None, pending_mlp_b=None, records=None,
                           attn_weights=None, weight_gather=None, next_layer_index=None,
-                          pending_cur_o=None, channel_token=None):
+                          pending_cur_o=None, channel_token=None, scale_a=None, scale_b=None):
         """Execute one layer over row-sharded microbatches with a single ordered DMA channel."""
         if channel_token is None:
             channel_token = torch.empty(1, dtype=torch.int32, device=incoming[0].device)
@@ -680,12 +705,14 @@ class PreparedGlmLayer:
             return self._forward_pipelined_row_shard_kda(
                 incoming, metadata, pending_mlp_b=pending_mlp_b,
                 attn_weights=attn_weights, weight_gather=weight_gather, next_layer_index=next_layer_index,
-                pending_cur_o=pending_cur_o, channel_token=channel_token)
+                pending_cur_o=pending_cur_o, channel_token=channel_token,
+                scale_a=scale_a, scale_b=scale_b)
         if self.row_shard_mla:
             return self._forward_pipelined_row_shard_mla(
                 incoming, metadata, pos_a=pos_a, pos_b=pos_b, pending_mlp_b=pending_mlp_b,
                 attn_weights=attn_weights, weight_gather=weight_gather, next_layer_index=next_layer_index,
-                pending_cur_o=pending_cur_o, channel_token=channel_token)
+                pending_cur_o=pending_cur_o, channel_token=channel_token,
+                scale_a=scale_a, scale_b=scale_b)
         if self.has_carry:
             mlp_a, prev_res_a, prev_post_a, prev_comb_a, prev_res_b, prev_post_b, prev_comb_b = incoming
             res_a, post_a, comb_a, norm_a_sh = self.attention_hc(mlp_a, prev_res_a, prev_post_a, prev_comb_a)
@@ -728,10 +755,12 @@ class PreparedGlmLayer:
             att_a = self.cr_attention_reduce_a.finish(p_rs_a, out_b)
 
         p_rs_b = self.cr_attention_reduce_b.start(out_b, channel_token, dependencies=(att_a,))
+        att_a = self._apply_attention_steering(att_a, scale_a)
         mres_a, mpost_a, mcomb_a, ffn_a_sh = self.mlp_hc(att_a, res_a, post_a, comb_a)
         att_b = self.cr_attention_reduce_b.finish(p_rs_b, ffn_a_sh)
 
         p_ffn_a = self.cr_mlp_gather_a.start(ffn_a_sh, channel_token, dependencies=(att_b,))
+        att_b = self._apply_attention_steering(att_b, scale_b)
         mres_b, mpost_b, mcomb_b, ffn_b_sh = self.mlp_hc(att_b, res_b, post_b, comb_b)
         ffn_a = self.cr_mlp_gather_a.finish(p_ffn_a, ffn_b_sh)
 
@@ -742,7 +771,8 @@ class PreparedGlmLayer:
 
     def _forward_pipelined_row_shard_kda(self, incoming, metadata, *, pending_mlp_b,
                                          attn_weights=None, weight_gather=None, next_layer_index=None,
-                                         pending_cur_o=None, channel_token=None):
+                                         pending_cur_o=None, channel_token=None,
+                                         scale_a=None, scale_b=None):
         zero_copy = self.attention.zero_copy_segment
         half = self.shard_tokens
         device = incoming[0].device
@@ -864,10 +894,12 @@ class PreparedGlmLayer:
             ffns = tuple(torch.empty_strided(g_shape, g_stride, dtype=g_dtype, device=device) for _ in range(4))
             ffn_shs, mlp_carries = [], []
             first_deps = [scan_full, *p_w2a.buffers, *p_w2a.o_buffers] if p_w2a is not None else [scan_full]
+            q_scales = self._split_quarter_scales(scale_a, scale_b, q)
             for idx in range(4):
                 att_i = self.attention.output_shard(recs[idx], zs[idx], lives[idx], weights=attn_weights)
                 if idx == 3:
                     self.attention.commit_state(s4, conv_all, metadata)
+                att_i = self._apply_attention_steering(att_i, q_scales[idx])
                 mr, mp, mk, ffn_sh = self.mlp_hc(att_i, *q_carries[idx])
                 mlp_carries.append((mr, mp, mk))
                 ffn_shs.append(ffn_sh)
@@ -881,11 +913,13 @@ class PreparedGlmLayer:
             )
         else:
             att_a = self.attention.output_shard(rec_a, z_a, live_a, weights=attn_weights)
+            att_a = self._apply_attention_steering(att_a, scale_a)
             mres_a, mpost_a, mcomb_a, ffn_a_sh = self.mlp_hc(att_a, res_a, post_a, comb_a)
             ffn_deps = (scan_full, *p_w2a.buffers, *p_w2a.o_buffers) if p_w2a is not None else (scan_full,)
             p_ffn_a = self.cr_mlp_gather_a.start(ffn_a_sh, channel_token, dependencies=ffn_deps)
             att_b = self.attention.output_shard(rec_b, z_b, live_b, weights=attn_weights)
             self.attention.commit_state(s4, conv_all, metadata)
+            att_b = self._apply_attention_steering(att_b, scale_b)
             mres_b, mpost_b, mcomb_b, ffn_b_sh = self.mlp_hc(att_b, res_b, post_b, comb_b)
             ffn_a = self.cr_mlp_gather_a.finish(p_ffn_a, ffn_b_sh)
             out, pend_b, pending_next_w = self._finish_pipelined_ffn(
@@ -895,7 +929,8 @@ class PreparedGlmLayer:
 
     def _forward_pipelined_row_shard_mla(self, incoming, metadata, *, pos_a, pos_b, pending_mlp_b,
                                          attn_weights=None, weight_gather=None, next_layer_index=None,
-                                         pending_cur_o=None, channel_token=None):
+                                         pending_cur_o=None, channel_token=None,
+                                         scale_a=None, scale_b=None):
         if self.mlp_quarters:
             if self.has_carry:
                 mlp_0, mlp_1, mlp_2, c0, c1, c2, c3 = incoming
@@ -985,24 +1020,29 @@ class PreparedGlmLayer:
             device = absorbed_a.device
             g_shape, g_stride, g_dtype = self._op_layout(self.mlp_gather_q[0])
             ffns = tuple(torch.empty_strided(g_shape, g_stride, dtype=g_dtype, device=device) for _ in range(4))
+            q_scales = self._split_quarter_scales(scale_a, scale_b, q)
             att_a = self.attention.attend_prepared_shard(absorbed_a, phys_a, sel_a, pos_a, slab, weights=attn_weights)
             att_0, att_1 = att_a.split(q, dim=0)
             first_deps = ([phys_b, absorbed_b, *p_w2a.buffers, *p_w2a.o_buffers]
                           if p_w2a is not None else [phys_b, absorbed_b])
+            att_0 = self._apply_attention_steering(att_0, q_scales[0])
             mr0, mp0, mk0, ffn_0_sh = self.mlp_hc(att_0, *q_carries[0])
             dma_gather_enqueue(ffn_0_sh, ffns[0], channel_token, [*first_deps, ffn_0_sh], 0, -1,
                                self.mlp_gather_q[0].handle, self.stream_handle,
                                self._ev_handoff.handle, self._ev_gather_q[0].handle, 0)
+            att_1 = self._apply_attention_steering(att_1, q_scales[1])
             mr1, mp1, mk1, ffn_1_sh = self.mlp_hc(att_1, *q_carries[1])
             dma_gather_enqueue(ffn_1_sh, ffns[1], channel_token, [ffns[0], ffn_1_sh], 0, -1,
                                self.mlp_gather_q[1].handle, self.stream_handle,
                                self._ev_handoff.handle, self._ev_gather_q[1].handle, 0)
             att_b = self.attention.attend_prepared_shard(absorbed_b, phys_b, sel_b, pos_b, slab, weights=attn_weights)
             att_2, att_3 = att_b.split(q, dim=0)
+            att_2 = self._apply_attention_steering(att_2, q_scales[2])
             mr2, mp2, mk2, ffn_2_sh = self.mlp_hc(att_2, *q_carries[2])
             dma_gather_enqueue(ffn_2_sh, ffns[2], channel_token, [ffns[1], ffn_2_sh], 0, -1,
                                self.mlp_gather_q[2].handle, self.stream_handle,
                                self._ev_handoff.handle, self._ev_gather_q[2].handle, 0)
+            att_3 = self._apply_attention_steering(att_3, q_scales[3])
             mr3, mp3, mk3, ffn_3_sh = self.mlp_hc(att_3, *q_carries[3])
             dma_gather_enqueue(ffn_3_sh, ffns[3], channel_token, [ffns[2], ffn_3_sh], 0, -1,
                                self.mlp_gather_q[3].handle, self.stream_handle,
@@ -1014,10 +1054,12 @@ class PreparedGlmLayer:
             )
         else:
             att_a = self.attention.attend_prepared_shard(absorbed_a, phys_a, sel_a, pos_a, slab, weights=attn_weights)
+            att_a = self._apply_attention_steering(att_a, scale_a)
             mres_a, mpost_a, mcomb_a, ffn_a_sh = self.mlp_hc(att_a, res_a, post_a, comb_a)
             ffn_deps = (ffn_a_sh, absorbed_b, *p_w2a.buffers, *p_w2a.o_buffers) if p_w2a is not None else (ffn_a_sh, absorbed_b)
             p_ffn_a = self.cr_mlp_gather_a.start(ffn_a_sh, channel_token, dependencies=ffn_deps)
             att_b = self.attention.attend_prepared_shard(absorbed_b, phys_b, sel_b, pos_b, slab, weights=attn_weights)
+            att_b = self._apply_attention_steering(att_b, scale_b)
             mres_b, mpost_b, mcomb_b, ffn_b_sh = self.mlp_hc(att_b, res_b, post_b, comb_b)
             ffn_a = self.cr_mlp_gather_a.finish(p_ffn_a, ffn_b_sh)
             out, pend_b, pending_next_w = self._finish_pipelined_ffn(

@@ -12,6 +12,7 @@ from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
 from hyperflare_recipes.components.recurrent import DeltaMetadata, DeltaState
+from hyperflare_recipes.components.steering import gather_token_steering_scale
 from hyperflare_recipes.components.speculation import (
     DRAFT_RNG_DOMAIN, PreparedSpeculativeCommit, PreparedSpeculativeDistributions,
     PreparedStochasticVerification, SpeculativeRngState,
@@ -226,9 +227,15 @@ class PreparedRound:
             self.sampling_layouts["proposal"] = PreparedDraftDistribution.scratch_layout(b, 1, o.requests.vocab_size)
         self.sampling_scratch = self._sampling_scratch(device)
         self.convolution_regions = o.convolution
-        self.metadata = DecoderMetadata.allocate(b * w, b, blocks, device)
-        self.metadata = DecoderMetadata(self.metadata.token_ids, torch.arange(b * w, device=device),
-            DeltaMetadata.allocate(b, device, verification_columns=8), self.metadata.indexed)
+        has_steering = o.inputs.steering_scales is not None
+        self.metadata = DecoderMetadata.allocate(b * w, b, blocks, device, steering=has_steering)
+        self.metadata = DecoderMetadata(
+            self.metadata.token_ids,
+            torch.arange(b * w, device=device),
+            DeltaMetadata.allocate(b, device, verification_columns=8),
+            self.metadata.indexed,
+            steering_scale=self.metadata.steering_scale,
+        )
         self.validator = PreparedBatch(o.inputs, o.requests, DecoderMetadata.allocate(b, b, blocks, device),
             mode="decode", shard=o.weights.shard, pages=o.pool.memory_capacity[1:], shards=o.shards)
         validation = torch.empty((1, max(8, 2 * o.requests.capacity)), dtype=torch.bfloat16, device=device)
@@ -320,8 +327,16 @@ class PreparedRound:
     def target_metadata(self, slots, limits, active, before, candidates):
         o, b, w = self.owner, self.batch, self.width
         device = slots.device
-        m = DecoderMetadata.allocate(b * w, b, o.inputs.page_tables.shape[1], device,
-                                     samples=b * w, verification_columns=8)
+        has_steering = o.inputs.steering_scales is not None
+        m = DecoderMetadata.allocate(
+            b * w,
+            b,
+            o.inputs.page_tables.shape[1],
+            device,
+            samples=b * w,
+            verification_columns=8,
+            steering=has_steering,
+        )
         g, index = m.recurrent, m.indexed
         lengths = torch.where(active, limits, 0)
         ends = lengths.cumsum(0)
@@ -350,6 +365,10 @@ class PreparedRound:
         m.token_ids.copy_(torch.where(live, candidates.reshape(-1)[source], 0))
         columns = torch.arange(w, device=device)
         m.sample_indices.copy_((starts[:, None] + columns).clamp(0, b * w - 1).reshape(-1))
+        if has_steering:
+            m.steering_scale.copy_(
+                gather_token_steering_scale(o.inputs.steering_scales[:b], row, valid_mask=live)
+            )
         return m
 
     def commit_state(self, slots, counts, records, metadata, hidden):

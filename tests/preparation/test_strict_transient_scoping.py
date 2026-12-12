@@ -18,21 +18,8 @@ RECIPES_ROOT = Path(__file__).resolve().parents[2] / "hyperflare_recipes" / "rec
 # - DeepSeek V4.1 retains at most three narrow scopes wrapping third-party
 #   deepinfer parameter loading (load_ordinary, ReferenceExpertPreparation.load)
 #   and DeepGEMM stream seeding.
-# - The nine PreparedPagedAttention recipes retain one narrow scope each around
-#   session.tune() until b12x/attention/paged routes plan_paged_attention_scratch,
-#   prepare_graph_replay_state, and materialize_paged_resources out of active
-#   transient pools and that change lands on FlashInfer main.
 _ALLOWED_RECIPE_ALLOW_PINNED_CAPS = {
     "deepseek41/bootstrap.py": 3,
-    "ergo/bootstrap.py": 1,
-    "gemma4/bootstrap.py": 1,
-    "inkling2/bootstrap.py": 1,
-    "kimi3/bootstrap.py": 1,
-    "mimo_v2/bootstrap.py": 1,
-    "minimax_m3/bootstrap.py": 1,
-    "muse_spark/bootstrap.py": 1,
-    "nemotron_h/bootstrap.py": 1,
-    "qwen38_dense/bootstrap.py": 1,
 }
 
 
@@ -973,3 +960,128 @@ finally:
     storage.close()
 """
     subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="explicit CUDA assignment required",
+)
+def test_prepared_paged_attention_session_tune_exits_strict_transient_cleanly():
+    """PreparedPagedAttention (BF16 direct and FP8 page_size=128 functional/autotuned, plus TMA on SM120/SM121) exits strict transient()."""
+    import subprocess
+    import sys
+
+    script = """
+import torch
+from ignition.preparation.core_storage import CoreStorage
+from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tuning import RecordedPreparationSession
+from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
+
+device = torch.device("cuda", 0)
+storage = CoreStorage(device=0)
+try:
+    with storage:
+        # Direct (non-functional) BF16 paged attention across decode, extend, and verify.
+        num_pages, page_size, q_heads, kv_heads, head_dim = 8, 64, 8, 2, 128
+        max_batch, max_pages = 2, 4
+        k_cache = torch.zeros((num_pages, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+        v_cache = torch.zeros((num_pages, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+        pages = torch.arange(max_batch * max_pages, dtype=torch.int32, device=device).view(max_batch, max_pages)
+        lengths = torch.full((max_batch,), page_size, dtype=torch.int32, device=device)
+        arena = ScratchArena(device)
+        session = RecordedPreparationSession(
+            device=device,
+            checkpoint="strict-paged-bf16",
+            workload_schema="strict-paged-bf16",
+            numerical_policy="default",
+            autotune_effort="off",
+            benchmark_storage=storage,
+        )
+        session.register_scratch(arena)
+        with session:
+            ops = []
+            for mode, total_q, width in (("decode", max_batch, 1), ("extend", 8, 1), ("verify", 4, 2)):
+                q = torch.zeros((total_q, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+                out = torch.zeros_like(q)
+                if mode == "decode":
+                    cu = torch.arange(max_batch + 1, dtype=torch.int32, device=device)
+                elif mode == "verify":
+                    cu = torch.arange(max_batch + 1, dtype=torch.int32, device=device) * width
+                else:
+                    cu = torch.tensor([0, 1, total_q], dtype=torch.int32, device=device)
+                op = PreparedPagedAttention(
+                    q, k_cache, v_cache, pages, lengths, cu, out,
+                    mode=mode, width=width, session=session, workspace=arena, name=f"strict.bf16.{mode}",
+                )
+                ops.append(op)
+            with storage.transient():
+                session.tune(show_progress=False)
+        assert len(ops) == 3
+
+        # Functional FP8 page_size=128 multi-page + autotune_effort="default" + release_preparation()
+        # (plus SM120/SM121-only head_dim=256 TMA extend).
+        run_tma = torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
+        fp8_pages, fp8_page_size, fp8_max_pages = 16, 128, 8
+        fp8_k = torch.zeros((fp8_pages, fp8_page_size, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
+        fp8_v = torch.zeros((fp8_pages, fp8_page_size, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
+        k_descale = torch.ones((1,), dtype=torch.float32, device=device)
+        v_descale = torch.ones((1,), dtype=torch.float32, device=device)
+        fp8_table = torch.arange(max_batch * fp8_max_pages, dtype=torch.int32, device=device).view(
+            max_batch, fp8_max_pages
+        )
+        fp8_lengths = torch.full((max_batch,), fp8_page_size * 4, dtype=torch.int32, device=device)
+        if run_tma:
+            tma_k = torch.zeros((4, fp8_page_size, kv_heads, 256), dtype=torch.float8_e4m3fn, device=device)
+            tma_v = torch.zeros((4, fp8_page_size, kv_heads, 256), dtype=torch.float8_e4m3fn, device=device)
+            tma_table = torch.arange(4, dtype=torch.int32, device=device).view(1, 4)
+            tma_lengths = torch.tensor([fp8_page_size * 2], dtype=torch.int32, device=device)
+            tma_cu = torch.tensor([0, 128], dtype=torch.int32, device=device)
+            tma_q = torch.zeros((128, q_heads, 256), dtype=torch.bfloat16, device=device)
+            tma_out = torch.zeros_like(tma_q)
+
+        fp8_arena = ScratchArena(device)
+        fp8_session = RecordedPreparationSession(
+            device=device,
+            checkpoint="strict-paged-fp8",
+            workload_schema="strict-paged-fp8",
+            numerical_policy="default",
+            autotune_effort="default",
+            benchmark_storage=storage,
+        )
+        fp8_session.register_scratch(fp8_arena)
+        with fp8_session:
+            functional_ops = []
+            for mode, total_q, width in (("decode", max_batch, 1), ("extend", 16, 1), ("verify", 4, 2)):
+                q = torch.zeros((total_q, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+                out = torch.zeros_like(q)
+                if mode == "decode":
+                    cu = torch.arange(max_batch + 1, dtype=torch.int32, device=device)
+                elif mode == "verify":
+                    cu = torch.arange(max_batch + 1, dtype=torch.int32, device=device) * width
+                else:
+                    cu = torch.tensor([0, 4, total_q], dtype=torch.int32, device=device)
+                op = PreparedPagedAttention(
+                    q, fp8_k, fp8_v, fp8_table, fp8_lengths, cu, out,
+                    k_descale=k_descale, v_descale=v_descale,
+                    mode=mode, width=width, session=fp8_session, workspace=fp8_arena,
+                    name=f"strict.fp8.{mode}",
+                ).functional(session=fp8_session)
+                functional_ops.append(op)
+            if run_tma:
+                tma_op = PreparedPagedAttention(
+                    tma_q, tma_k, tma_v, tma_table, tma_lengths, tma_cu, tma_out,
+                    mode="extend", width=1, session=fp8_session, workspace=fp8_arena,
+                    name="strict.fp8.tma_extend",
+                ).functional(session=fp8_session)
+                assert tma_op.tma
+                functional_ops.append(tma_op)
+            with storage.transient():
+                fp8_session.tune(show_progress=False)
+        fp8_arena.release_preparation()
+        assert len(functional_ops) == (4 if run_tma else 3)
+        assert all(op.scratch_layout is not None for op in functional_ops)
+finally:
+    storage.close()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=180)

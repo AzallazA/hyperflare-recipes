@@ -8,6 +8,10 @@ from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components.inkling2_vec_residual import (
+    PreparedVecResidualMix,
+    supports_vec_residual_mix,
+)
 from hyperflare_recipes.components.sm103 import is_sm103
 from hyperflare_recipes.components.sm103_inkling2_seams_kernel import prepare as prepare_sm103_seams
 from ignition.preparation.examples import declaration_tensor
@@ -156,8 +160,12 @@ def _is_aligned_bf16_row_tensor(tensor: torch.Tensor, tokens: int, hidden: int, 
 
 
 class PreparedResidualMix:
+    _session = None
+    _vec_mix = None
+
     def __init__(self, source, queries, norms, *, sources, eps, session, name, addend=False, examples=None):
-        del name
+        self._session = session
+        self._name = name
         if not 1 <= sources <= 9 or not 1 <= len(norms) <= 3:
             raise ValueError("attention-residual mixtures require one to nine sources and one to three output streams")
         if queries.dtype != torch.float32 or queries.shape != (len(norms), source.shape[1]):
@@ -217,14 +225,34 @@ class PreparedResidualMix:
             )
             for index in range(self.streams)
         )
+        arguments = (source,) * 9 + (self.queries,) + mixtures + (mixtures[0],) * (3 - self.streams) + (source,)
+        self.compiled = prepare_triton(_mixture, arguments, (self.tokens, 1, 1), **self.options).compiled
+        self._vec_mix = None
+        self.fused_compiled = None
+        if (
+            self._session is not None
+            and supports_vec_residual_mix(self.tokens, self.hidden, self.sources, source.device)
+            and source.dtype == torch.bfloat16
+            and source.is_contiguous()
+            and source.data_ptr() % 16 == 0
+            and self.queries.device == source.device
+            and self.queries.is_contiguous()
+            and self.queries.data_ptr() % 16 == 0
+            and all(n.device == source.device for n in self.norms)
+        ):
+            self._vec_mix = PreparedVecResidualMix(
+                source, self.queries, self.norms, sources=self.sources, eps=self.eps,
+                addend=self.addend, session=self._session, name=self._name,
+                examples=self._examples,
+            )
+            self.triton_prepared = True
+            return
         outputs = tuple(
             declaration_tensor(
                 declarations, f"inkling.residual.output{index}", tuple(source.shape), torch.bfloat16, source.device
             )
             for index in range(self.streams)
         )
-        arguments = (source,) * 9 + (self.queries,) + mixtures + (mixtures[0],) * (3 - self.streams) + (source,)
-        self.compiled = prepare_triton(_mixture, arguments, (self.tokens, 1, 1), **self.options).compiled
         norm_args = self.norms + (self.norms[0],) * (3 - self.streams)
         out_args = outputs + (outputs[0],) * (3 - self.streams)
         fused_args = (source,) * 9 + (self.queries,) + norm_args + out_args + (source,)
@@ -280,15 +308,24 @@ class PreparedResidualMix:
             raise ValueError("attention-residual source count differs from the prepared layer")
         if (addend is not None) != self.addend:
             raise ValueError("attention-residual addend differs from the prepared layer")
-        outputs = tuple(
-            torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=sources[0].device)
-            for _ in range(self.streams)
-        )
         if self._can_use_sm103_cuda(sources, addend):
+            outputs = tuple(
+                torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=sources[0].device)
+                for _ in range(self.streams)
+            )
             self._sm103_ext.launch_residual_mix_pdl(
                 list(sources), self.queries, list(self.norms), list(outputs), addend, float(self.eps), False
             )
             return outputs
+        tracing = torch.compiler.is_compiling() or get_proxy_mode() is not None
+        if not tracing and not self.triton_prepared:
+            self._prepare_triton_kernels(sources[0])
+        if self._vec_mix is not None:
+            return self._vec_mix(sources, addend=addend)
+        outputs = tuple(
+            torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=sources[0].device)
+            for _ in range(self.streams)
+        )
         norm_args = self.norms + (self.norms[0],) * (3 - self.streams)
         out_args = outputs + (outputs[0],) * (3 - self.streams)
         arguments = (
@@ -301,11 +338,9 @@ class PreparedResidualMix:
         )
         fused_kernel = _mixture_norm_split if self.split_streams else _mixture_norm
         fused_grid = (self.tokens, self.streams, 1) if self.split_streams else (self.tokens, 1, 1)
-        if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        if tracing:
             launch_triton(fused_kernel, None, arguments, fused_grid, **self.options)
             return outputs
-        if not self.triton_prepared:
-            self._prepare_triton_kernels(sources[0])
         launch_triton(fused_kernel, self.fused_compiled, arguments, fused_grid, **self.options)
         return outputs
 

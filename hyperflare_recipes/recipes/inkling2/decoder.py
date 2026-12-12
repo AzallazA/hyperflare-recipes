@@ -103,16 +103,10 @@ class PreparedLayer(torch.nn.Module):
         local_tokens = tokens if rows is None else rows.shards.rows
         full_source = example("source", (tokens, text.hidden))
         local_source = full_source if rows is None else example("local_source", (local_tokens, text.hidden))
-        logits = example("router_logits", (local_tokens, text.experts), torch.float32)
-        self.router_dtype = weights.router.dtype
-        self.router_projection = UnquantizedProjection(example("router_source", local_source.shape, self.router_dtype),
-            weights.router, logits, session=session, name=name + ".router").functional(session=session)
-        local_routes = RouterScratch.allocate(local_tokens, device, experts=text.experts, top_k=text.experts_per_token)
+        local_routes = self._build_router(local_source, weights, text, metadata, tokens=local_tokens,
+            session=session, name=name, example=example, examples=examples)
         full_routes = (local_routes if rows is None
                        else RouterScratch.allocate(tokens, device, experts=text.experts, top_k=text.experts_per_token))
-        self.router = PreparedRouter(logits, local_routes, session=session, name=name + ".routing", score_func="sigmoid",
-            renormalize=True, routed_scaling_factor=text.route_scale, correction_bias=weights.correction,
-            num_valid_tokens=metadata.live_counts[:1]).functional(session=session)
         self.experts = self._build_experts(full_source, weights, full_routes, tokens=tokens, mode=mode,
             session=session, workspace=workspace, name=name, example=example)
         self.attention_convolution = PreparedCausalConvolution(weights.attention_convolution,
@@ -128,6 +122,19 @@ class PreparedLayer(torch.nn.Module):
         self.mlp_mix = PreparedResidualMix(local_source, weights.mlp_query, (weights.mlp_norm,),
             sources=blocks + (2 if layer % text.residual_block == 0 else 1), eps=text.eps,
             session=session, name=name + ".mlp_input", addend=layer % text.residual_block != 0, examples=examples)
+
+    def _build_router(self, source, weights, text, metadata, *, tokens, session, name, example, examples=None):
+        del examples
+        device = weights.router.device
+        logits = example("router_logits", (tokens, text.experts), torch.float32)
+        self.router_dtype = weights.router.dtype
+        self.router_projection = UnquantizedProjection(example("router_source", source.shape, self.router_dtype),
+            weights.router, logits, session=session, name=name + ".router").functional(session=session)
+        routes = RouterScratch.allocate(tokens, device, experts=text.experts, top_k=text.experts_per_token)
+        self.router = PreparedRouter(logits, routes, session=session, name=name + ".routing", score_func="sigmoid",
+            renormalize=True, routed_scaling_factor=text.route_scale, correction_bias=weights.correction,
+            num_valid_tokens=metadata.live_counts[:1]).functional(session=session)
+        return routes
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
         del tokens
@@ -152,10 +159,16 @@ class PreparedLayer(torch.nn.Module):
             return conv.forward_and_commit(raw, metadata, addend0=addend0, addend1=addend1), None
         return conv(raw, metadata, addend0=addend0, addend1=addend1)
 
+    def _route(self, mlp_input, metadata):
+        return self.router(
+            self.router_projection(mlp_input.to(self.router_dtype)),
+            num_valid_tokens=metadata.live_counts[:1],
+        )
+
     def _finish_mlp_layer(self, state, mlp_input, attention, attention_raw, attention_previous,
                           attention_values, metadata, *, fused_decode, verify_batch):
         t, m = self.text, metadata
-        routes = self.router(self.router_projection(mlp_input.to(self.router_dtype)), num_valid_tokens=m.live_counts[:1])
+        routes = self._route(mlp_input, m)
         expert_partial = self.experts(mlp_input, routes.ids, routes.weights)
         mlp_raw = self._reduce_hidden(expert_partial)
         if self.layer % t.residual_block == 0:

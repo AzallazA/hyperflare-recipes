@@ -188,8 +188,6 @@ class PreparedDecoder:
         compact_logits: bool = False,
         sample: bool = True,
     ):
-        if compact_logits and not vocabulary_parallel:
-            raise ValueError("Ergo compact_logits requires vocabulary_parallel=True")
         if not sample and mode != "prefill":
             raise ValueError("Ergo non-sampling decoder requires prefill mode")
         self.weights = weights
@@ -198,7 +196,7 @@ class PreparedDecoder:
         self.mode = mode
         self.sample = bool(sample)
         self.vocabulary_parallel = bool(vocabulary_parallel)
-        self.compact_logits = bool(compact_logits)
+        self.compact_logits = bool(compact_logits and vocabulary_parallel)
         config = weights.config
         shard = weights.shard
         tokens = scratch.tokens

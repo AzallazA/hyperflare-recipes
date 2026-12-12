@@ -1279,6 +1279,7 @@ def _op_expand_csf_scales(
     num_experts: int,
     hidden_size: int,
     intermediate_size: int,
+    w1_rows: int,
     s_active: int,
     cache_dir: str,
 ) -> None:
@@ -1318,7 +1319,19 @@ def _op_expand_csf_scales(
     mod.tiered_moe_mask_csf_active_ids(
         active_count, active_expert_ids, gather_src_slots, valid_active_ids, s_active
     )
-    p1 = _full_plane(csf_w1s_view, 2 * intermediate_size, hidden_size // 16)
+    w1_cols = hidden_size // 16
+    expected_exp_w1s_numel = (
+        num_experts * (((w1_rows + 127) // 128) * 128) * (((w1_cols + 3) // 4) * 4)
+    )
+    if w1_rows not in (intermediate_size, 2 * intermediate_size) or (
+        int(exp_w1s.numel()) != expected_exp_w1s_numel
+    ):
+        raise ValueError(
+            f"exp_w1s element count {exp_w1s.numel()} does not match padded F8_128x4 "
+            f"NVFP4 scales ({expected_exp_w1s_numel}) for "
+            f"(num_experts={num_experts}, w1_rows={w1_rows}, inter={intermediate_size}, hidden={hidden_size})"
+        )
+    p1 = _full_plane(csf_w1s_view, w1_rows, w1_cols)
     p2 = _full_plane(csf_w2s_view, hidden_size, intermediate_size // 16)
     prog = compile_nvfp4_csf_pair(p1.geometry, p2.geometry, False)
     decode_nvfp4_csf_pair(p1, p2, valid_active_ids[:s_active], exp_w1s, exp_w2s, mode=1, program=prog)
@@ -1350,6 +1363,7 @@ def _fake_expand_csf_scales(
     num_experts,
     hidden_size,
     intermediate_size,
+    w1_rows,
     s_active,
     cache_dir,
 ) -> None:
@@ -1366,6 +1380,28 @@ class _RetainedProgramHandle:
         return {"_retained": None}
 
 
+_UNGATED_MOE_ACTIVATIONS = frozenset({"relu2"})
+_GATED_MOE_ACTIVATIONS = frozenset({"silu", "situ", "geglu", "swigluoai_uninterleave"})
+
+
+def nvfp4_w1_rows(activation: str, inter: int) -> int | None:
+    """Return logical FC1 weight row count for a supported MoE activation, or None when unknown."""
+    act = str(activation)
+    if act in _UNGATED_MOE_ACTIVATIONS:
+        return int(inter)
+    if act in _GATED_MOE_ACTIVATIONS:
+        return 2 * int(inter)
+    return None
+
+
+def require_nvfp4_w1_rows(activation: str, inter: int) -> int:
+    """Return logical FC1 weight row count for a supported MoE activation, raising on unknown values."""
+    rows = nvfp4_w1_rows(activation, inter)
+    if rows is None:
+        raise ValueError(f"unsupported MoE activation for resident CSF scales: {activation!r}")
+    return rows
+
+
 def validate_and_slice_resident_csf(
     w1_csf: torch.Tensor,
     w2_csf: torch.Tensor,
@@ -1374,14 +1410,16 @@ def validate_and_slice_resident_csf(
     inter: int,
     num_experts: int,
     device: torch.device,
+    activation: str = "silu",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validate resident CSF scale allocations and return uniform-shape prefix views."""
     from b12x._lib.quant.csf_blocks import BlockStorageLayout
     from b12x.moe._shared.kernels.nvfp4_decode_tc import validate_nvfp4_decode_tc_csf_storage
 
+    w1_rows = require_nvfp4_w1_rows(activation, inter)
     validate_nvfp4_decode_tc_csf_storage(
         w1_csf,
-        rows=2 * inter,
+        rows=w1_rows,
         columns=hidden // 16,
         num_experts=num_experts,
         device=device,
@@ -1396,7 +1434,7 @@ def validate_and_slice_resident_csf(
         name="w2_csf",
     )
     csf1_layout = BlockStorageLayout(
-        2 * inter, hidden // 16, num_experts, "nvfp4", group_records=True
+        w1_rows, hidden // 16, num_experts, "nvfp4", group_records=True
     )
     csf2_layout = BlockStorageLayout(
         hidden, inter // 16, num_experts, "nvfp4", group_records=True
@@ -1411,16 +1449,18 @@ def precompile_staged_csf_scales(
     hidden: int,
     inter: int,
     num_experts: int,
+    activation: str = "silu",
 ) -> _RetainedProgramHandle:
     """Precompile and retain the staged CSF pair decompression kernel outside CUDA graph capture."""
     from b12x._lib.compile_plan import retain_compiled_programs
     from b12x._lib.quant.csf_blocks import CsfBlockPayload, Nvfp4CompactBlockPlane
     from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair
 
+    w1_rows = require_nvfp4_w1_rows(activation, inter)
     p1 = Nvfp4CompactBlockPlane(
         CsfBlockPayload(
             w1_csf,
-            rows=2 * inter,
+            rows=w1_rows,
             columns=hidden // 16,
             num_experts=num_experts,
             quantization="nvfp4",

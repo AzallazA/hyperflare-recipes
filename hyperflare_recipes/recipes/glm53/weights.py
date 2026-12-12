@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     import torch
     from b12x.moe.fused_moe import PreparedExperts
     from hyperflare_recipes.components.tiered_moe_offload import OffloadedLayerScales
+    from .steering import SteeringSidecar
 
 TEXT_PREFIX = "model.language_model"
 
@@ -72,11 +73,12 @@ class ModelWeights:
     head: object
     mtp: MTPWeights | None = None
     vision: object | None = None
+    steering: SteeringSidecar | None = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, mtp=False, expert_activation="a4",
              expand_expert_scales=False, draft_head_quantization=None, draft_projection_quantization=None,
-             language_model_only=False, tiered_packer=None):
+             language_model_only=False, tiered_packer=None, steering_sidecar=None):
         import torch
 
         from .model import create_model_tree
@@ -148,8 +150,28 @@ class ModelWeights:
                                     progress=progress if shard.rank == 0 else None,
                                     progress_label="Load vision weights") as loader:
                 vision = VisionWeights.load(tree.model.visual, loader)
+        steering = None
+        if steering_sidecar is not None:
+            from .steering import SteeringSidecar
+
+            steering = SteeringSidecar.load(
+                steering_sidecar,
+                device,
+                hidden_size=int(tree.model.language_model.config.hidden_size),
+                layer_count=len(tree.model.language_model.layers),
+            )
         torch.cuda.synchronize(device)
-        return cls(tree, shard, tuple(layers), scales, allocated_tensor_bytes(device) - before, head, draft, vision)
+        return cls(
+            tree,
+            shard,
+            tuple(layers),
+            scales,
+            allocated_tensor_bytes(device) - before,
+            head,
+            draft,
+            vision,
+            steering,
+        )
 
 
 class GlmWeightLoader(DirectWeightLoader):

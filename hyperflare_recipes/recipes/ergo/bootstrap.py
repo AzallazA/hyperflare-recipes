@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -31,6 +30,7 @@ from hyperflare_recipes.components.prompt_logprobs import (
     prefill_variants,
     terminal_prefill_capacities,
 )
+from hyperflare_recipes.components.weights import transient_storage_context
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.components.capacity import (
@@ -77,6 +77,7 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     minimum_pages: int = 8
     draft_checkpoint: str | None = None
+    draft_is_embedded: bool = False
 
     @property
     def kv_cache_dtype(self) -> str:
@@ -180,7 +181,22 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
         headers = [s.header_sha256 for s in manifest.shards]
-    draft_snapshot = Path(config.draft_checkpoint).resolve() if config.drafting else None
+    draft_snapshot = None
+    if config.drafting:
+        from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
+        from .dspark_config import DRAFT_DIRECTORY, DSPARK_ALLOW_PATTERNS, DSPARK_REPOSITORY, DSPARK_REVISION
+
+        draft_snapshot = resolve_draft_snapshot(
+            config.draft_checkpoint,
+            repository=DSPARK_REPOSITORY,
+            revision=DSPARK_REVISION,
+            rank=rank,
+            hosts=config.hosts,
+            allow_patterns=DSPARK_ALLOW_PATTERNS,
+            allow_sharded=True,
+            local_subdir=snapshot / DRAFT_DIRECTORY,
+            expect_local_subdir=config.draft_is_embedded,
+        ).resolve()
     weights = ModelWeights.load(
         manifest,
         device,
@@ -543,8 +559,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
 
     if speculation is not None:
         speculation.release_examples()
-    # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
-    transient_tune = nullcontext() if core_storage is None else core_storage.transient(allow_pinned=True)
+    transient_tune = transient_storage_context(core_storage)
     with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     torch.cuda.synchronize(device)

@@ -22,7 +22,17 @@ import triton.language as tl
 
 from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution, validate_commit_counts
 from hyperflare_recipes.components.head_gate import PreparedHeadGate
-from hyperflare_recipes.components.linear import prepare_projection
+from hyperflare_recipes.components.inkling2_relative_decode_ops import (
+    PreparedRelativeDecodeAttention,
+    supports_relative_decode,
+)
+from hyperflare_recipes.components.inkling2_relative_prefill_ops import (
+    PREFILL_BLOCK_ALIGN,
+    PreparedRelativePrefillAttention,
+    supports_relative_prefill,
+)
+from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
+from hyperflare_recipes.components.native_operator import is_sm120
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
@@ -34,6 +44,17 @@ from .pool import KV_DTYPE, PAGE_TOKENS
 from ignition.preparation.rebuild_manifest import weight_container
 
 RELATIVE_RANK = 16
+_SM120_MAX_PREFILL_BIAS_BYTES = 512 << 20
+
+
+def _ring_4d(rings, ring_len, kv_heads, dim):
+    """4D `[rows, ring, kv_heads, dim]` FP8 view of a local layer's ring storage."""
+    if rings is None or rings.stride(1) != 1:
+        raise ValueError("ring view requires contiguous per-row ring bytes")
+    return rings.view(KV_DTYPE).as_strided(
+        (rings.shape[0], ring_len, kv_heads, dim),
+        (rings.stride(0), kv_heads * dim, dim, 1),
+    )
 
 
 @dataclass(frozen=True)
@@ -236,7 +257,8 @@ class PreparedRingWindow:
         return -(-(window - 1 + max_query_tokens) // PAGE_TOKENS)
 
     def __init__(self, key_rings, value_rings, key, value, metadata, *, ring, window, tokens,
-                 counts, mode="prefill", staged_key=None, staged_value=None, staged_lengths=None):
+                 counts, mode="prefill", staged_key=None, staged_value=None, staged_lengths=None,
+                 capacity=None, right_aligned=False):
         if mode not in ("prefill", "verify"):
             raise ValueError(f"unsupported ring window mode: {mode}")
         self.key_rings, self.value_rings = key_rings, value_rings
@@ -267,15 +289,28 @@ class PreparedRingWindow:
         ).compiled
         self.staged_pages = 0
         self._stage_prepared = False
-        self._stage_compiled = self._stage_opts = self._stage_grid = None
+        self._stage_compiled = self._stage_opts = self._stage_grid = self._stage_shape = None
         if mode == "prefill":
             if staged_key is None or staged_value is None or staged_lengths is None:
                 raise ValueError("prefill ring staging requires example staged_key, staged_value, and staged_lengths")
-            self.staged_pages = self.staged_page_count(window, metadata.max_query_tokens)
-            cap = self.staged_pages * PAGE_TOKENS
+            if capacity is None:
+                self.staged_pages = self.staged_page_count(window, metadata.max_query_tokens)
+                cap = self.staged_pages * PAGE_TOKENS
+                self._stage_shape = (self._requests * self.staged_pages, PAGE_TOKENS, self.kv_heads, self.dim)
+            else:
+                if (capacity <= 0
+                        or staged_key.shape != (self._requests, capacity, self.kv_heads, self.dim)
+                        or staged_value.shape != staged_key.shape):
+                    raise ValueError(
+                        "custom-capacity ring staging requires staged_key and staged_value matching "
+                        "(requests, capacity, kv_heads, dim)"
+                    )
+                cap = capacity
+                self._stage_shape = tuple(staged_key.shape)
             self._stage_opts = dict(
                 RING_LEN=ring, RING_ROW_STRIDE=row_stride, WINDOW=window, CAPACITY=cap,
-                ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e, num_warps=4,
+                ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e,
+                RIGHT_ALIGNED=right_aligned, num_warps=4,
             )
             self._stage_grid = (self._requests, cap, 1)
             self._stage_compiled = prepare_triton(
@@ -298,9 +333,8 @@ class PreparedRingWindow:
         if not self._stage_prepared:
             raise RuntimeError("ring staging is only prepared in prefill mode")
         self._validate_inputs(key, value, m)
-        count = self._requests * self.staged_pages
-        staged_key = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
-        staged_value = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
+        staged_key = torch.empty(self._stage_shape, dtype=KV_DTYPE, device=key.device)
+        staged_value = torch.empty(self._stage_shape, dtype=KV_DTYPE, device=key.device)
         lengths = torch.empty((self._requests,), dtype=torch.int32, device=key.device)
         launch_triton(
             _stage_kv_kernel, self._stage_compiled,
@@ -324,6 +358,9 @@ class PreparedRingWindow:
 
 class PreparedAttention(torch.nn.Module):
     """A rank's attention for prefill, decode or speculative verification."""
+
+    use_sm120_decode = False
+    use_sm120_prefill = False
 
     def __init__(self, layer, weights: AttentionWeights, text, cache: LayerCache, metadata, *, mode, tokens,
                  session, workspace, name, examples=None, tuning_page_count=None, output_dtype=torch.float32):
@@ -379,10 +416,6 @@ class PreparedAttention(torch.nn.Module):
             eps=text.eps, session=session, name=f"{name}.value_norm").functional()
         projection = example("inkling.attention.projection0", (tokens, self.columns.widths()[0]))
         channels = self.heads * self.dim
-        self.gate = PreparedHeadGate(attended.view(tokens, channels, 1), projection[:, channels:2 * channels],
-            session=session, name=f"{name}.gate").functional(session=session)
-        slots = example("inkling.attention.slots", (tokens,), torch.int64)
-        requests = metadata.lengths.numel()
         self.writer = None
         self._ring_window = None
         self._stage_tail_compiled = self._stage_tail_opts = self._stage_tail_grid = None
@@ -392,6 +425,162 @@ class PreparedAttention(torch.nn.Module):
         scale_arguments = {}
         if self.local and (cache.key_scales is not None or cache.value_scales is not None):
             raise ValueError("Inkling 2 local sliding-window layers require FP8 KV caches")
+        self.sm120 = is_sm120(device)
+        self.use_sm120_decode = False
+        self.use_sm120_prefill = False
+        self.relative_projection = None
+        if self.sm120 and cache.key_scales is None and cache.value_scales is None:
+            requests = metadata.lengths.numel()
+            extent = weights.relative_projection.shape[1]
+            gate_ex = projection[:, channels:2 * channels].view(tokens, self.heads, self.dim)
+            sink_ex = None
+            sink_offset = 0
+            for col_name, col_width in self.columns.streams[0]:
+                if col_name == "sink":
+                    sink_ex = projection[:, sink_offset:sink_offset + col_width]
+                    break
+                sink_offset += col_width
+            if mode in ("decode", "verify"):
+                decode_max_q = metadata.max_query_tokens
+                decode_key_cache = _ring_4d(cache.key_rings, self.ring, self.kv_heads, self.dim) if self.local else cache.key
+                decode_val_cache = _ring_4d(cache.value_rings, self.ring, self.kv_heads, self.dim) if self.local else cache.value
+                if (
+                    1 <= decode_max_q <= 16
+                    and tokens >= requests
+                    and supports_relative_decode(
+                        query=query,
+                        key_cache=decode_key_cache,
+                        value_cache=decode_val_cache,
+                        is_window=self.local,
+                        commit_ring=(self.local and mode == "decode"),
+                        window=self.window,
+                        rel_extent=extent,
+                        max_q_per_req=decode_max_q,
+                        new_key=key,
+                        new_value=value,
+                        gate=gate_ex,
+                        sink=sink_ex,
+                        gated=output,
+                    )
+                ):
+                    rel_ex = example("inkling.attention.relative_bias", (tokens, self.heads, extent))
+                    rel_src = example("inkling.attention.relative_source", (tokens * self.heads, RELATIVE_RANK))
+                    self.relative_projection = UnquantizedProjection(
+                        rel_src, weights.relative_rows, rel_ex.view(tokens * self.heads, extent),
+                        session=session, name=f"{name}.relative",
+                    ).functional(session=session)
+                    self.use_sm120_decode = True
+                    self.gate = None
+                    if self.local and mode == "verify":
+                        counts_ex = example("inkling.attention.retain_counts", (requests,), torch.int32)
+                        self._ring_window = PreparedRingWindow(
+                            cache.key_rings, cache.value_rings, key, value, metadata,
+                            ring=self.ring, window=self.window, tokens=tokens, mode="verify",
+                            counts=counts_ex,
+                        )
+                    self.attention = PreparedRelativeDecodeAttention(
+                        query=query,
+                        new_key=key,
+                        new_value=value,
+                        key_cache=decode_key_cache,
+                        value_cache=decode_val_cache,
+                        metadata=metadata,
+                        relative_logits=rel_ex,
+                        gate=gate_ex,
+                        sink=sink_ex,
+                        gated=output,
+                        is_window=self.local,
+                        commit_ring=(self.local and mode == "decode"),
+                        window=self.window,
+                        softmax_scale=self.dim ** -0.5,
+                        max_q_per_req=decode_max_q,
+                        session=session,
+                        workspace=workspace,
+                        name=f"{name}.attention",
+                        examples=examples,
+                    ).functional(session=session)
+                    return
+            elif mode == "prefill" and tokens * self.heads * extent * 2 <= _SM120_MAX_PREFILL_BIAS_BYTES:
+                staged_cap = (
+                    -(-(self.window + max(metadata.max_query_tokens, tokens)) // PREFILL_BLOCK_ALIGN)
+                    * PREFILL_BLOCK_ALIGN
+                    if self.local
+                    else 0
+                )
+                prefill_window = self.window if self.local else -1
+                if supports_relative_prefill(
+                    query=query,
+                    key_cache=None if self.local else cache.key,
+                    value_cache=None if self.local else cache.value,
+                    gate=gate_ex,
+                    sink=sink_ex,
+                    gated=output,
+                    window=prefill_window,
+                    rel_extent=extent,
+                    num_kv_heads=self.kv_heads if self.local else None,
+                    staged_cap=staged_cap if self.local else None,
+                ):
+                    rel_ex = example("inkling.attention.relative_bias", (tokens, self.heads, extent))
+                    if self.local:
+                        prefill_key_cache = example(
+                            "inkling.attention.sm120_staged_key",
+                            (requests, staged_cap, self.kv_heads, self.dim),
+                            KV_DTYPE,
+                        )
+                        prefill_val_cache = example(
+                            "inkling.attention.sm120_staged_value",
+                            (requests, staged_cap, self.kv_heads, self.dim),
+                            KV_DTYPE,
+                        )
+                    else:
+                        prefill_key_cache, prefill_val_cache = cache.key, cache.value
+                    self.use_sm120_prefill = True
+                    self.gate = None
+                    rel_src = example("inkling.attention.relative_source", (tokens * self.heads, RELATIVE_RANK))
+                    self.relative_projection = UnquantizedProjection(
+                        rel_src, weights.relative_rows, rel_ex.view(tokens * self.heads, extent),
+                        session=session, name=f"{name}.relative",
+                    ).functional(session=session)
+                    lengths = example("inkling.attention.lengths", (requests,), torch.int32)
+                    if self.local:
+                        counts_ex = example("inkling.attention.retain_counts", (requests,), torch.int32)
+                        self._ring_window = PreparedRingWindow(
+                            cache.key_rings, cache.value_rings, key, value, metadata,
+                            ring=self.ring, window=self.window, tokens=tokens, mode="prefill",
+                            counts=counts_ex, staged_key=prefill_key_cache, staged_value=prefill_val_cache,
+                            staged_lengths=lengths, capacity=staged_cap, right_aligned=True,
+                        )
+                    else:
+                        slots = example("inkling.attention.slots", (tokens,), torch.int64)
+                        self.writer = PreparedPagedKVWriter(
+                            key, value, cache.key, cache.value, slots,
+                            session=session, name=f"{name}.cache_write",
+                        ).functional()
+                    self.attention = PreparedRelativePrefillAttention(
+                        query=query,
+                        key_cache=prefill_key_cache,
+                        value_cache=prefill_val_cache,
+                        lengths=lengths,
+                        relative_logits=rel_ex,
+                        gate=gate_ex,
+                        sink=sink_ex,
+                        gated=output,
+                        window=prefill_window,
+                        softmax_scale=self.dim ** -0.5,
+                        session=session,
+                        workspace=workspace,
+                        name=f"{name}.attention",
+                        examples=examples,
+                    ).functional(
+                        session=session,
+                        k_cache=None if self.local else cache.key,
+                        v_cache=None if self.local else cache.value,
+                    )
+                    return
+        self.gate = PreparedHeadGate(attended.view(tokens, channels, 1), projection[:, channels:2 * channels],
+            session=session, name=f"{name}.gate").functional(session=session)
+        slots = example("inkling.attention.slots", (tokens,), torch.int64)
+        requests = metadata.lengths.numel()
         if self.local and mode in ("prefill", "verify"):
             counts_ex = example("inkling.attention.retain_counts", (requests,), torch.int32)
             if mode == "prefill":
@@ -512,7 +701,12 @@ class PreparedAttention(torch.nn.Module):
             value = self.value_norm(value.view(-1, dim)).view(tokens, kv_heads, dim)
         relative = l2_clip(parts["relative"].reshape(tokens, heads, RELATIVE_RANK), t.relative_clip,
                            scale=self.weights.relative_clip_scale, tau=tau)
-        return dict(query=query, key=key, value=value, relative=relative, sink=parts["sink"].to(dtype=torch.float32, memory_format=torch.contiguous_format),
+        sink = (
+            parts["sink"]
+            if (self.use_sm120_decode or self.use_sm120_prefill)
+            else parts["sink"].to(dtype=torch.float32, memory_format=torch.contiguous_format)
+        )
+        return dict(query=query, key=key, value=value, relative=relative, sink=sink,
                     gate=parts["gate"].reshape(tokens, heads, dim), key_raw=key_raw, value_raw=value_raw,
                     key_previous=key_previous, value_previous=value_previous)
 
@@ -526,8 +720,11 @@ class PreparedAttention(torch.nn.Module):
             attended = self._verify(values, m)
         else:
             attended = self._decode(values, m)
-        attended = self.gate(attended.view(attended.shape[0], -1, 1),
-            values["gate"].reshape(attended.shape[0], -1)).flatten(1)
+        if self.gate is not None:
+            attended = self.gate(attended.view(attended.shape[0], -1, 1),
+                values["gate"].reshape(attended.shape[0], -1)).flatten(1)
+        else:
+            attended = attended.flatten(1)
         return attended, self.output_projection(attended), values
 
     def forward(self, streams, metadata):
@@ -539,8 +736,33 @@ class PreparedAttention(torch.nn.Module):
     def _retain_kv(self, key, value, counts, m):
         self._ring_window.retain(key, value, counts, m)
 
+    def _relative_bias(self, relative):
+        tokens = relative.shape[0]
+        if self.relative_projection is not None:
+            return self.relative_projection(relative.flatten(0, 1)).view(tokens, self.heads, -1)
+        return (relative.reshape(tokens * self.heads, RELATIVE_RANK) @ self.weights.relative_projection).view(
+            tokens, self.heads, -1
+        )
+
     def _prefill(self, v, m):
         key, value = v["key"], v["value"]
+        if self.use_sm120_prefill:
+            bias = self._relative_bias(v["relative"])
+            if self.local:
+                staged_key, staged_value, staged = self._stage_kv(key, value, m)
+                self._retain_kv(key, value, m.lengths, m)
+                return self.attention(
+                    v["query"], key_cache=staged_key, value_cache=staged_value,
+                    lengths=staged, cu_seqlens_q=m.query_start_loc,
+                    relative_logits=bias, gate=v["gate"], sink=v["sink"],
+                )
+            self.writer(key, value, _page_slots(m))
+            lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
+            return self.attention(
+                v["query"], page_table=m.page_table, lengths=lengths,
+                cu_seqlens_q=m.query_start_loc, relative_logits=bias,
+                gate=v["gate"], sink=v["sink"],
+            )
         if self.local:
             staged_key, staged_value, staged = self._stage_kv(key, value, m)
             self._retain_kv(key, value, m.lengths, m)
@@ -555,6 +777,15 @@ class PreparedAttention(torch.nn.Module):
                               cache_seqlens=lengths, page_table=m.page_table, cu_seqlens_q=m.query_start_loc)
 
     def _decode(self, v, m):
+        if self.use_sm120_decode:
+            bias = self._relative_bias(v["relative"])
+            return self.attention(
+                v["query"], new_key=v["key"], new_value=v["value"],
+                page_table=None if self.local else m.page_table,
+                state_rows=m.state_rows if self.local else None,
+                starts=m.starts, cu_seqlens_q=m.query_start_loc,
+                relative_logits=bias, gate=v["gate"], sink=v["sink"],
+            )
         if self.local:
             slots = ring_slots(m.positions, m.state_rows[m.requests], self.ring, self.cache.ring_row_pages)
             pages, lengths = rotated_ring(m, self.ring, self.window, self.cache.ring_row_pages)
@@ -563,9 +794,8 @@ class PreparedAttention(torch.nn.Module):
             pages = m.page_table
             lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
         self.writer(v["key"], v["value"], slots)
-        tokens = v["relative"].shape[0]
-        bias = (v["relative"].reshape(tokens * self.heads, RELATIVE_RANK) @ self.weights.relative_projection)
-        attended = self.attention(v["query"], sink=v["sink"], relative_bias=bias.view(tokens, self.heads, -1),
+        bias = self._relative_bias(v["relative"])
+        attended = self.attention(v["query"], sink=v["sink"], relative_bias=bias,
                                   cache_seqlens=lengths, page_table=pages, cu_seqlens_q=m.query_start_loc)
         return attended
 
@@ -583,6 +813,15 @@ class PreparedAttention(torch.nn.Module):
         return tail_key, tail_value
 
     def _verify(self, v, m):
+        if self.use_sm120_decode:
+            bias = self._relative_bias(v["relative"])
+            return self.attention(
+                v["query"], new_key=v["key"], new_value=v["value"],
+                page_table=None if self.local else m.page_table,
+                state_rows=m.state_rows if self.local else None,
+                starts=m.starts, cu_seqlens_q=m.query_start_loc,
+                relative_logits=bias, gate=v["gate"], sink=v["sink"],
+            )
         if self.local:
             tail_key, tail_value = self._stage_tail_kv(v["key"], v["value"], m)
             pages, lengths = rotated_verify_ring(m, self.ring, self.window, self.cache.ring_row_pages)
@@ -591,8 +830,7 @@ class PreparedAttention(torch.nn.Module):
             self.writer(v["key"], v["value"], _page_slots(m))
             lengths, pages = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int(), m.page_table
             kwargs = {}
-        bias = (v["relative"].flatten(0, 1) @ self.weights.relative_projection).view(
-            v["relative"].shape[0], self.heads, -1)
+        bias = self._relative_bias(v["relative"])
         return self.attention(v["query"], sink=v["sink"], relative_bias=bias,
             cache_seqlens=lengths, page_table=pages, cu_seqlens_q=m.query_start_loc, **kwargs)
 
@@ -616,23 +854,35 @@ def _stage_kv_kernel(
     RING_LEN: tl.constexpr, RING_ROW_STRIDE: tl.constexpr, WINDOW: tl.constexpr, CAPACITY: tl.constexpr,
     ROW_ELEMS: tl.constexpr, MAX_TOKENS: tl.constexpr,
     BLOCK_E: tl.constexpr,
+    RIGHT_ALIGNED: tl.constexpr = False,
 ):
     """Fused K/V sliding-window staging: copies raw FP8 ring bytes directly without BF16 round-trip."""
     b = tl.program_id(0).to(tl.int64)
     j = tl.program_id(1).to(tl.int64)
     start = tl.load(Starts + b).to(tl.int64)
     length = tl.load(Lengths + b).to(tl.int64)
-    first = tl.maximum(start - WINDOW + 1, 0)
-    if j == 0:
-        out_len = tl.where(length > 0, start - first + length, 0).to(tl.int32)
-        tl.store(OutLengths + b, out_len)
+    if RIGHT_ALIGNED:
+        if j == 0:
+            hist = tl.minimum(start, WINDOW)
+            out_len = tl.where(length > 0, hist + length, 0).to(tl.int32)
+            tl.store(OutLengths + b, out_len)
+        pos = start - WINDOW + j
+    else:
+        first = tl.maximum(start - WINDOW + 1, 0)
+        if j == 0:
+            out_len = tl.where(length > 0, start - first + length, 0).to(tl.int32)
+            tl.store(OutLengths + b, out_len)
+        pos = first + j
 
-    pos = first + j
     out_offset = (b * CAPACITY + j) * ROW_ELEMS
     cols = tl.arange(0, BLOCK_E)
     mask = cols < ROW_ELEMS
 
-    if length <= 0 or pos >= start + length:
+    out_of_range = (length <= 0) | (pos >= start + length)
+    if RIGHT_ALIGNED:
+        out_of_range = out_of_range | (pos < 0)
+
+    if out_of_range:
         z = tl.zeros((BLOCK_E,), dtype=tl.float8e4nv)
         tl.store(OutKey + out_offset + cols, z, mask=mask)
         tl.store(OutVal + out_offset + cols, z, mask=mask)

@@ -52,13 +52,17 @@ def prepare(
 ):
     from ignition.preparation.rank_group import prepare_group
     from .bootstrap import PreparationConfig, prepare as prepare_model, prepare_rank
-    from .dspark_config import DRAFT_DIRECTORY, DSPARK_REPOSITORY, DSPARK_REVISION
+    from .dspark_config import DRAFT_DIRECTORY, DSPARK_ALLOW_PATTERNS, DSPARK_REPOSITORY, DSPARK_REVISION
 
     draft_checkpoint = None
+    draft_is_embedded = False
     if plan.speculation is not None:
+        from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
+
         local_draft = Path(snapshot) / DRAFT_DIRECTORY
-        if local_draft.is_dir():
+        if has_draft_checkpoint_files(local_draft, allow_sharded=True):
             draft_checkpoint = str(local_draft)
+            draft_is_embedded = True
         else:
             from huggingface_hub import snapshot_download
 
@@ -66,7 +70,7 @@ def prepare(
                 DSPARK_REPOSITORY,
                 revision=DSPARK_REVISION,
                 cache_dir=plan.hub_cache,
-                allow_patterns=("config.json", "model.safetensors"),
+                allow_patterns=DSPARK_ALLOW_PATTERNS,
             )
 
     config = PreparationConfig(
@@ -80,6 +84,7 @@ def prepare(
         hosts=None if ranks is None else ranks.hosts,
         minimum_pages=plan.minimum_pages,
         draft_checkpoint=draft_checkpoint,
+        draft_is_embedded=draft_is_embedded,
     )
     if plan.world_size == 1:
         return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)

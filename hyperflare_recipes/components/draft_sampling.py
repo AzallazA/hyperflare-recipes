@@ -885,14 +885,18 @@ class PreparedDraftBlockBroadcast:
         if compact:
             if write_dense or proposals:
                 raise ValueError("compact block proposal broadcast requires write_dense=False and no per-step proposals")
-        elif not proposals or len(proposals) != depth or any(p.broadcast is not None for p in proposals):
-            raise ValueError("block proposal broadcast requires an unbroadcast complete proposal chain")
+            active_depth = depth
+        else:
+            active_depth = len(proposals)
+            if not 1 <= active_depth <= depth or any(p.broadcast is not None for p in proposals):
+                raise ValueError("block proposal broadcast requires 1..depth unbroadcast proposals")
         if (valid.shape != drafts.shape or sampled.shape != (batch,)
                 or (write_dense and (probabilities is None or probabilities.shape[:2] != (batch, depth)))
                 or (not write_dense and probabilities is not None and probabilities.shape[:2] != (batch, depth))):
             raise ValueError("block proposal outputs must cover every request and draft position")
         self.write_dense, self.compact, self.support_width = bool(write_dense), bool(compact), support_width
-        self.layout = self.broadcast_layout(batch, depth, support_width=support_width, compact=self.compact)
+        self.active_depth = active_depth
+        self.layout = self.broadcast_layout(batch, active_depth, support_width=support_width, compact=self.compact)
         examples = {key: torch.empty(shape, dtype=dtype, device=drafts.device)
                     for key, (shape, dtype) in self.layout.items()}
         for index, proposal in enumerate(proposals):
@@ -939,10 +943,18 @@ class PreparedDraftBlockBroadcast:
             if state["valid"] is not valid:
                 valid.copy_(state["valid"])
             return state["support_ids"], state["support_probabilities"]
-        drafts.copy_(state["sampled"].T)
+        active_depth = self.active_depth
+        depth = drafts.shape[1]
+        drafts[:, :active_depth].copy_(state["sampled"].T)
+        if active_depth < depth:
+            drafts[:, active_depth:].zero_()
         sampled.copy_(state["sampled"][-1])
-        positions = torch.arange(drafts.shape[1], device=drafts.device)
-        valid.copy_(state["valid"].T & active[:, None] & (positions[None, :] < limits[:, None] - 1))
+        positions = torch.arange(active_depth, device=drafts.device)
+        valid[:, :active_depth].copy_(
+            state["valid"].T & active[:, None] & (positions[None, :] < limits[:, None] - 1)
+        )
+        if active_depth < depth:
+            valid[:, active_depth:].zero_()
         emit_dense = self.write_dense if write_dense is None else bool(write_dense)
         if not emit_dense:
             support_ids = state["support_ids"].permute(1, 0, 2).contiguous()
@@ -954,10 +966,21 @@ class PreparedDraftBlockBroadcast:
             first_zero = is_zero & (is_zero.to(torch.int32).cumsum(-1) == 1)
             zero_mass = torch.where(is_zero, raw_probs, 0.0).amax(dim=-1, keepdim=True)
             support_probs = torch.where(first_zero, zero_mass, torch.where(is_zero, 0.0, raw_probs)).contiguous()
+            if active_depth < depth:
+                pad_shape = (drafts.shape[0], depth, self.support_width)
+                pad_ids = torch.zeros(pad_shape, dtype=support_ids.dtype, device=drafts.device)
+                pad_probs = torch.zeros(pad_shape, dtype=support_probs.dtype, device=drafts.device)
+                pad_ids[:, :active_depth].copy_(support_ids)
+                pad_probs[:, :active_depth].copy_(support_probs)
+                pad_probs[:, active_depth:, 0] = 1.0
+                return pad_ids, pad_probs
             return support_ids, support_probs
         probabilities.zero_()
-        probabilities.scatter_(2, state["support_ids"].permute(1, 0, 2),
-                               state["support_probabilities"].permute(1, 0, 2))
+        probabilities[:, :active_depth].scatter_(
+            2,
+            state["support_ids"].permute(1, 0, 2),
+            state["support_probabilities"].permute(1, 0, 2),
+        )
         return None
 
 

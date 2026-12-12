@@ -40,7 +40,11 @@ budget). Supports `ignition bench nemotron-bolt-24gb` at TP1.
 - **Flags (`NemotronHParameters`):** `--kv-cache-dtype fp8|nvfp4` (default
   `fp8`; `nvfp4` stores paged attention K/V in SM120/SM121 block-16
   `nvfp4_4o6k` four-plane layout, shrinking KV page bytes by 43.75% for
-  +77.8% KV page capacity), `--no-stream-overlap`,
+  +77.8% KV page capacity), `--expert-scale-compression csf` (on
+  `nemotron-3.5-super-vl-nvfp4`, compresses ungated ReLU-squared NVFP4 A4
+  routed-expert block scales and shares expansion scratch across routed layers;
+  planning keeps the native weight budget; rejected on `nemotron-bolt-24gb`),
+  `--no-stream-overlap`,
   `--native-dense-activations`, `--online-mxfp8` (requires LiLiCorr
   speculation; quantizes unquantized BF16 LiLiCorr draft-body projections to
   MXFP8), and `--draft-body-quantization mxfp8|nvfp4` (requires LiLiCorr

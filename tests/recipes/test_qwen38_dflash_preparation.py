@@ -112,7 +112,7 @@ def test_prefix_identity_separates_draft_context_and_target_arithmetic():
             dflash,
             parameters=replace(
                 dflash.parameters,
-                speculation=replace(dflash.parameters.speculation, draft_tokens=0, mtp_only=False),
+                speculation=replace(dflash.parameters.speculation, draft_tokens=0, mtp_only=False, graph_budget=None),
             ),
         ),
         draft,

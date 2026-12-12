@@ -1,21 +1,11 @@
-[ ] Tighten the nine paged-attention `session.tune()` `allow_pinned=True`
-    scopes (`ergo`, `gemma4`, `inkling2`, `kimi3`, `mimo_v2`, `minimax_m3`,
-    `muse_spark`, `nemotron_h`, `qwen38_dense` in
-    `hyperflare_recipes/recipes/*/bootstrap.py`) to strict
-    `CoreStorage.transient()` and remove their entries from
-    `_ALLOWED_RECIPE_ALLOW_PINNED_CAPS` in
-    `tests/preparation/test_strict_transient_scoping.py` once
-    `b12x/attention/paged` routes `plan_paged_attention_scratch`,
-    `prepare_graph_replay_state`, and `materialize_paged_resources`
-    allocations out of active transient pools and that change lands on
-    FlashInfer `main`. Also complete GPU core export and native
-    `flare run` replay for remaining unqualified recipes: Step-5 (uncompressed
-    and CSF `scale_scratch`), Ergo, Inkling 2, Muse Spark, MiniMax M3
-    (uncompressed and CSF), MiMo V2 (text, vision, and DFlash), Nemotron H,
-    Qwen3.8 Dense, Kimi K3, and DeepSeek V4.1 (resident TP4 and TrellisMX
-    tiered MoE offload). Qwen3.8 Flash TP2 (DFlash2, CSF, and online MXFP8
-    all-scope) and Gemma 4 E2B pass full SM120 export and live `flare run`
-    serving on `ignition@86018cf1` and `flashinfer-python@0ac499ae`.
+[ ] Complete GPU core export and native `flare run` replay for remaining
+    unqualified recipes: Step-5 (uncompressed and CSF `scale_scratch`), Ergo,
+    Gemma 4, Inkling 2, Muse Spark, MiniMax M3 (uncompressed and CSF), MiMo V2
+    (text, vision, and DFlash), Nemotron H, Qwen3.8 Dense, Kimi K3, and
+    DeepSeek V4.1 (resident TP4 and TrellisMX tiered MoE offload). Qwen3.8
+    Flash TP2 (DFlash2, CSF, and online MXFP8 all-scope) passes full SM120
+    export and live `flare run` serving on `ignition@86018cf1` and
+    `flashinfer-python@0ac499ae`.
 
 [ ] Compare Inkling 2 effort-zero generation with the canonical target using
     the static NVFP4 checkpoint. Native TP4 emits analysis in content_text and
@@ -508,14 +498,6 @@
     SM120/SM103 GPUs. Close when post-#211 SM121 serving and each remaining
     supported target pass exported-core qualification.
 
-[ ] Resolve external draft checkpoints on peer ranks during multi-host
-    preparation for `ergo` (`hyperflare_recipes/recipes/ergo/bootstrap.py:183`,
-    `DSPARK_REPOSITORY`) and `deepseek41`
-    (`hyperflare_recipes/recipes/deepseek41/bootstrap.py:1635`,
-    `DFLY2_REPOSITORY`) when rank 0's `config.draft_checkpoint` path is on a
-    host-local mount not present on peer hosts. Close once both recipes fall
-    back to peer-local pinned downloads with unit coverage.
-
 [ ] Qualify the SM121 `M=33..64` PDL decode hyperconnection path (`DownDsmem16Pdl`
     and widened `GateNoSyncPdl` in `hyperconnection_decode_pdl.py`, wired in
     `qwen38/decoder.py` and `qwen38/mtp.py`) via full `ignition export` and live
@@ -524,6 +506,20 @@
     or MTP), plus a non-regression run on discrete SM120/SM103 GPUs. Close once
     exported-core SM121 parity/throughput at `M in 33..64` and SM120/SM103
     hardware checks pass.
+
+[ ] Qualify `inkling-2-mini` and `tml-d24-varloop-research` on SM120 against
+    `local-inference-lab/flashinfer` `main` (tracked by `pyproject.toml`, which
+    includes the SM120 operators from revision `1a4ac8ba` onward). Run
+    `ignition export` and `flare run` with `tests/server/test_inkling2_mini.py`
+    (plain decode, fixed draft, and adaptive draft) covering the SM120
+    relative-attention, vectorized residual-mix, and split-K router paths, and
+    update `docs/models/inkling2.md` with the qualification result. Close when
+    exported native cores pass the service suite on SM120.
+
+[ ] Qualify `inkling-2-small-nvfp4` on SM120 with the shared SM120
+    relative-attention (`hyperflare_recipes/recipes/inkling2/attention.py`)
+    path against `local-inference-lab/flashinfer` `main`. Close when a
+    single-host SM120 export passes `tests/server/test_inkling2.py`.
 
 [ ] Qualify `qwen4-35b-a3b`, `qwen4-35b-a3b-mxfp8`, and `qwen4-35b-a3b-hybrid`
     at TP2/TP4 on SM120/121, and qualify all-NVFP4 `qwen4-35b-a3b` on SM103

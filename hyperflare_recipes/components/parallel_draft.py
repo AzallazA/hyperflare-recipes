@@ -211,6 +211,7 @@ class PreparedParallelDraftRound:
     """
 
     sparse_verification = False
+    use_compact_target_logits: bool = False
 
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
@@ -269,9 +270,9 @@ class PreparedParallelDraftRound:
             session=o.session,
             name=name + ".validation",
         )
-        self.use_compact_target_logits = (
-            self.vocabulary_parallel
-            and not proposal_only
+        request_compact_target_logits = (
+            not proposal_only
+            and not self.sparse_verification
             and tokens < b * w
             and _supports_compact_logits(forwards.decoder)
         )
@@ -287,8 +288,9 @@ class PreparedParallelDraftRound:
             workspace=o.workspace,
             **o.collectives,
             **({"vocabulary_parallel": True} if (self.vocabulary_parallel or self.sparse_verification) else {}),
-            **({"compact_logits": True} if self.use_compact_target_logits else {}),
+            **({"compact_logits": True} if request_compact_target_logits else {}),
         )
+        self.use_compact_target_logits = bool(not proposal_only and getattr(self.decoder, "compact_logits", False))
         self.context = None if proposal_only else forwards.context(
             o.weights,
             self.decoder.auxiliary,
@@ -392,6 +394,7 @@ class PreparedParallelDraftRound:
         args = (o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows)
         device = o.requests.histogram.device
         sparse_verification = self.sparse_verification
+        compact_target = self.use_compact_target_logits
         if self.proposal_only:
             target = None
         elif sparse_verification:
@@ -416,11 +419,19 @@ class PreparedParallelDraftRound:
                 token_limits=o.inputs.query_lengths[:b],
                 workspace=None,
             )
+        elif compact_target:
+            target = PreparedSpeculativeDistributions(
+                self.decoder.scratch.logits, *args, self.drafts,
+                token_limits=o.inputs.query_lengths[:b],
+                sample_indices=self.metadata.sample_indices,
+                batch=b, width=w,
+                workspace=None,
+            )
         else:
             target = PreparedSpeculativeDistributions(
                 self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
                 token_limits=o.inputs.query_lengths[:b],
-                workspace=None
+                workspace=None,
             )
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
         from .markov_sampling import RowScaledFP8MarkovWeight
@@ -440,12 +451,17 @@ class PreparedParallelDraftRound:
             and type(self.shortlisted_selector) is PreparedCandidateSelector
             and can_prepare_fused_selector_walk(self.shortlisted_selector, b, w - 1, o.requests)
         )
+        proposal_count = (
+            min(w - 1, self.target_token_capacity - 1)
+            if not self.proposal_only and self.target_token_capacity < b * w
+            else w - 1
+        )
         proposals = tuple(
             PreparedDraftDistribution(
                 self.logits, *args, self.drafts, prefix_offset=i,
                 seed=self.seed, offset=self.offset, sampled=self.sampled, workspace=None,
             )
-            for i in range(w - 1 if self.generate_proposals and not fuse_markov and not use_compact_walk else 0)
+            for i in range(proposal_count if self.generate_proposals and not fuse_markov and not use_compact_walk else 0)
         )
         if target is not None:
             target.prepare()
@@ -603,7 +619,11 @@ class PreparedParallelDraftRound:
             verify.prepare()
             prepare_sampling_broadcasts(broadcast_proposals, verify, collectives=o.collectives, session=o.session,
                 name=self.name, result_runtime=getattr(o, "result_runtime", None))
-            commit_logits = None if private else self.decoder.scratch.logits.view(b, w, -1)
+            commit_logits = (
+                None
+                if private
+                else (self.decoder.scratch.logits if compact_target else self.decoder.scratch.logits.view(b, w, -1))
+            )
             commit_logprobs = None
         commit = commit_type(
             o.requests,
@@ -617,6 +637,7 @@ class PreparedParallelDraftRound:
             o.sequence,
             logits=commit_logits,
             logprobs=commit_logprobs,
+            compact_logits=compact_target and not private and not sparse_verification,
             rng=o.rng,
             draft_context_lag=0,
             token_limits=o.inputs.query_lengths[:b],
@@ -686,8 +707,7 @@ class PreparedParallelDraftRound:
             self.operations = None, (), None, None
             self._release_examples()
             return
-        compact_target = bool(getattr(self.decoder, "compact_logits", False))
-        self.use_compact_target_logits = compact_target
+        compact_target = self.use_compact_target_logits
         self.overlap_context = bool(
             self.context is not None
             and getattr(self.context, "can_overlap_with", None) is not None
@@ -1086,7 +1106,8 @@ class PreparedParallelDraftRound:
                 and all(getattr(sampler, "has_shortlist_scores", False) for sampler in proposals)
             )
             if fused_walk:
-                sl = slice(None) if selector_pre_sliced else slice(o.logit_offset, o.logit_offset + w - 1)
+                step_depth = w - 1 if compact_walk else len(proposals)
+                sl = slice(0, step_depth) if selector_pre_sliced else slice(o.logit_offset, o.logit_offset + step_depth)
                 step_features = None if selector_features is None else selector_features[:, sl]
                 step_unary = None if unary is None else unary[:, sl]
                 step_ids = None if shortlist_ids is None else shortlist_ids[:, sl]
@@ -1104,9 +1125,10 @@ class PreparedParallelDraftRound:
                 if compact_walk and not fused_walk:
                     raise ValueError("compact fused draft walk operands violate the prepared contract")
             if fused_lattice:
-                sl = slice(None) if selector_pre_sliced else slice(o.logit_offset, o.logit_offset + w - 1)
-                step_scores = selector_features[0]
-                step_ids = shortlist_ids[:, sl]
+                step_depth = len(proposals)
+                start = 0 if selector_pre_sliced else o.logit_offset
+                step_scores = selector_features[0][:, :step_depth]
+                step_ids = shortlist_ids[:, start:start + step_depth]
                 lattice_args = (
                     step_scores, step_ids, markov_token,
                     o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b],
@@ -1167,6 +1189,11 @@ class PreparedParallelDraftRound:
                     )
                     if sparse_support is not None:
                         draft_support_ids, draft_support_probs = sparse_support
+            elif self.sparse_verification and w > 1 and draft_support_ids is None:
+                support_shape = (b, w - 1, DRAFT_CANDIDATES)
+                draft_support_ids = torch.zeros(support_shape, dtype=torch.int64, device=device)
+                draft_support_probs = torch.zeros(support_shape, dtype=torch.float32, device=device)
+                draft_support_probs[:, :, 0] = 1.0
         fused_commit = (
             advance_rng
             and self.draft is not None
@@ -1268,7 +1295,7 @@ class PreparedParallelDraftRound:
         else:
             hidden, logits, auxiliary, records = self.decoder(metadata)
         pending_context = None
-        use_compact = bool(getattr(self, "use_compact_target_logits", False))
+        use_compact = self.use_compact_target_logits
         if getattr(self, "overlap_context", False):
             pending_context = self.context.start_prepare(auxiliary, metadata)
         elif getattr(self, "overlap_context_main", False):
@@ -1321,18 +1348,20 @@ class PreparedParallelDraftRound:
                 for name, (shape, dtype) in verify.layout.items()
                 if not (consume_inputs and name in ("safe_draft_probs", "safe_target_probs"))
             }
-            target.run(target_scratch, logits.view(b, w, -1), candidates=proposal.drafts, **limit_kwargs)
+            target_logits = logits if use_compact else logits.view(b, w, -1)
+            compact_kwargs = {"sample_indices": metadata.sample_indices} if use_compact else {}
+            target.run(target_scratch, target_logits, candidates=proposal.drafts,
+                **compact_kwargs, **limit_kwargs)
             verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
             acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
                 target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,
                 **verify_kwargs, **limit_kwargs)
         if proposal_valid is not None:
             acceptance.valid.logical_and_(proposal_valid)
-        if use_compact:
-            committed = commit(logits, acceptance=acceptance, inputs=proposal.candidates,
-                               sample_indices=metadata.sample_indices, **limit_kwargs)
-        else:
-            committed = commit(logits.view(b, w, -1), acceptance=acceptance, inputs=proposal.candidates, **limit_kwargs)
+        commit_logits = logits if use_compact else logits.view(b, w, -1)
+        commit_compact_kwargs = {"sample_indices": metadata.sample_indices} if use_compact else {}
+        committed = commit(commit_logits, acceptance=acceptance, inputs=proposal.candidates,
+                           **commit_compact_kwargs, **limit_kwargs)
         counts = committed.emitted_count
         if w > 1:
             self.decoder.commit(counts, records, metadata)
@@ -1360,6 +1389,7 @@ class PreparedParallelDraftRound:
             rows = torch.arange(b, device=hidden.device)
             if use_compact:
                 last_indices = metadata.sample_indices.view(b, w)[rows, (counts - 1).long().clamp_min(0)]
+                last_indices = torch.where(counts > 0, last_indices, 0).clamp(0, hidden.shape[0] - 1)
                 hidden = hidden[last_indices]
             else:
                 hidden = hidden.view(b, w, o.weights.config.text["hidden_size"])[rows, (counts - 1).long().clamp_min(0)]

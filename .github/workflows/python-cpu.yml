@@ -151,29 +151,11 @@ jobs:
           export XDG_CONFIG_HOME="$test_home/config"
           export HF_HOME="$test_home/hf"
           export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
-          # Known CPU-only failures excluded by node ID so every other test in all 13 CLI modules runs:
-          # - test_help.py, test_models.py: inkling2_parallax/recipe.py imports torch via .pool
-          # - test_mtp_only.py, test_planning.py: deepseek41 TP=2 offload filter, inkling2_parallax
-          #   ParallaxPreparationConfig/speculative_widths, ergo defaults, and SM87/SM110 allowlist
-          # - test_serve.py: intermediate batch buckets (6, 12, 24) and port 8000 bind without free_port()
-          # - test_speculative_graph_budget.py: intermediate batch buckets (6, 12, 24)
+          # Recipe alias resolution still imports torch through Inkling 2's frontend contract.
+          # Keep the two import-isolation checks deselected until declaration imports are lazy.
           .venv/bin/python -m pytest tests/cli \
             --deselect=tests/cli/test_help.py::test_help_for_all_aliases_and_repositories_needs_no_model_dependencies \
             --deselect=tests/cli/test_models.py::test_declarations_import_without_model_dependencies \
-            --deselect="tests/cli/test_mtp_only.py::test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs[False-deepseek41]" \
-            --deselect="tests/cli/test_mtp_only.py::test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs[True-deepseek41]" \
-            --deselect="tests/cli/test_mtp_only.py::test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs[False-inkling2_parallax]" \
-            --deselect="tests/cli/test_mtp_only.py::test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs[True-inkling2_parallax]" \
-            --deselect=tests/cli/test_planning.py::test_cli_plan_resolves_recipe_configuration_and_flag_defaults \
-            --deselect=tests/cli/test_planning.py::test_explicit_gpus_set_the_tensor_parallel_size \
-            --deselect="tests/cli/test_planning.py::test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields[deepseek41]" \
-            --deselect="tests/cli/test_planning.py::test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields[inkling2_parallax]" \
-            --deselect=tests/cli/test_serve.py::test_mixed_prefill_opt_in_reaches_export \
-            --deselect="tests/cli/test_serve.py::test_moe_decode_a16_flag_reaches_preparation[flag0-False-debug-serve]" \
-            --deselect="tests/cli/test_serve.py::test_moe_decode_a16_flag_reaches_preparation[flag1-True-debug-serve]" \
-            --deselect="tests/cli/test_serve.py::test_moe_decode_a16_flag_reaches_preparation[flag2-False-debug-serve]" \
-            --deselect=tests/cli/test_speculative_graph_budget.py::test_planning_rejects_graph_budget_below_required_endpoints \
-            --deselect="tests/cli/test_speculative_graph_budget.py::test_rebuild_metadata_preserves_the_selected_physical_graph_catalog[12]" \
             -q -ra
       - name: Run component contract tests
         env:
@@ -200,29 +182,14 @@ jobs:
           export XDG_CONFIG_HOME="$test_home/config"
           export HF_HOME="$test_home/hf"
           export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
-          # Modules requiring CUDA devices, a Helios checkout, or incompatible tuning contracts are ignored;
-          # collecting CPU modules use targeted function-level deselections so other tests still run.
+          # Template tests use FLARE_TEST_TEMPLATE_DIR when provided and skip missing fixtures otherwise.
+          # Two parametrizations require canonical template bytes that are not available offline:
+          # - Muse Spark has no prepared fixture in the offline template bundle.
+          # - Nemotron Super's patch is absent from the pinned fixture generator.
           .venv/bin/python -m pytest tests/preparation \
             --ignore-glob="*_cuda.py" \
-            --ignore=tests/preparation/test_rebuild_manifest.py \
-            --ignore=tests/preparation/test_native_recipe_contract.py \
-            --ignore=tests/preparation/test_template_patches.py \
-            --ignore=tests/preparation/test_tuning.py \
-            --deselect=tests/preparation/test_benchmark_selection.py::test_subset_contract_without_decode \
-            --deselect=tests/preparation/test_capture_progress.py::test_complete_deepseek_catalog_is_rendered_without_losing_shapes \
-            --deselect=tests/preparation/test_collectives.py::test_collective_timing_waits_for_a_compiling_peer \
-            --deselect=tests/preparation/test_collectives.py::test_collective_race_contributions_are_exchanged_without_sharding \
-            --deselect=tests/preparation/test_collectives.py::test_peers_adopt_rank_zero_selections_and_disagreement_fails \
-            --deselect=tests/preparation/test_collectives.py::test_create_all_reduce_runtime_uses_static_pcie_channel \
-            --deselect=tests/preparation/test_contract.py::test_recipe_declares_sources_storage_cursors_and_frontend \
-            --deselect=tests/preparation/test_frontend_metadata.py::test_default_mode_uses_manually_declared_model_card_sampling \
-            --deselect=tests/preparation/test_frontend_metadata.py::test_glm_image_profile_validates_checkpoint_structure \
-            --deselect=tests/preparation/test_frontend_metadata.py::test_padded_grid_image_profile_validates_processor_and_vision_configs \
-            --deselect=tests/preparation/test_frontend_metadata.py::test_typed_settings_survive_publication_and_tensor_parallel_assembly \
-            --deselect=tests/preparation/test_model_tree.py::test_required_transformers_release_matches_the_prepare_pin \
-            --deselect=tests/preparation/test_selection_reconciliation.py::test_common_plans_reconcile_before_scratch_binding \
-            --deselect=tests/preparation/test_selection_reconciliation.py::test_duplicate_declarations_do_not_hide_local_disagreement \
-            --deselect=tests/preparation/test_weight_declarations.py::test_declared_container_fields_exist_on_their_dataclasses \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[muse_spark/chat_template.patch.json]" \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[nemotron_h/chat_template.super.patch.json]" \
             -q -ra
       - name: Run CPU collective channel sizing contracts
         env:
@@ -231,7 +198,9 @@ jobs:
         run: |
           .venv/bin/python -m pytest -q -ra \
             tests/recipes/test_oneshot_allreduce_channel_sizing.py \
-            tests/recipes/test_deepseek4_hosts.py
+            tests/recipes/test_deepseek4_hosts.py \
+            tests/recipes/test_steering_sidecar.py \
+            tests/recipes/test_glm53_steering_sidecar.py
 
   depends-on-gate:
     needs: [resolve-depends-on]

@@ -795,6 +795,8 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         (5120, 1, True, False),
         (5120, 1, False, True),
         (2560, 2, True, False),
+        (4096, 1, True, False),
+        (4096, 2, True, False),
     ):
         src = ASTSource(
             fn=_project_subspace_steering_kernel,

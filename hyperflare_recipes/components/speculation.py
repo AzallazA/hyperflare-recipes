@@ -43,26 +43,42 @@ DRAFT_RNG_DOMAIN = 0x4D54505F44524146
 # them over many programs instead of one serial program per row.
 VOCABULARY_SLICES = 128
 _SCORE_BLOCK = 4096
+_LOGPROB_GATHER_BLOCK = 1024
 
 
 @triton.jit
 def _target_scores_kernel(
     Logits, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled,
+    TokenLimits, SampleIndices,
     Scores, BlockMax,
-    hist_stride, mask_row_stride, mask_col_stride, candidate_stride,
+    hist_stride, mask_row_stride, mask_col_stride, candidate_stride, packed_rows,
     CAPACITY: tl.constexpr, WIDTH: tl.constexpr, V: tl.constexpr,
     PREFIX_OFFSET: tl.constexpr, MAX_PREFIX: tl.constexpr,
-    HAS_3D_GRAMMAR: tl.constexpr, BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
+    HAS_3D_GRAMMAR: tl.constexpr, HAS_TOKEN_LIMITS: tl.constexpr,
+    HAS_SAMPLE_INDICES: tl.constexpr, COL_OFFSET: tl.constexpr,
+    BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
 ):
     pid0 = tl.program_id(0)
     block = tl.program_id(1)
     row = pid0 // WIDTH
     col = pid0 % WIDTH
+    if HAS_TOKEN_LIMITS:
+        if col + COL_OFFSET >= tl.load(TokenLimits + row):
+            tl.store(BlockMax + pid0 * BLOCKS + block, float("nan"))
+            return
     prefix = col + PREFIX_OFFSET
     safe = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
     token = block * BLOCK + tl.arange(0, BLOCK)
     inside = token < V
-    score = tl.load(Logits + pid0.to(tl.int64) * V + token, mask=inside, other=0.).to(tl.float32)
+    if HAS_SAMPLE_INDICES:
+        raw_row = tl.load(SampleIndices + pid0).to(tl.int64)
+        if (raw_row < 0) | (raw_row >= packed_rows):
+            tl.store(BlockMax + pid0 * BLOCKS + block, float("nan"))
+            return
+        logit_row = raw_row
+    else:
+        logit_row = pid0.to(tl.int64)
+    score = tl.load(Logits + logit_row * V + token, mask=inside, other=0.).to(tl.float32)
     temperature = tl.load(Params + safe * 6)
     repetition = tl.load(Params + safe * 6 + 3)
     presence = tl.load(Params + safe * 6 + 4)
@@ -164,6 +180,30 @@ def _mask_invalid_scores(Scores, Valid, V: tl.constexpr, BLOCK: tl.constexpr):
     inside = token < V
     val = tl.where(token == 0, 0., -float("inf"))
     tl.store(Scores + pid0.to(tl.int64) * V + token, val, mask=inside)
+
+
+@triton.jit
+def _requested_logit_row_gather(
+    Logits, SampleIndices, Requested, Slots, Live, Gathered,
+    packed_rows,
+    V: tl.constexpr, WIDTH: tl.constexpr, CAPACITY: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid0 = tl.program_id(0)
+    block = tl.program_id(1)
+    row = pid0 // WIDTH
+    slot = tl.load(Slots + row).to(tl.int64)
+    live = tl.load(Live)
+    safe_slot = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
+    requested = (slot >= 0) & (slot < CAPACITY) & (row < live) & (tl.load(Requested + safe_slot) != 0)
+    if not requested:
+        return
+    source = tl.load(SampleIndices + pid0).to(tl.int64)
+    source = tl.minimum(tl.maximum(source, 0), packed_rows - 1)
+    ids = block * BLOCK + tl.arange(0, BLOCK)
+    inside = ids < V
+    values = tl.load(Logits + source * V + ids, mask=inside)
+    tl.store(Gathered + pid0.to(tl.int64) * V + ids, values, mask=inside)
 
 
 @triton.jit
@@ -504,6 +544,16 @@ def _sliced(values: torch.Tensor) -> torch.Tensor:
     slices = VOCABULARY_SLICES if values.shape[-1] % VOCABULARY_SLICES == 0 else 1
     return values.unflatten(-1, (slices, values.shape[-1] // slices))
 
+def _compact_gather_operands_supported(logits, sample_indices, slots, requested) -> bool:
+    """Stride-one operands for _requested_logit_row_gather.
+
+    Compact target_logits and sample_indices are already validated contiguous by
+    PreparedSpeculativeStateCommit.__call__, while slots and the per-slot requested
+    flags are only read with stride one (the logprob reduction kernels make the same
+    assumption), so any strided operand falls back to the dense torch gather.
+    """
+    return (logits.is_contiguous() and sample_indices.is_contiguous()
+            and slots.is_contiguous() and requested.is_contiguous())
 
 def _tensor(value, shape, dtype, device, name):
     if value.shape != torch.Size(shape) or value.dtype != dtype or value.device != device or not value.is_contiguous():
@@ -609,12 +659,26 @@ class PreparedSpeculativeDistributions:
 
     def __init__(self, logits, requests, slots, generations, live_rows, candidate_prefix_ids,
                  *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, token_limits=None,
-                 workspace=None, chunk_width=None):
-        batch, width, vocab = logits.shape
-        _geometry(batch, width)
+                 workspace=None, chunk_width=None, sample_indices=None, batch=None, width=None):
         device = logits.device
-        if logits.dtype not in (torch.float32, torch.bfloat16) or not logits.is_contiguous() or vocab != requests.vocab_size:
-            raise ValueError("conditional logits require contiguous FP32/BF16 [B,W,vocabulary]")
+        if sample_indices is not None:
+            if logits.ndim != 2 or logits.shape[0] < 1:
+                raise ValueError("compact conditional logits require non-empty 2D [tokens,vocabulary]")
+            if type(batch) is not int or type(width) is not int:
+                raise ValueError("compact conditional logits require integer batch and width")
+            vocab = logits.shape[1]
+            _geometry(batch, width)
+            if logits.dtype not in (torch.float32, torch.bfloat16) or not logits.is_contiguous() or vocab != requests.vocab_size:
+                raise ValueError("conditional logits require contiguous FP32/BF16 [tokens,vocabulary]")
+            _tensor(sample_indices, (batch * width,), torch.int64, device, "sample_indices")
+        else:
+            batch, width, vocab = logits.shape
+            _geometry(batch, width)
+            if logits.dtype not in (torch.float32, torch.bfloat16) or not logits.is_contiguous() or vocab != requests.vocab_size:
+                raise ValueError("conditional logits require contiguous FP32/BF16 [B,W,vocabulary]")
+        self.batch, self.width = batch, width
+        self.sample_indices = sample_indices
+        self._has_sample_indices = sample_indices is not None
         _metadata(requests, slots, generations, live_rows, batch, device)
         if candidate_prefix_ids.ndim != 2 or candidate_prefix_ids.shape[0] != batch:
             raise ValueError("candidate_prefix_ids requires [B,K]")
@@ -658,21 +722,89 @@ class PreparedSpeculativeDistributions:
         self._prepared = False
 
     def prepare_scores(self):
+        """Prepare scores directly into bound scratch; scores are defined only where valid is True."""
+        if self.chunk_width < self.width:
+            raise ValueError("prepare_scores() is not supported when chunk_width < width; use run()")
         return self._prepare_scores({name: getattr(self, name) for name in self.layout}, self.logits)
 
+    def _validate_runtime_inputs(self, logits, *, candidates, slots, generations, live_rows, token_limits,
+                                 sample_indices, cur_width=None, col_offset=0):
+        state = self.state
+        if (token_limits is not None) != self._has_token_limits:
+            raise ValueError("distribution token limits must match the prepared contract")
+        if (sample_indices is not None) != self._has_sample_indices:
+            raise ValueError("distribution sample indices must match the prepared contract")
+        expected_device = state.histogram.device
+        batch = self.batch
+        width = self.width if cur_width is None else cur_width
+        vocab = state.vocab_size
+        eff_prefix_offset = self.prefix_offset + col_offset
+        _metadata(state, slots, generations, live_rows, batch, expected_device)
+        if (
+            candidates is None
+            or candidates.ndim != 2
+            or candidates.shape[0] != batch
+            or candidates.shape[1] < width - 1 + eff_prefix_offset
+            or candidates.dtype != torch.int64
+            or candidates.device != expected_device
+            or (candidates.shape[1] > 1 and candidates.stride(1) != 1)
+        ):
+            raise ValueError("candidate_prefix_ids requires unit-column-stride int64 [B,K] covering prefix on request device")
+        if sample_indices is not None:
+            if (
+                logits.ndim != 2
+                or logits.shape[0] < 1
+                or logits.shape[1] != vocab
+                or logits.dtype not in (torch.float32, torch.bfloat16)
+                or logits.device != expected_device
+                or not logits.is_contiguous()
+            ):
+                raise ValueError("compact conditional logits require contiguous non-empty 2D [tokens,vocabulary] on request device")
+            _tensor(sample_indices, (batch * width,), torch.int64, expected_device, "sample_indices")
+            packed_rows = logits.shape[0]
+        else:
+            if (
+                logits.ndim != 3
+                or logits.shape != (batch, width, vocab)
+                or logits.dtype not in (torch.float32, torch.bfloat16)
+                or logits.device != expected_device
+                or not logits.is_contiguous()
+            ):
+                raise ValueError("conditional logits require contiguous 3D [batch,width,vocabulary] on request device")
+            packed_rows = batch * width
+        if token_limits is not None:
+            _tensor(token_limits, (batch,), torch.int32, expected_device, "token_limits")
+        return batch, width, vocab, packed_rows
+
     def _prepare_scores(self, scratch, logits, *, candidates=None, slots=None, generations=None,
-                        live_rows=None, token_limits=None, col_offset=0, total_width=None):
+                        live_rows=None, token_limits=None, sample_indices=None, col_offset=0, total_width=None,
+                        cur_width=None, _validated_packed_rows=None):
         state = self.state
         candidates = self.candidates if candidates is None else candidates
         slots = self.slots if slots is None else slots
         generations = self.generations if generations is None else generations
         live_rows = self.live_rows if live_rows is None else live_rows
         token_limits = self.token_limits if token_limits is None else token_limits
-        if (token_limits is not None) != self._has_token_limits:
-            raise ValueError("distribution token limits must match the prepared contract")
+        sample_indices = self.sample_indices if sample_indices is None else sample_indices
         eff_prefix_offset = self.prefix_offset + col_offset
+        if _validated_packed_rows is None:
+            batch, width, vocab, packed_rows = self._validate_runtime_inputs(
+                logits,
+                candidates=candidates,
+                slots=slots,
+                generations=generations,
+                live_rows=live_rows,
+                token_limits=token_limits,
+                sample_indices=sample_indices,
+                cur_width=cur_width,
+                col_offset=col_offset,
+            )
+        else:
+            batch = self.batch
+            width = self.width if cur_width is None else cur_width
+            vocab = state.vocab_size
+            packed_rows = _validated_packed_rows
         if logits.device.type == "cuda":
-            batch, width, vocab = logits.shape
             eff_total_width = width if total_width is None else total_width
             blocks = triton.cdiv(vocab, _SCORE_BLOCK)
             block_count = max(16, triton.next_power_of_2(blocks))
@@ -686,11 +818,16 @@ class PreparedSpeculativeDistributions:
             block_max = torch.empty((batch * width, blocks), dtype=torch.float32, device=logits.device)
             torch.library.wrap_triton(_target_scores_kernel)[(batch * width, blocks)](
                 logits, state.histogram, candidates, slots, state.parameters,
-                gmask, state.grammar_enabled, scratch["scores"], block_max,
-                state.histogram.stride(0), g_row_stride, g_col_stride, candidates.stride(0),
+                gmask, state.grammar_enabled,
+                slots if token_limits is None else token_limits,
+                slots if sample_indices is None else sample_indices,
+                scratch["scores"], block_max,
+                state.histogram.stride(0), g_row_stride, g_col_stride, candidates.stride(0), packed_rows,
                 CAPACITY=state.capacity, WIDTH=width, V=vocab,
                 PREFIX_OFFSET=eff_prefix_offset, MAX_PREFIX=max_prefix,
-                HAS_3D_GRAMMAR=has_3d, BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
+                HAS_3D_GRAMMAR=has_3d, HAS_TOKEN_LIMITS=token_limits is not None,
+                HAS_SAMPLE_INDICES=sample_indices is not None, COL_OFFSET=col_offset,
+                BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
                 enable_fp_fusion=False,
             )
             torch.library.wrap_triton(_target_scores_finish)[(batch * width,)](
@@ -709,14 +846,14 @@ class PreparedSpeculativeDistributions:
             )
             safe = slots.long().clamp(0, state.capacity - 1)
             return safe, state.parameters[safe]
-        rows = self.rows if self.rows is not None else torch.arange(logits.shape[0], device=logits.device)
-        columns = torch.arange(col_offset, col_offset + logits.shape[1], device=logits.device)
-        eff_total_width = logits.shape[1] if total_width is None else total_width
+        rows = self.rows if self.rows is not None else torch.arange(batch, device=logits.device)
+        columns = torch.arange(col_offset, col_offset + width, device=logits.device)
+        eff_total_width = width if total_width is None else total_width
         safe, live = _live(state, slots, generations, live_rows, rows)
         counts = state.histogram[safe, None, :]
         prefix = columns + self.prefix_offset
         prefix_valid = torch.ones_like(scratch["valid"])
-        for index in range(logits.shape[1] - 1 + eff_prefix_offset):
+        for index in range(width - 1 + eff_prefix_offset):
             ids = candidates[:, index]
             used = index < prefix
             valid = (ids >= 0) & (ids < state.vocab_size)
@@ -725,7 +862,13 @@ class PreparedSpeculativeDistributions:
             additions = matches & valid[:, None, None] & used[None, :, None]
             counts = counts + additions.to(torch.int32)
         params = state.parameters[safe]
-        scores = logits.float()
+        if sample_indices is not None:
+            raw_rows = sample_indices.long().view(batch, width)
+            row_ok = (raw_rows >= 0) & (raw_rows < packed_rows)
+            safe_rows = raw_rows.clamp(0, packed_rows - 1)
+            scores = torch.where(row_ok[:, :, None], logits[safe_rows].float(), torch.nan)
+        else:
+            scores = logits.float()
         penalty = params[:, None, 3:4]
         adjusted = torch.where(scores > 0, scores / penalty, scores * penalty)
         scores = torch.where(counts > 0, adjusted, scores)
@@ -781,13 +924,28 @@ class PreparedSpeculativeDistributions:
         if dynamic_inputs:
             self.slots = self.generations = self.live_rows = self.token_limits = None
         self.normalization.functional()
-        self.candidates = self.rows = self.columns = None
+        self.candidates = self.sample_indices = self.rows = self.columns = None
         return self
 
-    def run(self, scratch, logits, *, candidates=None, slots=None, generations=None, live_rows=None, token_limits=None):
+    def run(self, scratch, logits, *, candidates=None, slots=None, generations=None, live_rows=None,
+            token_limits=None, sample_indices=None):
         if not self._prepared:
             raise RuntimeError("probability filtering requires prepare() before capture")
-        batch, width, vocab = logits.shape
+        eff_candidates = self.candidates if candidates is None else candidates
+        eff_slots = self.slots if slots is None else slots
+        eff_generations = self.generations if generations is None else generations
+        eff_live_rows = self.live_rows if live_rows is None else live_rows
+        eff_limits = self.token_limits if token_limits is None else token_limits
+        eff_indices = self.sample_indices if sample_indices is None else sample_indices
+        batch, width, vocab, packed_rows = self._validate_runtime_inputs(
+            logits,
+            candidates=eff_candidates,
+            slots=eff_slots,
+            generations=eff_generations,
+            live_rows=eff_live_rows,
+            token_limits=eff_limits,
+            sample_indices=eff_indices,
+        )
         cw = scratch["scores"].shape[1]
         probabilities = scratch["probabilities"]
         valid_full = scratch["valid"]
@@ -801,6 +959,7 @@ class PreparedSpeculativeDistributions:
             cur_w = c1 - c0
             if cur_w == width:
                 logits_c = logits
+                idx_c = eff_indices
                 scores_c = scratch["scores"]
                 probs_c = probabilities
                 valid_c = valid_full
@@ -809,7 +968,8 @@ class PreparedSpeculativeDistributions:
                 top_p_c = scratch["packed_top_p"]
                 copy_back = False
             elif batch == 1:
-                logits_c = logits[:, c0:c1]
+                logits_c = logits if eff_indices is not None else logits[:, c0:c1]
+                idx_c = None if eff_indices is None else eff_indices[c0:c1]
                 scores_c = scratch["scores"][:, :cur_w]
                 probs_c = probabilities[:, c0:c1]
                 valid_c = valid_full[:, c0:c1]
@@ -818,7 +978,12 @@ class PreparedSpeculativeDistributions:
                 top_p_c = scratch["packed_top_p"][:cur_w]
                 copy_back = False
             else:
-                logits_c = logits[:, c0:c1].contiguous()
+                logits_c = logits if eff_indices is not None else logits[:, c0:c1].contiguous()
+                idx_c = (
+                    None
+                    if eff_indices is None
+                    else eff_indices.view(batch, width)[:, c0:c1].reshape(-1).contiguous()
+                )
                 scores_c = scratch["scores"] if cur_w == cw else scratch["scores"][:, :cur_w].contiguous()
                 probs_c = torch.empty((batch, cur_w, vocab), dtype=torch.float32, device=logits.device)
                 valid_c = torch.empty((batch, cur_w), dtype=torch.bool, device=logits.device)
@@ -833,10 +998,12 @@ class PreparedSpeculativeDistributions:
                 packed_top_k=top_k_c,
                 packed_top_p=top_p_c,
             )
+            chunk_packed_rows = packed_rows if idx_c is not None else batch * cur_w
             _, params = self._prepare_scores(
-                chunk_scratch, logits_c, candidates=candidates, slots=slots,
-                generations=generations, live_rows=live_rows, token_limits=token_limits,
-                col_offset=c0, total_width=width,
+                chunk_scratch, logits_c, candidates=eff_candidates, slots=eff_slots,
+                generations=eff_generations, live_rows=eff_live_rows, token_limits=eff_limits,
+                sample_indices=idx_c, col_offset=c0, total_width=width, cur_width=cur_w,
+                _validated_packed_rows=chunk_packed_rows,
             )
             if logits.device.type == "cuda":
                 torch.library.wrap_triton(_mask_invalid_scores)[(batch * cur_w, triton.cdiv(vocab, _SCORE_BLOCK))](
@@ -1145,7 +1312,7 @@ class PreparedSpeculativeStateCommit:
     def __init__(self, requests: DeviceRequestState, acceptance: SpeculativeAcceptance,
                  input_ids, slots, generations, live_rows, completion, frame_index,
                  submission_sequence, *, logits=None, logprobs=None, rng=None, draft_context_lag=1, token_limits=None, buffers=None,
-                 verification_width=None):
+                 verification_width=None, compact_logits=False):
         records = None if completion is None else completion.records
         batch, width = input_ids.shape
         tokens = width if completion is None else completion.token_capacity
@@ -1175,13 +1342,26 @@ class PreparedSpeculativeStateCommit:
         if token_limits is not None:
             _tensor(token_limits, (batch,), torch.int32, device, "token_limits")
         self.token_limits = token_limits
+        self._batch = batch
+        self._width = width
+        self._replicated_compact_logits = bool(compact_logits and completion is not None and logprobs is None)
         if completion is None:
             if logits is not None or logprobs is not None:
                 raise ValueError("private state commit does not publish logprobs")
         elif logprobs is None:
             if logits is None or logits.dtype not in (torch.bfloat16, torch.float32):
                 raise ValueError("target_logits requires BF16 or FP32 storage")
-            _tensor(logits, (batch, width, requests.vocab_size), logits.dtype, device, "target_logits")
+            if self._replicated_compact_logits:
+                if (
+                    logits.ndim != 2
+                    or logits.shape[0] < 1
+                    or logits.shape[1] != requests.vocab_size
+                    or logits.device != device
+                    or not logits.is_contiguous()
+                ):
+                    raise ValueError("compact target_logits requires contiguous non-empty 2D [tokens,vocabulary] on request device")
+            else:
+                _tensor(logits, (batch, width, requests.vocab_size), logits.dtype, device, "target_logits")
         elif logits is not None:
             raise ValueError("raw target logits and a prepared logprob reduction are mutually exclusive")
         elif not callable(logprobs) or not callable(getattr(logprobs, "prepare", None)):
@@ -1198,7 +1378,12 @@ class PreparedSpeculativeStateCommit:
             for name in ("generation", "target_offset"):
                 _tensor(getattr(rng, name), (requests.capacity,), torch.int64, device, f"rng.{name}")
         self.requested = None if completion is None else completion.requested
-        self.logprobs = None if completion is None else (PreparedLogprobs(logits, completion, slots, generations, live_rows, frame_index)
+        logprob_logits = (
+            torch.empty((batch, width, requests.vocab_size), dtype=logits.dtype, device=device)
+            if self._replicated_compact_logits
+            else logits
+        )
+        self.logprobs = None if completion is None else (PreparedLogprobs(logprob_logits, completion, slots, generations, live_rows, frame_index)
                         if logprobs is None else logprobs)
         self.state, self.acceptance, self.inputs, self.slots = requests, acceptance, input_ids, slots
         self.generations, self.live, self.records, self.frame, self.sequence = generations, live_rows, records, frame_index, submission_sequence
@@ -1232,6 +1417,8 @@ class PreparedSpeculativeStateCommit:
     def prepare(self):
         if self.logprobs is not None:
             self.logprobs.prepare()
+            if self._replicated_compact_logits:
+                self.logprobs.release_logits()
 
     _output_names = ("emitted_ids", "committed_input_ids", "emitted_count", "accepted_count",
                      "accepted_drafts", "commit_column", "consumed_before", "generated_before", "history_before")
@@ -1256,6 +1443,44 @@ class PreparedSpeculativeStateCommit:
         self._functional = True
         return self
 
+    def _publish_logprobs(self, logits, *, slots, generations, live_rows, sample_indices):
+        if self._replicated_compact_logits:
+            gathered = self._gather_compact_logprobs(logits, slots, live_rows, sample_indices)
+            self.logprobs.run(gathered, slots=slots, generations=generations, live_rows=live_rows)
+        elif logits is None:
+            self.logprobs()
+        elif sample_indices is not None:
+            self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows,
+                              sample_indices=sample_indices)
+        else:
+            self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
+
+    def _gather_compact_logprobs(self, logits, slots, live_rows, sample_indices):
+        """Materialize the dense [batch, width, vocab] reduction input from compact rows.
+
+        Captured replays cannot branch on request state, so the CUDA gather itself skips
+        rows whose slot did not request logprobs; the reduction kernels ignore those rows,
+        so unrequested rows are never copied (the capture pool still allocates the dense
+        [batch, width, vocab] buffer for PreparedLogprobs). Every operand the kernel reads with
+        stride one is guarded here, and any strided or non-CUDA operand falls back to the
+        dense torch gather, which accepts arbitrary strides.
+        """
+        if logits.device.type == "cuda" and _compact_gather_operands_supported(
+                logits, sample_indices, slots, self.requested):
+            vocab = logits.shape[1]
+            gathered = torch.empty((self._batch, self._width, vocab),
+                                   dtype=logits.dtype, device=logits.device)
+            blocks = triton.cdiv(vocab, _LOGPROB_GATHER_BLOCK)
+            torch.library.wrap_triton(_requested_logit_row_gather)[(self._batch * self._width, blocks)](
+                logits, sample_indices, self.requested, slots, live_rows, gathered,
+                logits.shape[0],
+                V=vocab, WIDTH=self._width, CAPACITY=self.requested.numel(),
+                BLOCK=_LOGPROB_GATHER_BLOCK,
+            )
+            return gathered
+        safe_indices = sample_indices.clamp(0, logits.shape[0] - 1)
+        return logits[safe_indices].view(self._batch, self._width, -1)
+
     def _logprobs_requested(self, slots, live_rows) -> bool:
         if self.requested is None:
             return False
@@ -1277,13 +1502,8 @@ class PreparedSpeculativeStateCommit:
 
     def _run_logprobs(self, logits, slots, generations, live_rows, sample_indices):
         if self.records is not None and self._logprobs_requested(slots, live_rows):
-            if logits is None:
-                self.logprobs()
-            elif sample_indices is not None:
-                self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows,
-                                  sample_indices=sample_indices)
-            else:
-                self.logprobs.run(logits, slots=slots, generations=generations, live_rows=live_rows)
+            self._publish_logprobs(logits, slots=slots, generations=generations,
+                                   live_rows=live_rows, sample_indices=sample_indices)
 
     def _can_fuse_triton(self, state, inputs, out) -> bool:
         batch, width = inputs.shape
@@ -1321,6 +1541,20 @@ class PreparedSpeculativeStateCommit:
         token_limits = self.token_limits if token_limits is None else token_limits
         acceptance = self.acceptance if acceptance is None else acceptance
         inputs = self.inputs if inputs is None else inputs
+        if self._replicated_compact_logits and self.records is not None:
+            if logits is None or sample_indices is None:
+                raise ValueError("replicated compact commit requires runtime logits and sample_indices")
+            expected_device = state.histogram.device
+            if (
+                logits.ndim != 2
+                or logits.shape[0] < 1
+                or logits.shape[1] != state.vocab_size
+                or logits.dtype not in (torch.bfloat16, torch.float32)
+                or logits.device != expected_device
+                or not logits.is_contiguous()
+            ):
+                raise ValueError("compact target_logits requires contiguous non-empty 2D [tokens,vocabulary] on request device")
+            _tensor(sample_indices, (self._batch * self._width,), torch.int64, expected_device, "sample_indices")
         if functional:
             output = {name: torch.empty_strided(shape, stride, dtype=dtype, device=inputs.device)
                       for name, (shape, stride, dtype) in self._output_layout.items()}

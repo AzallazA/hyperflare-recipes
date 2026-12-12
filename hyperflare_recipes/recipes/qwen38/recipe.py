@@ -90,6 +90,33 @@ class Qwen38Checkpoint(Checkpoint):
 
 
 @dataclass(frozen=True)
+class _RectangularOffloadSpeculation(SpeculationParameters):
+    @property
+    def widths(self) -> tuple[int, ...]:
+        # The rectangular Qwen catalog retains every prefix width that fits the token cap.
+        return tuple(range(1, self.draft_tokens + 2))
+
+
+@dataclass(frozen=True)
+class _QwenOffloadParameters(TieredMoeOffloadParameters):
+    def adjust_resolved(self, root, context):
+        resolved = super().adjust_resolved(root, context)
+        spec = resolved.speculation
+        if (not self.enabled or (context.command == "export" and not self.offload_only)
+                or spec is None or not spec.packed_verification or not spec.draft_tokens
+                or spec.graph_budget is not None
+                or not 1 <= resolved.max_concurrency <= resolved.max_concurrency_limit):
+            return resolved
+        # Planning fills an omitted packed budget from the resident declaration. Pass the
+        # selected deployment catalog instead, including the canonical budget at larger batches.
+        if resolved.packed_verification:
+            spec = replace(spec, graph_budget=spec.effective_graph_budget(resolved.max_concurrency))
+        else:
+            spec = _RectangularOffloadSpeculation(**({f.name: getattr(spec, f.name) for f in fields(spec) if f.init} | {"packed_verification": False}))
+        return replace(resolved, speculation=spec)
+
+
+@dataclass(frozen=True)
 class Qwen38Parameters(RecipeParameters):
     """Preparation parameters for Qwen3.8 Flash Next."""
 
@@ -105,7 +132,7 @@ class Qwen38Parameters(RecipeParameters):
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
     )
-    tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
+    tiered_moe_offload: TieredMoeOffloadParameters = _QwenOffloadParameters(
         offloaded_expert_bytes=67_947_724_800,
         default_predictor_model="qwen38",
     )
@@ -161,6 +188,13 @@ class Qwen38Parameters(RecipeParameters):
         help="store the target vocabulary head as MXFP8 while loading instead of BF16",
         status_label=lambda v: f"target head {v.upper()}" if v else None,
     )
+
+    @property
+    def packed_verification(self) -> bool:
+        spec = self.speculation
+        return bool(spec and spec.packed_verification and not (
+            self.tiered_moe_offload.enabled and self.max_concurrency <= 4 and spec.graph_budget is None
+        ))
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -503,6 +537,7 @@ RECIPE = Recipe(
             max_draft_tokens=7,
             token_capacity=128,
             packed_verification=True,
+            graph_budget=64,
             method="mtp",
             supported_methods=("mtp", "dflash2"),
         ),
@@ -598,13 +633,14 @@ QWEN4_35B_RECIPE = Recipe(
             max_draft_tokens=7,
             token_capacity=128,
             packed_verification=True,
+            graph_budget=64,
             method="mtp",
             supported_methods=("mtp", "dflash2"),
         ),
         vision=VisionParameters(),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
-        tiered_moe_offload=TieredMoeOffloadParameters(
+        tiered_moe_offload=_QwenOffloadParameters(
             offloaded_expert_bytes=18_119_393_280,
         ),
     ),

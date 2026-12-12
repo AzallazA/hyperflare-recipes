@@ -268,3 +268,88 @@ def test_draft_quantization_parameters_and_full_attention_config():
     assert draft.target_layers == (1, 18, 35, 51, 68, 85)
     assert draft.has_sink_bias is True
     assert draft.has_own_lm_head is False
+
+
+def test_expert_scale_compression_parameter_and_config_contracts(tmp_path):
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.nemotron_h.bootstrap import (
+        PreparationConfig,
+        _preparation_identity,
+        _preparation_identity_payload,
+    )
+    from hyperflare_recipes.recipes.nemotron_h.recipe import RECIPE
+    from hyperflare_recipes.recipes.nemotron_h.weights import NemotronWeightLoader
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+
+    bolt_ckpt, super_ckpt = RECIPE.checkpoints
+    assert bolt_ckpt.alias == "nemotron-bolt-24gb"
+    assert super_ckpt.alias == "nemotron-3.5-super-vl-nvfp4"
+    assert bolt_ckpt.scale_compressed_device_bytes == {}
+    assert super_ckpt.scale_compressed_device_bytes == {"csf": super_ckpt.device_bytes}
+
+    default_params = RECIPE.parameters
+    assert default_params.expert_scale_compression.encoding is None
+    csf_params = replace(
+        default_params,
+        expert_scale_compression=replace(default_params.expert_scale_compression, encoding="csf"),
+    )
+    super_ctx = ParameterContext(
+        recipe=RECIPE, checkpoint=super_ckpt, root=csf_params,
+        defaults=default_params, gpus=(), world_size=1,
+    )
+    csf_params.validate(super_ctx)
+    assert csf_params.expert_scale_compression.reproduction_args(super_ctx) == ["--expert-scale-compression", "csf"]
+
+    bolt_ctx = ParameterContext(
+        recipe=RECIPE, checkpoint=bolt_ckpt, root=csf_params,
+        defaults=default_params, gpus=(), world_size=1,
+    )
+    with pytest.raises(UsageError, match="does not prepare this scale encoding"):
+        csf_params.validate(bolt_ctx)
+
+    cfg = PreparationConfig(parameters=replace(csf_params, speculation=None))
+    assert cfg.expert_scale_compression == "csf"
+    with pytest.raises(ValueError, match="does not support NRV2 mock mode"):
+        PreparationConfig(parameters=replace(csf_params, speculation=None), nrv2_mock_mode="hybrid")
+    bad_params = replace(
+        default_params,
+        speculation=None,
+        expert_scale_compression=replace(default_params.expert_scale_compression, encoding="bogus"),
+    )
+    with pytest.raises(ValueError, match="must be None or 'csf'"):
+        PreparationConfig(parameters=bad_params)
+
+    # Preparation identity distinguishes CSF from native scale preparation without mutating native identity.
+    native_cfg = PreparationConfig(parameters=replace(default_params, speculation=None))
+    fake_weights_cfg = SimpleNamespace(text={"hidden_size": 256}, draft=None)
+    fake_manifest = SimpleNamespace(shards=(SimpleNamespace(header_sha256="aa" * 32),))
+    native_payload = _preparation_identity_payload(
+        fake_weights_cfg, fake_manifest, world_size=1, drafting=False, config=native_cfg,
+    )
+    csf_payload = _preparation_identity_payload(
+        fake_weights_cfg, fake_manifest, world_size=1, drafting=False, config=cfg,
+    )
+    assert "expert_scale_compression" not in native_payload
+    assert csf_payload["expert_scale_compression"] == "csf"
+    assert _preparation_identity(
+        fake_weights_cfg, fake_manifest, world_size=1, drafting=False, config=native_cfg,
+    ) != _preparation_identity(
+        fake_weights_cfg, fake_manifest, world_size=1, drafting=False, config=cfg,
+    )
+
+    # NemotronWeightLoader validates expert_scale_compression constructor guards on CPU
+    # (non-NVFP4-A4 layer rejection is covered on CUDA in test_moe_cuda.py).
+    stub_manifest = SimpleNamespace(snapshot=tmp_path, metadata_path=tmp_path)
+    with pytest.raises(ValueError, match="must be None or 'csf'"):
+        NemotronWeightLoader(
+            stub_manifest, "cuda:0", shard=TensorParallelShard(0, 1),
+            expert_scale_compression="bogus",
+        )
+    with pytest.raises(ValueError, match="does not support NRV2 mock mode"):
+        NemotronWeightLoader(
+            stub_manifest, "cuda:0", shard=TensorParallelShard(0, 1),
+            nrv2_mock_mode="hybrid", expert_scale_compression="csf",
+        )

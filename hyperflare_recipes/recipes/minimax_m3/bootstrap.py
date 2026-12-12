@@ -521,8 +521,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     for owner in (*declaration_owners, *((speculation,) if speculation is not None else ())):
         owner.scratch = owner.draft_scratch = None
     declaration_owners.clear()
-    # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
-    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     arena.release_preparation()

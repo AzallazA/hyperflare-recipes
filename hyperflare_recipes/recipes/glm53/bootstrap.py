@@ -184,6 +184,10 @@ class PreparationConfig(BasePreparationConfig):
     def draft_projection_quantization(self) -> str | None:
         return self.parameters.draft_projection_quantization
 
+    @property
+    def steering_sidecar(self) -> str | None:
+        return self.parameters.steering_sidecar
+
     def __post_init__(self):
         if not isinstance(self.parameters, Glm53Parameters):
             raise TypeError("GLM-5.3 PreparationConfig requires Glm53Parameters")
@@ -404,7 +408,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                                     draft_head_quantization=config.draft_head_quantization,
                                     draft_projection_quantization=config.draft_projection_quantization,
                                     language_model_only=config.language_model_only,
-                                    tiered_packer=tiered.packer)
+                                    tiered_packer=tiered.packer,
+                                    steering_sidecar=config.steering_sidecar)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     torch.cuda.empty_cache()
     if torch.cuda.get_device_properties(device).is_integrated:
@@ -439,7 +444,10 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             state_rows + 1, pages, device, mtp=config.mtp, storage=core_storage,
             maximum_pages=max_cache_pages, context_ranks=context_ranks, virtual=virtual_pages)
         requests = DeviceRequestState.allocate(device, vocab_size=154880, capacity=slots)
-        inputs = BatchInputs.allocate(config.prefill_chunk_size, blocks, device, capacity=slots)
+        has_steering = weights.steering is not None
+        inputs = BatchInputs.allocate(
+            config.prefill_chunk_size, blocks, device, capacity=slots, steering=has_steering
+        )
         admission = AdmissionBuffers.allocate(device, vocab_size=154880, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
@@ -527,6 +535,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             forward_namespace["draft_head_quantization"] = config.draft_head_quantization
         if config.draft_projection_quantization is not None:
             forward_namespace["draft_projection_quantization"] = config.draft_projection_quantization
+        if weights.steering is not None:
+            forward_namespace["steering_sidecar_sha256"] = weights.steering.sha256.hex()
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity = hashlib.sha256(json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
@@ -662,7 +672,9 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                     rows = 1 if mode == "prefill" else capacity
                     for graph_kind, sample in prefill_variants(kind, capacity, terminal_capacities):
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
-                        metadata[name] = DecoderMetadata.allocate(capacity, rows, blocks, device)
+                        metadata[name] = DecoderMetadata.allocate(
+                            capacity, rows, blocks, device, steering=has_steering
+                        )
                         storage = prefill_storage if mode == "prefill" else decoder_storage
                         scratch[name] = storage.rows(capacity, mode, sample_rows=rows)
                         feedback = (prefill_feedback[:capacity]
@@ -711,7 +723,12 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 resume = PreparedResume(weights, requests, pool, inputs, completion, frame, sequence,
                     rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator, session=session, name=name, workspace=arena)
-                add(name, resume, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                resume_inputs = (
+                    *row_inputs,
+                    *(("steering_scales",) if has_steering else ()),
+                    "sampling_grammar_mask",
+                )
+                add(name, resume, "resume", capacity, 1, resume_inputs, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     operation = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
@@ -887,7 +904,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         "frontend": prepare_frontend(snapshot, eos_token_ids=generation["eos_token_id"],
             image_spec=GLM53_IMAGE_SPEC if vision_state is not None else None, preprocessor=snapshot / "processor_config.json"),
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
-        "model_contract": prepare_contract(signatures, buffers, pool, page_tokens=config.page_tokens, draft_lag=1 if config.mtp else None, regions=cache_regions, image_slots=config.image_concurrency)}
+        "model_contract": prepare_contract(signatures, buffers, pool, page_tokens=config.page_tokens, draft_lag=1 if config.mtp else None, regions=cache_regions, image_slots=config.image_concurrency, steering=has_steering)}
     if config.mtp:
         server_config.update(speculative_widths=config.speculative_widths,
             speculative_token_capacity=speculative_token_capacity(config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
@@ -904,6 +921,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         'head': 'head',
         'mtp': 'mtp',
         'vision': 'vision',
+        **({'steering': 'steering'} if has_steering else {}),
     }
     return PreparedModel(rebuild_weights=declare_weights(weights, components=rebuild_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, resources=resources, session=session, **tiered_export,

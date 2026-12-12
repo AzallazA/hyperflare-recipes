@@ -8,6 +8,10 @@ from types import SimpleNamespace
 import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedChunkedAllReduce
+from hyperflare_recipes.components.inkling2_router_ops import (
+    PreparedInkling2SplitKRouter,
+    splitk_router_eligible,
+)
 from hyperflare_recipes.components.rms_norm import PreparedTorchRMSNorm
 from hyperflare_recipes.components.situ_experts import PreparedSiTUExperts
 from ignition.preparation.examples import declaration_tensor
@@ -19,6 +23,8 @@ from .vocabulary import PreparedLogits, embedding_rows, head_rows
 
 
 class PreparedLoopLayer(PreparedLayer):
+    splitk_router = None
+
     def __init__(self, layer, weights, text, pool, metadata, reduction, reduction_dtype, *, mode, tokens,
                  session, workspace, name, examples=None, cache_layer=None, messages=False,
                  core_offset=0, num_cross_pass_streams=0):
@@ -46,6 +52,26 @@ class PreparedLoopLayer(PreparedLayer):
                     num_streams=num_cross_pass_streams, tokens=tokens, hidden=text.hidden, eps=text.eps,
                     examples=examples) for i, (gate_w, norm_w) in enumerate(
                     zip((ctrl.q, ctrl.k, ctrl.v, ctrl.mlp), (*norms, weights.mlp_norm), strict=True)))
+
+    def _build_router(self, source, weights, text, metadata, *, tokens, session, name, example, examples=None):
+        if splitk_router_eligible(source, weights.router, weights.correction, text.experts_per_token):
+            self.router_dtype = weights.router.dtype
+            self.router_projection = None
+            self.router = None
+            self.splitk_router = PreparedInkling2SplitKRouter(
+                source, weights.router, weights.correction,
+                session=session, name=name + ".splitk_router", route_scale=text.route_scale,
+                num_valid_tokens=metadata.live_counts[:1], examples=examples,
+            ).functional(session=session)
+            return None
+        self.splitk_router = None
+        return super()._build_router(source, weights, text, metadata, tokens=tokens, session=session,
+                                     name=name, example=example, examples=examples)
+
+    def _route(self, mlp_input, metadata):
+        if self.splitk_router is not None:
+            return self.splitk_router(mlp_input, num_valid_tokens=metadata.live_counts[:1])
+        return super()._route(mlp_input, metadata)
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
         del source, routes, mode, session, workspace, name, example

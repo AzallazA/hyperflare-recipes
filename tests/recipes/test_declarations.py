@@ -53,7 +53,7 @@ def test_qwen_state_rows_and_pages_match_the_prepared_layouts(world_size):
 
     recipe = QWEN.recipe
     assert recipe.speculation == SpeculationParameters(
-        draft_tokens=5, max_draft_tokens=7, token_capacity=128, packed_verification=True,
+        draft_tokens=5, max_draft_tokens=7, token_capacity=128, packed_verification=True, graph_budget=64,
         method="mtp", supported_methods=("mtp", "dflash2"),
     ) and recipe.max_draft_tokens == 7
     assert recipe.speculation.adaptive

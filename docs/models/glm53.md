@@ -38,6 +38,9 @@ reasoning effort is `max`.
   `--row-shard-prefill`).
 - `--draft-projection-quantization nvfp4`: quantizes eligible BF16 MTP draft
   projections to NVFP4.
+- `--steering-sidecar PATH`: removes up to two orthonormal directions from
+  attention outputs scaled per request by `core_parameters.steering_scale` in
+  `[0, 1]`.
 - `--no-context-parallel`, `--no-stream-overlap`, `--native-dense-activations`.
 
 ## Prefill context transport race

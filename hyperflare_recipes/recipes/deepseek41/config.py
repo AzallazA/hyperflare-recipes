@@ -120,6 +120,13 @@ def replicated_attention_bytes(world_size, *, prompt_logprobs=False, mtp_only=Fa
 
 DFLY2_REPOSITORY = "AngelSlim/DS-V4.1-Flash-DFly2-B6"
 DFLY2_REVISION = "d08e55a6897b1974307ea9771038838de5986e66"
+DFLY2_DRAFT_DIRECTORY = "dfly2"
+DFLY2_ALLOW_PATTERNS = (
+    "config.json",
+    "model.safetensors",
+    "model.safetensors.index.json",
+    "model-*.safetensors",
+)
 
 
 @dataclass(frozen=True)

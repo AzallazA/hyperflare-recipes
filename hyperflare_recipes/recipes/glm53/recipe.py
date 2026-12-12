@@ -112,6 +112,17 @@ class Glm53Parameters(RecipeParameters):
         status_label=lambda v: f"draft projections {v.upper()}" if v else None,
         in_dict=False,
     )
+    steering_sidecar: str | None = param(
+        None,
+        flag="--steering-sidecar",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a safetensors steering sidecar removing up to two orthonormal directions from attention outputs,"
+             " scaled per request by core_parameters.steering_scale in [0, 1]",
+        status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
 
@@ -122,6 +133,10 @@ class Glm53Parameters(RecipeParameters):
             raise TypeError("row_shard_attention must be a boolean")
         if self.draft_projection_quantization not in (None, "nvfp4"):
             raise ValueError("draft_projection_quantization must be None or 'nvfp4'")
+        if self.steering_sidecar is not None and (
+            not isinstance(self.steering_sidecar, str) or not self.steering_sidecar.strip()
+        ):
+            raise ValueError("steering_sidecar must be None or a non-empty path string")
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
@@ -136,6 +151,10 @@ class Glm53Parameters(RecipeParameters):
                 raise UsageError("draft projection quantization requires positive learned draft depth")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
+        if self.steering_sidecar is not None:
+            sidecar_path = Path(self.steering_sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
         if self.row_shard_prefill:
             if context.world_size is not None:
                 if context.world_size < 2:

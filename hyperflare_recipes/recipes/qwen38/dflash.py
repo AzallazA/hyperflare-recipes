@@ -55,8 +55,9 @@ def draft_embedding(embedding, shard):
 class PreparedTargetState:
     """Translate packed verification rows to QSA, GDN and PLE metadata."""
 
-    def __init__(self, owner, metadata):
+    def __init__(self, owner, metadata, *, compact_logits: bool = False):
         self.owner, self.metadata = owner, metadata
+        self.compact_logits = bool(compact_logits)
         self.inputs, self.requests, self.pool = owner.inputs, owner.requests, owner.pool
         self.tokens, self.rows = metadata.token_ids.numel(), metadata.starts.numel()
         self.mode = "decode"
@@ -77,7 +78,8 @@ class PreparedTargetState:
 
     def prepare_hidden(self, hidden, sample):
         expected_hidden = self.owner.target_weights.geometry.hidden_size
-        if sample.shape != (self.metadata.sample_indices.numel(), expected_hidden):
+        expected_rows = self.tokens if self.compact_logits else self.metadata.sample_indices.numel()
+        if sample.shape != (expected_rows, expected_hidden):
             raise ValueError("Qwen DFlash2 sampling rows must match logical verification rows")
         self.hidden, self.sample = hidden, sample
 
@@ -127,7 +129,7 @@ class PreparedTargetState:
 
     def finish_runtime(self, runtime, hidden, residual):
         m = runtime.metadata
-        sample = hidden[m.sample_indices]
+        sample = hidden if self.compact_logits else hidden[m.sample_indices]
         if m.max_query_tokens == 1:
             self.retain_accepted(m.lengths)
         return sample
@@ -146,9 +148,11 @@ class PreparedTarget:
     """Expose Qwen's target forward to the shared speculative round."""
 
     def __init__(self, owner, scratch, metadata, *, session, name, workspace, mode,
-                 vocabulary_parallel=False, **collectives):
+                 vocabulary_parallel=False, compact_logits: bool = False, **collectives):
         self.session = session
-        self.state = PreparedTargetState(owner, metadata)
+        self.compact_logits = bool(compact_logits and not vocabulary_parallel)
+        self.state = PreparedTargetState(owner, metadata, compact_logits=self.compact_logits)
+        target_scratch = scratch.rows(self.state.tokens, self.state.tokens) if self.compact_logits else scratch
         wide = metadata.max_query_tokens > 1
         qsa_shard = (
             dict(qsa_gather_runtime=owner.qsa_gather_runtime, qsa_shard_mode="group")
@@ -157,7 +161,7 @@ class PreparedTarget:
                 and owner.context % (64 * owner.target_weights.shard.world_size) == 0)
             else {}
         )
-        self.forward = PreparedDecoder(owner.target_weights, scratch, self.state,
+        self.forward = PreparedDecoder(owner.target_weights, target_scratch, self.state,
             owner.cache, owner.rotary, owner.table, workspace,
             owner.completion, owner.frame, owner.sequence, session=session, name=name,
             max_cache_pages=owner.max_cache_pages, verification=True,
@@ -247,8 +251,8 @@ class SpeculativePreparation(DFlash2Preparation):
             text={"hidden_size": g.hidden_size, "vocab_size": g.vocab_size}, draft=draft_config),
             draft=draft_weights, shard=weights.shard)
 
-        def decoder(weights, tables, scratch, metadata, pool, **kwargs):
-            return PreparedTarget(self, scratch, metadata, **kwargs)
+        def decoder(weights, tables, scratch, metadata, pool, *, compact_logits=False, **kwargs):
+            return PreparedTarget(self, scratch, metadata, compact_logits=compact_logits, **kwargs)
 
         super().__init__(facade, pool, requests, inputs, scratch, decoder=decoder,
             embedding=draft_embedding,

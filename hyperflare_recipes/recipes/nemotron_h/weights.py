@@ -13,7 +13,12 @@ from types import MappingProxyType
 
 import torch
 
-from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range, prepare_experts_weights
+from hyperflare_recipes.components.weights import (
+    DirectWeightLoader,
+    _aligned_range,
+    prepare_experts_weights,
+    retained_storage_context,
+)
 from ignition.declaration import validate_relative_path
 from ignition.preparation.checkpoint import (
     CheckpointError,
@@ -128,18 +133,21 @@ class ModelWeights:
     allocated_bytes: int
     vision: object = None
     draft: object = None
+    scale_scratch: tuple[torch.Tensor, ...] = ()
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None,
-             nrv2_mock_mode=None, draft_body_quantization=None):
+             nrv2_mock_mode=None, draft_body_quantization=None, expert_scale_compression=None):
         before = allocated_tensor_bytes(device)
         with NemotronWeightLoader(manifest, device, shard=shard, progress=progress,
-                                  nrv2_mock_mode=nrv2_mock_mode) as loader:
+                                  nrv2_mock_mode=nrv2_mock_mode,
+                                  expert_scale_compression=expert_scale_compression) as loader:
             config = loader.config
             embedding = loader.load_embedding()
             norm = loader.load_tensor(PREFIX + ".norm_f.weight")
             head = loader.load_linear("language_model.lm_head", rows=shard.partition(config.vocabulary))
             layers = tuple(loader.load_layer(i) for i in range(len(config.layers)))
+            scale_scratch = loader.scale_scratch
         from .vision import VisionWeights
         vision = VisionWeights.load(manifest, device, progress=progress)
         draft = None
@@ -153,17 +161,32 @@ class ModelWeights:
                 draft_checkpoint, config.draft, device, shard=shard, progress=progress,
                 draft_body_quantization=draft_body_quantization,
             )
-        return cls(config, shard, embedding, norm, head, layers, allocated_tensor_bytes(device) - before, vision=vision, draft=draft)
+        return cls(
+            config, shard, embedding, norm, head, layers,
+            allocated_tensor_bytes(device) - before,
+            vision=vision, draft=draft, scale_scratch=scale_scratch,
+        )
 
 
 class NemotronWeightLoader(DirectWeightLoader):
-    def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, nrv2_mock_mode=None):
+    def __init__(self, manifest, device, *, shard, progress=None, prefixes=None,
+                 nrv2_mock_mode=None, expert_scale_compression=None):
         super().__init__(manifest, device, prefixes=prefixes, progress=progress)
         if nrv2_mock_mode is not None and nrv2_mock_mode not in NRV2_MOCK_MODES:
             raise ValueError(f"unsupported NRV2 mock mode: {nrv2_mock_mode!r}")
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError("Nemotron-H expert scale compression must be None or 'csf'")
+        if expert_scale_compression is not None and nrv2_mock_mode is not None:
+            raise ValueError("Nemotron-H expert scale compression does not support NRV2 mock mode")
         self.nrv2_mock_mode = nrv2_mock_mode
+        self.expert_scale_compression = expert_scale_compression
+        self.expert_scale_scratch = {}
         self.config, self.shard = ModelConfig.load(manifest.snapshot), shard
         self.config.validate_shard(shard)
+
+    @property
+    def scale_scratch(self) -> tuple[torch.Tensor, ...]:
+        return tuple(tensor for pair in self.expert_scale_scratch.values() for tensor in pair)
 
     @cached_property
     def quantization(self):
@@ -514,6 +537,10 @@ class NemotronWeightLoader(DirectWeightLoader):
             else:
                 nrv_spec = self._resolve_nrv_expert_spec(mixer, prefixes)
                 if nrv_spec is not None:
+                    if self.expert_scale_compression is not None:
+                        raise ValueError(
+                            f"{mixer}: expert scale compression requires NVFP4 A4 routed experts, got {nrv_spec[0].upper()}"
+                        )
                     nrv_fmt, nrv_group = nrv_spec
                     experts = self._load_nrv_experts(
                         prefixes, fmt=nrv_fmt, group_size=nrv_group,
@@ -523,16 +550,43 @@ class NemotronWeightLoader(DirectWeightLoader):
                 else:
                     fmt, mode = expert_format(self.quantization, f"{prefixes[0]}.up_proj")
                     if fmt in ("iq2_xxs", "q8_0"):
+                        if self.expert_scale_compression is not None:
+                            raise ValueError(
+                                f"{mixer}: expert scale compression requires NVFP4 A4 routed experts, got {fmt.upper()}"
+                            )
                         experts = self.load_block_quant_experts(
                             prefixes, hidden_size=latent, intermediate_size=inter,
                             intermediate_range=shard.partition(inter, alignment=256 if fmt == "iq2_xxs" else 32),
                         )
                     else:
+                        if self.expert_scale_compression is not None and (fmt != "nvfp4" or mode != "a4"):
+                            raise ValueError(
+                                f"{mixer}: expert scale compression requires NVFP4 A4 routed experts, "
+                                f"got {fmt.upper()} {mode.upper()}"
+                            )
+                        extent = shard.partition(inter, alignment=16 if fmt == "nvfp4" else 32)
+                        scale_scratch = None
+                        if self.expert_scale_compression is not None:
+                            padded_local = (extent[1] - extent[0] + 127) // 128 * 128
+                            key = count, latent, padded_local
+                            if key not in self.expert_scale_scratch:
+                                w1_cols = ((latent // 16) + 3) // 4 * 4
+                                w2_rows = (latent + 127) // 128 * 128
+                                w2_cols = ((padded_local // 16) + 3) // 4 * 4
+                                with retained_storage_context():
+                                    self.expert_scale_scratch[key] = tuple(
+                                        torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device)
+                                        for shape in ((count, padded_local, w1_cols), (count, w2_rows, w2_cols))
+                                    )
+                            scale_scratch = self.expert_scale_scratch[key]
                         scales = _ungated_nvfp4_expert_scales(self._sources, prefixes) if fmt == "nvfp4" and mode == "a4" else None
                         experts = self.load_fp4_experts(
                             prefixes, hidden_size=latent, intermediate_size=inter,
-                            intermediate_range=shard.partition(inter, alignment=16 if fmt == "nvfp4" else 32),
-                            format=fmt, activation_mode=mode, projection_names=("up_proj", "down_proj"),
+                            intermediate_range=extent,
+                            format=fmt, activation_mode=mode,
+                            scale_compression=self.expert_scale_compression,
+                            scale_scratch=scale_scratch,
+                            projection_names=("up_proj", "down_proj"),
                             activation="relu2", scale_vectors=scales,
                         )
                 shared_up_prefix = mixer + ".shared_experts.up_proj"

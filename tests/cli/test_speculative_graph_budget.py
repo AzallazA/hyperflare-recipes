@@ -187,3 +187,63 @@ def test_qwen_dense_packed_budget_overrides_preserve_token_capacity(alias):
     assert selected("--speculative-graph-budget", "32", "--speculative-token-capacity", "64", alias=alias) == replace(
         default, graph_budget=32, token_capacity=64,
     )
+
+
+@pytest.mark.parametrize("alias", ["qwen3.8-flash", "qwen4-35b-a3b"])
+@pytest.mark.parametrize("method", ["mtp", "dflash2"])
+@pytest.mark.parametrize("flags,concurrency,capacity,budget", [
+    ((), 32, 128, 64),
+    (("--enable-offload", "--offload-only"), 4, 8, None),
+    (("--enable-offload", "--offload-only", "--speculative-graph-budget", "64"), 4, 8, 64),
+    (("--enable-offload", "--offload-only", "--speculative-graph-budget", "16"), 4, 8, 16),
+    (("--enable-offload", "--offload-only", "--max-concurrency", "8"), 8, 8, None),
+])
+def test_qwen_prepares_resolved_catalog(monkeypatch, tmp_path, alias, method, flags, concurrency, capacity, budget):
+    from ignition import planning
+    from ignition.components.capacity import default_packed_graph_budget, parallel_speculative_shapes, speculative_shapes
+    from hyperflare_recipes.recipes.qwen38 import bootstrap
+
+    model = _declared(alias)
+    options = (*flags, "--offload-predictor", "none") if "--enable-offload" in flags else flags
+    params = selected_params("--speculative-method", method, *options, alias=alias)
+    gpu = planning.Gpu(0, "SM120", "GPU-test", 192 << 30, 192 << 30, (12, 0))
+    plan = planning.plan(model.recipe, model.checkpoint, (gpu,), parameters=params, selected=(0,))
+    # Stop at the checkpoint I/O and GPU loading boundaries, after the plan selects the catalog.
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda *args, **kwargs: str(tmp_path))
+    monkeypatch.setattr(bootstrap, "prepare_model", lambda snapshot, config, **kwargs: config)
+    config = model.recipe.prepare(tmp_path, plan, compile_forwards=True, kernel_cache=None, progress=None)
+    widths = tuple(range(1, 7))
+    assert config.speculative_method == method and config.speculative_widths == widths
+    assert (config.max_active, config.speculative_token_capacity) == (concurrency, capacity)
+    if concurrency == 4 and budget is None:
+        expected = tuple((b, w, b * w) for b, w in speculative_shapes(concurrency, widths, capacity))
+        assert not plan.speculation.packed_verification and config.speculative_graph_budget is None
+    else:
+        expected = parallel_speculative_shapes(concurrency, widths, capacity, budget)
+        assert config.speculative_graph_budget == (budget or default_packed_graph_budget(concurrency, 6, capacity))
+    assert config.speculative_round_shapes == expected
+    assert config.completion_token_capacity == 6
+
+
+def test_qwen_offload_budget_respects_concurrency_limit():
+    from ignition.components.capacity import default_packed_graph_budget
+
+    flags = ("--enable-offload", "--offload-only", "--offload-predictor", "none", "--max-concurrency")
+    params = selected_params(*flags, "64", alias="qwen3.8-flash")
+    spec = params.speculation
+    assert spec.graph_budget == default_packed_graph_budget(64, spec.draft_tokens + 1, spec.token_capacity)
+    with pytest.raises(UsageError, match=r"--max-concurrency.*1 through 64"):
+        selected_params(*flags, "65", alias="qwen3.8-flash")
+
+
+@pytest.mark.parametrize("flags,has_state", [(("--no-mtp",), False), (("--mtp-draft-tokens", "0"), True)])
+def test_qwen_disabled_drafting_has_no_graph_budget(flags, has_state):
+    from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig
+
+    alias = "qwen3.8-flash"
+    config = PreparationConfig(parameters=selected_params(*flags, alias=alias))
+    assert config.mtp is has_state
+    assert config.speculative_graph_budget is None and config.completion_token_capacity == 1
+    assert {w for _, w, _ in config.speculative_round_shapes} == ({1} if has_state else set())
+    with pytest.raises(UsageError, match="cannot accompany|positive draft depth"):
+        selected_params(*flags, "--speculative-graph-budget", "64", alias=alias)

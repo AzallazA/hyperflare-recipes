@@ -561,8 +561,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
             f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free"
         )
-    # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
-    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     # Tuning finalized the arena's bindings; run the registered preparation
     # releases (the staged-attention replay metadata) before capture. The arena

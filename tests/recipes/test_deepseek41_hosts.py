@@ -129,3 +129,155 @@ def test_draft_factory_uses_its_bf16_channel_without_changing_target(monkeypatch
     draft(vocabulary_runtime=target_runtime)
     assert calls[0]['vocabulary_runtime'] is draft_runtime
     assert target.keywords['mla_compute_mode'] == calls[0]['mla_compute_mode'] == 'bf16'
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["peer_download", "peer_local_subdir", "peer_embedded_missing", "rank0_no_download"],
+)
+def test_deepseek41_prepare_rank_resolves_peer_dfly2_checkpoint(tmp_path, monkeypatch, case):
+    import contextlib
+    import fnmatch
+    import json
+    from dataclasses import replace
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import torch
+    from ignition.parameters import SpeculationParameters
+    from hyperflare_recipes.components import tiered_moe_offload
+    from hyperflare_recipes.components import model as model_mod
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        DFLY2_DRAFT_DIRECTORY,
+        DFLY2_REPOSITORY,
+        DFLY2_REVISION,
+    )
+
+    class _StopAfterDflyInspect(RuntimeError):
+        pass
+
+    model_snapshot = tmp_path / "ds41_model"
+    model_snapshot.mkdir()
+    rank0_real = tmp_path / "rank0_mount" / "dfly2_cache"
+    rank0_link = tmp_path / "rank0_dfly_link"
+    rank0_link.symlink_to(rank0_real)
+    peer_hub_dfly = tmp_path / "peer_hub_dfly2"
+    peer_hub_dfly.mkdir()
+    peer_hub_link = tmp_path / "peer_hub_dfly_link"
+    peer_hub_link.symlink_to(peer_hub_dfly)
+    peer_hub_cache = str(tmp_path / "peer_hf_cache")
+    monkeypatch.setenv("HF_HUB_CACHE", peer_hub_cache)
+
+    if case in ("peer_local_subdir", "peer_download"):
+        bundled = model_snapshot / DFLY2_DRAFT_DIRECTORY
+        bundled.mkdir()
+        (bundled / "config.json").write_text("{}")
+        (bundled / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"w": "model-00001-of-00002.safetensors"}})
+        )
+        (bundled / "model-00001-of-00002.safetensors").write_text("")
+
+    downloads = []
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: downloads.append((repo, kw)) or str(peer_hub_link),
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(model_mod, "validate_max_position_embeddings", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        bootstrap,
+        "CollectivePreparation",
+        lambda _g: SimpleNamespace(spans_hosts=True),
+    )
+    monkeypatch.setattr(
+        tiered_moe_offload.TieredMoeAttachment,
+        "configure",
+        classmethod(
+            lambda cls, *a, **kw: SimpleNamespace(
+                enabled=False,
+                packer=None,
+                shares_resident_slabs=False,
+                bind_weights=lambda *a, **kw: None,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        bootstrap.ModelWeights,
+        "load",
+        staticmethod(lambda *a, **kw: SimpleNamespace(config=object(), head=object(), allocated_bytes=0)),
+    )
+
+    inspected = []
+
+    def fake_inspect(path):
+        inspected.append(Path(path))
+        if len(inspected) == 1:
+            return SimpleNamespace(snapshot=model_snapshot, metadata_path=model_snapshot, shards=())
+        raise _StopAfterDflyInspect()
+
+    monkeypatch.setattr(bootstrap, "inspect_indexed_checkpoint", fake_inspect)
+
+    params = replace(
+        recipe.RECIPE.parameters,
+        speculation=SpeculationParameters(
+            method="dfly2",
+            draft_tokens=5,
+            max_draft_tokens=5,
+            packed_verification=True,
+            draft_prefix_selection="gpu",
+        ),
+        vocabulary_parallel_sampling=True,
+    )
+    is_peer = case != "rank0_no_download"
+    config = bootstrap.PreparationConfig(
+        parameters=params,
+        devices=(0, 0, 0, 0),
+        hosts=("spark-0", "spark-1", "spark-2", "spark-3"),
+        draft_checkpoint=str(rank0_link),
+        draft_is_embedded=(case in ("peer_local_subdir", "peer_embedded_missing")),
+    )
+    storage = SimpleNamespace(transient=lambda: contextlib.nullcontext())
+
+    if case == "peer_embedded_missing":
+        with pytest.raises(FileNotFoundError, match="embedded draft checkpoint"):
+            bootstrap.prepare_rank(
+                model_snapshot,
+                config,
+                rank=1,
+                group=object(),
+                core_storage=storage,
+            )
+        assert downloads == []
+        return
+
+    with pytest.raises(_StopAfterDflyInspect):
+        bootstrap.prepare_rank(
+            model_snapshot,
+            config,
+            rank=1 if is_peer else 0,
+            group=object(),
+            core_storage=storage,
+        )
+
+    assert len(inspected) == 2
+    if case == "peer_download":
+        assert inspected[1] == peer_hub_dfly.resolve()
+        assert len(downloads) == 1
+        repo, kw = downloads[0]
+        assert repo == DFLY2_REPOSITORY
+        assert kw["revision"] == DFLY2_REVISION
+        assert kw["cache_dir"] == peer_hub_cache
+        patterns = kw["allow_patterns"]
+        for fname in (
+            "config.json",
+            "model.safetensors",
+            "model.safetensors.index.json",
+            "model-00001-of-00002.safetensors",
+        ):
+            assert any(fnmatch.fnmatch(fname, pat) for pat in patterns), fname
+    elif case == "peer_local_subdir":
+        assert inspected[1] == (model_snapshot / DFLY2_DRAFT_DIRECTORY).resolve()
+        assert downloads == []
+    else:
+        assert inspected[1] == rank0_real.resolve()
+        assert downloads == []

@@ -3505,3 +3505,484 @@ def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypa
     assert sync_unpack[:5] == (device_pool, unpack_scratch, ram_slot_byte_off, 2, 64)
     assert sync_unpack[experts_mod._ENABLE_RAM_WRITEBACK_ARG_INDEX] == 1
 
+
+def test_direct_pool_nvfp4_non_silu_activations_and_ungated_csf_contracts(monkeypatch):
+    """Direct-pool slab checks, runtime probes, CSF validation, and decode planning forward non-SiLU activations."""
+    from types import SimpleNamespace
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
+    import hyperflare_recipes.components.tiered_moe.ops as ops_mod
+    import hyperflare_recipes.components.tiered_moe.runtime as runtime_mod
+
+    H, inter, E, top_k = 512, 256, 8, 2
+
+    def _make_layout(*, activation, w13_layout, csf_resident=False, w1_rows_override=None,
+                     swiglu_limit=None, swiglu_clamp_after_silu=False, swiglu_alpha=None, swiglu_beta=None):
+        w1_rows = (inter if activation == "relu2" else 2 * inter) if w1_rows_override is None else w1_rows_override
+        b_w1 = w1_rows * (H // 2)
+        b_w2 = H * (inter // 2)
+        b_w1s = 0 if csf_resident else w1_rows * (H // 16)
+        b_w2s = 0 if csf_resident else H * (inter // 16)
+        slab_bytes = ((b_w1 + b_w2 + b_w1s + b_w2s + 255) // 256) * 256
+        return SimpleNamespace(
+            b_w1=b_w1,
+            b_w2=b_w2,
+            b_w1s=b_w1s,
+            b_w2s=b_w2s,
+            slab_bytes=slab_bytes,
+            w1_dtype=torch.uint8,
+            w2_dtype=torch.uint8,
+            csf_resident_scales=csf_resident,
+            template_impl_plan=SimpleNamespace(
+                quant_modes=("nvfp4",),
+                activation=activation,
+                w13_layout=w13_layout,
+                swiglu_limit=swiglu_limit,
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+            ),
+        )
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    cuda_dev = torch.device("cuda:0")
+
+    # Slab compatibility uses w1_rows = inter for ungated relu2 and 2 * inter for gated swigluoai_uninterleave.
+    relu2_layout = _make_layout(activation="relu2", w13_layout="w13")
+    relu2_wrong_rows = _make_layout(activation="relu2", w13_layout="w13", w1_rows_override=2 * inter)
+    oai_layout = _make_layout(
+        activation="swigluoai_uninterleave", w13_layout="w31",
+        swiglu_limit=7.0, swiglu_alpha=1.702, swiglu_beta=1.0,
+    )
+    unknown_layout = _make_layout(activation="unknown_act", w13_layout="w13")
+    assert runtime_mod.direct_pool_nvfp4_slab_compatible(
+        relu2_layout, hidden=H, inter=inter, device=cuda_dev, csf_resident=False
+    ) is True
+    assert runtime_mod.direct_pool_nvfp4_slab_compatible(
+        relu2_wrong_rows, hidden=H, inter=inter, device=cuda_dev, csf_resident=False
+    ) is False
+    assert runtime_mod.direct_pool_nvfp4_slab_compatible(
+        oai_layout, hidden=H, inter=inter, device=cuda_dev, csf_resident=False
+    ) is True
+    assert runtime_mod.direct_pool_nvfp4_slab_compatible(
+        unknown_layout, hidden=H, inter=inter, device=cuda_dev, csf_resident=False
+    ) is False
+
+    # supports_direct_pool_nvfp4 enables direct-pool decode for swigluoai_uninterleave and relu2
+    # even though prefill direct-pool remains silu-only.
+    cfg = SimpleNamespace(
+        hidden_size=H, intermediate_size=inter, num_experts=E, top_k=top_k,
+        s_active_decode=E, s_active_prefill=E, max_decode_tokens=8, predictor_mode="none",
+    )
+    assert runtime_mod.supports_direct_pool_nvfp4(cfg, oai_layout, cuda_dev) is True
+    assert runtime_mod.supports_direct_pool_nvfp4(cfg, relu2_layout, cuda_dev) is True
+    assert runtime_mod.supports_direct_pool_nvfp4(
+        cfg, _make_layout(activation="relu2", w13_layout="w13", csf_resident=True), cuda_dev
+    ) is True
+
+    # validate_and_slice_resident_csf validates rows=inter for relu2 and rows=2*inter for swigluoai_uninterleave.
+    import b12x._lib.quant.csf_blocks as csf_blocks_mod
+    import b12x.moe._shared.kernels.nvfp4_decode_tc as decode_tc_mod
+
+    validated_rows: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        decode_tc_mod,
+        "validate_nvfp4_decode_tc_csf_storage",
+        lambda _t, *, rows, columns, num_experts, device, name: validated_rows.append((name, rows)),
+    )
+    monkeypatch.setattr(
+        csf_blocks_mod,
+        "BlockStorageLayout",
+        lambda rows, cols, experts, fmt, group_records=True: SimpleNamespace(source_records=16),
+    )
+    dummy_csf = torch.zeros((64,), dtype=torch.uint8)
+    ops_mod.validate_and_slice_resident_csf(
+        dummy_csf, dummy_csf, hidden=H, inter=inter, num_experts=E, device=torch.device("cpu"), activation="relu2"
+    )
+    assert validated_rows[:2] == [("w1_csf", inter), ("w2_csf", H)]
+    validated_rows.clear()
+    ops_mod.validate_and_slice_resident_csf(
+        dummy_csf, dummy_csf, hidden=H, inter=inter, num_experts=E, device=torch.device("cpu"),
+        activation="swigluoai_uninterleave",
+    )
+    assert validated_rows[:2] == [("w1_csf", 2 * inter), ("w2_csf", H)]
+
+    # PreparedTieredRoutedExperts passes activation, swiglu_alpha, swiglu_beta into Nvfp4DecodeTcDirectPoolInvocation.
+    captured_invocations: list[object] = []
+
+    def _fake_plan_decode(invocation, *, device=None):
+        captured_invocations.append(invocation)
+        return SimpleNamespace(
+            request=lambda **kw: SimpleNamespace(name=kw["name"]),
+            scratch_specs=lambda: (),
+        )
+
+    monkeypatch.setattr(experts_mod, "direct_pool_nvfp4_slab_compatible", lambda *a, **kw: True)
+    monkeypatch.setattr(experts_mod.fused_moe, "plan_nvfp4_decode_tc_direct_pool", _fake_plan_decode)
+    monkeypatch.setattr(experts_mod, "declare", lambda *a, **kw: None)
+    monkeypatch.setattr(experts_mod, "register_finalizer", lambda *a, **kw: None)
+
+    for act, layout_name, alpha, beta, limit, csf_res in (
+        ("swigluoai_uninterleave", "w31", 1.702, 1.0, 7.0, True),
+        ("relu2", "w13", None, None, None, True),
+    ):
+        lay = SimpleNamespace(
+            a1_gscale=torch.ones((E,), dtype=torch.float32),
+            w1_alphas=torch.ones((E,), dtype=torch.float32),
+            a2_gscale=torch.ones((E,), dtype=torch.float32),
+            w2_alphas=torch.ones((E,), dtype=torch.float32),
+            w1_csf=dummy_csf if csf_res else None,
+            w2_csf=dummy_csf if csf_res else None,
+        )
+        rt = SimpleNamespace(
+            stream_handle=0,
+            is_trellis_p8=False,
+            layout=_make_layout(
+                activation=act, w13_layout=layout_name, csf_resident=csf_res,
+                swiglu_limit=limit, swiglu_alpha=alpha, swiglu_beta=beta,
+            ),
+            config=cfg,
+            layer_scales=(lay,),
+            horizons_for_layer=lambda _l: (-1, -1),
+            router_weights=(),
+            router_biases=(),
+            direct_pool_nvfp4=True,
+            device_pool=torch.zeros((16,), dtype=torch.uint8),
+            ensure_staging=lambda: object(),
+            staged_experts_weights=object(),
+        )
+        src = torch.zeros((2, H), dtype=torch.bfloat16)
+        ids = torch.zeros((2, top_k), dtype=torch.int32)
+        wts = torch.full((2, top_k), 0.5, dtype=torch.float32)
+        out = torch.zeros((2, H), dtype=torch.bfloat16)
+        prepared = experts_mod.PreparedTieredRoutedExperts(
+            src, rt, 0, ids, wts, out, session=None, name=f"dp_{act}",
+        )
+        assert prepared._use_direct_pool_decode is True
+        inv = captured_invocations[-1]
+        assert inv.activation == act
+        assert inv.w13_layout == layout_name
+        assert inv.swiglu_limit == limit
+        assert inv.swiglu_alpha == alpha
+        assert inv.swiglu_beta == beta
+        assert inv.csf_inline_scales is csf_res
+
+    # direct_pool_nvfp4_w13_layout maps w31 -> w13 when slabs were already normalized in place,
+    # while leaving template_impl_plan.w13_layout intact for staged b12x validation.
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+
+    norm_layout = SimpleNamespace(
+        template_impl_plan=SimpleNamespace(w13_layout="w31"),
+        template_w13_normalized=True,
+    )
+    raw_layout = SimpleNamespace(
+        template_impl_plan=SimpleNamespace(w13_layout="w31"),
+        template_w13_normalized=False,
+    )
+    assert runtime_mod.direct_pool_nvfp4_w13_layout(norm_layout) == "w13"
+    assert runtime_mod.direct_pool_nvfp4_w13_layout(raw_layout) == "w31"
+
+    # direct_pool_nvfp4_probe_kwargs forwards alpha/beta to both probes and limit/clamp only to decode.
+    pre_kw, dec_kw = runtime_mod.direct_pool_nvfp4_probe_kwargs(
+        oai_layout.template_impl_plan, csf_resident=True
+    )
+    assert pre_kw == {"csf_inline_scales": True, "swiglu_alpha": 1.702, "swiglu_beta": 1.0}
+    assert dec_kw == {
+        "csf_inline_scales": True,
+        "swiglu_alpha": 1.702,
+        "swiglu_beta": 1.0,
+        "swiglu_limit": 7.0,
+    }
+
+    # _scale_layout_metadata sizes CSF fallback staging buffers using activation-aware w1_rows
+    # and 128x4 F8_128x4 swizzle padding (relu2 uses inter rows; gated silu TP4 inter=160 pads 320 -> 384).
+    relu2_packer = packer_mod.TieredExpertExtentPacker(
+        packer_mod.TieredMoeConfig(
+            num_layers=1, num_experts=E, hidden_size=512, intermediate_size=256, top_k=top_k,
+            extents_dir="/tmp/unused_relu2",
+        )
+    )
+    w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = relu2_packer._scale_layout_metadata(
+        SimpleNamespace(plan=SimpleNamespace(activation="relu2"), w1_blockscale=None, w2_blockscale=None),
+        None,
+        None,
+        csf_resident=True,
+    )
+    assert (w1s_shape, w2s_shape, w1s_dtype, w2s_dtype) == (
+        (256, 32), (512, 16), torch.float8_e4m3fn, torch.float8_e4m3fn,
+    )
+    qwen_tp4_packer = packer_mod.TieredExpertExtentPacker(
+        packer_mod.TieredMoeConfig(
+            num_layers=1, num_experts=512, hidden_size=2560, intermediate_size=160, top_k=8,
+            extents_dir="/tmp/unused_qwen_tp4",
+        )
+    )
+    w1s_tp4, w2s_tp4, _, _ = qwen_tp4_packer._scale_layout_metadata(
+        SimpleNamespace(plan=SimpleNamespace(activation="silu"), w1_blockscale=None, w2_blockscale=None),
+        None,
+        None,
+        csf_resident=True,
+    )
+    assert (w1s_tp4, w2s_tp4) == ((384, 160), (2560, 12))
+
+    # _op_expand_csf_scales accepts 128x4 padded exp_w1s for non-128-aligned 2*inter (e.g. inter=160 -> 384 rows)
+    # and rejects mismatched gated vs ungated storage sizes.
+    import b12x._lib.quant.nvfp4_csf as nvfp4_csf_mod
+
+    recorded_planes: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        ops_mod,
+        "_kernel_mod",
+        lambda _cache_dir: SimpleNamespace(
+            tiered_moe_mask_csf_active_ids=lambda *a: None,
+            tiered_moe_gather_csf_scales=lambda *a: None,
+        ),
+    )
+    monkeypatch.setattr(
+        csf_blocks_mod,
+        "CsfBlockPayload",
+        lambda buf, *, rows, columns, num_experts, **kw: SimpleNamespace(
+            rows=rows, columns=columns, num_experts=num_experts,
+        ),
+    )
+    monkeypatch.setattr(
+        csf_blocks_mod,
+        "Nvfp4CompactBlockPlane",
+        lambda payload: SimpleNamespace(geometry=(payload.rows, payload.columns)),
+    )
+    monkeypatch.setattr(
+        nvfp4_csf_mod,
+        "compile_nvfp4_csf_pair",
+        lambda g1, g2, _is64: recorded_planes.extend((g1, g2)) or object(),
+    )
+    monkeypatch.setattr(nvfp4_csf_mod, "decode_nvfp4_csf_pair", lambda *a, **kw: None)
+
+    stub_i32 = torch.zeros((4,), dtype=torch.int32)
+    stub_u8 = torch.zeros((4,), dtype=torch.uint8)
+    padded_tp4_w1s = torch.empty((8, 384, 160), dtype=torch.uint8)
+    padded_tp4_w2s = torch.empty((8, 2560, 12), dtype=torch.uint8)
+    ops_mod._op_expand_csf_scales(
+        dummy_csf, dummy_csf, stub_i32[:1], stub_i32, stub_i32, stub_i32,
+        stub_u8, stub_u8, padded_tp4_w1s, padded_tp4_w2s,
+        8, 2560, 160, 320, 4, "/tmp",
+    )
+    assert recorded_planes == [(320, 160), (2560, 10)]
+
+    # Passing a gated 2*inter buffer with ungated w1_rows=inter fails closed.
+    with pytest.raises(ValueError, match="does not match padded F8_128x4"):
+        ops_mod._op_expand_csf_scales(
+            dummy_csf, dummy_csf, stub_i32[:1], stub_i32, stub_i32, stub_i32,
+            stub_u8, stub_u8, torch.empty((8, 512, 32), dtype=torch.uint8),
+            torch.empty((8, 512, 16), dtype=torch.uint8),
+            8, 512, 256, 256, 4, "/tmp",
+        )
+
+
+def test_tiered_packer_w13_normalized_manifest_reuse_and_mixed_layer_rejection(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+    import json
+
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+
+    @dataclass(frozen=True)
+    class _FakeGeom:
+        num_experts: int
+
+    @dataclass(frozen=True)
+    class _FakeImplPlan:
+        num_experts: int
+        activation: str = "swigluoai_uninterleave"
+        w13_layout: str = "w31"
+
+    @dataclass(frozen=True)
+    class _FakeOuterPlan:
+        geometry: _FakeGeom
+        _impl: _FakeImplPlan
+
+    @dataclass(frozen=True)
+    class _FakeImpl:
+        plan: _FakeImplPlan
+        a1_gscale: torch.Tensor
+        w1_fp4: torch.Tensor
+        w1_blockscale: torch.Tensor | None
+        w1_alphas: torch.Tensor
+        a2_gscale: torch.Tensor
+        w2_fp4: torch.Tensor
+        w2_blockscale: torch.Tensor | None
+        w2_alphas: torch.Tensor
+        representation: object = None
+        nvfp4_csf: object = None
+        a4_prefill_scales: bool = False
+        w13_normalized: bool = False
+
+    monkeypatch.setattr(packer_mod, "persistent_copy", lambda t: t.clone())
+    monkeypatch.setattr(packer_mod, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    impl_plan = _FakeImplPlan(num_experts=2)
+    outer_plan = _FakeOuterPlan(geometry=_FakeGeom(num_experts=2), _impl=impl_plan)
+
+    def _make_csf_prepared(*, w13_normalized: bool, w1_fill: int, csf_fill: int):
+        w1_csf_storage = torch.full((2, 32), csf_fill, dtype=torch.uint8)
+        w2_csf_storage = torch.full((2, 16), csf_fill + 1, dtype=torch.uint8)
+        nvfp4_csf = SimpleNamespace(
+            first=SimpleNamespace(scales=SimpleNamespace(storage=w1_csf_storage)),
+            second=SimpleNamespace(scales=SimpleNamespace(storage=w2_csf_storage)),
+        )
+        impl = _FakeImpl(
+            plan=impl_plan,
+            a1_gscale=torch.ones(2),
+            w1_fp4=torch.full((2, 64, 32), w1_fill, dtype=torch.uint8),
+            w1_blockscale=None,
+            w1_alphas=torch.ones(2),
+            a2_gscale=torch.ones(2),
+            w2_fp4=torch.full((2, 64, 16), w1_fill + 1, dtype=torch.uint8),
+            w2_blockscale=None,
+            w2_alphas=torch.ones(2),
+            nvfp4_csf=nvfp4_csf,
+            w13_normalized=w13_normalized,
+        )
+        return SimpleNamespace(
+            plan=outer_plan,
+            _impl=impl,
+            num_experts=2,
+            hidden_size=64,
+            intermediate_size=32,
+        )
+
+    def _cfg(extents_dir) -> TieredMoeConfig:
+        return TieredMoeConfig(
+            num_layers=2,
+            num_experts=2,
+            hidden_size=64,
+            intermediate_size=32,
+            top_k=1,
+            extents_dir=extents_dir,
+            predictor_mode="none",
+            s_active_decode=2,
+            s_active_prefill=2,
+        )
+
+    # 1. Mixed-layer w13_normalized must be rejected in both ingest_layer and attach_resident_layer.
+    mixed_ingest = packer_mod.TieredExpertExtentPacker(_cfg(tmp_path / "mixed_ingest"))
+    mixed_ingest.ingest_layer(0, _make_csf_prepared(w13_normalized=False, w1_fill=0x11, csf_fill=1), device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="layer 1.*w13_normalized"):
+        mixed_ingest.ingest_layer(1, _make_csf_prepared(w13_normalized=True, w1_fill=0x22, csf_fill=2), device=torch.device("cpu"))
+    mixed_ingest.close()
+
+    mixed_attach = packer_mod.TieredExpertExtentPacker(_cfg(tmp_path / "mixed_attach"))
+    mixed_attach.attach_resident_layer(0, _make_csf_prepared(w13_normalized=True, w1_fill=0x33, csf_fill=3))
+    with pytest.raises(ValueError, match="layer 1.*w13_normalized"):
+        mixed_attach.attach_resident_layer(1, _make_csf_prepared(w13_normalized=False, w1_fill=0x44, csf_fill=4))
+    mixed_attach.close()
+
+    # 2. Pack unnormalized slabs + resident CSF to disk and verify manifest + scale cache persistence.
+    extents_dir = tmp_path / "extents"
+    raw_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    for layer, (wf, cf) in enumerate(((0x11, 10), (0x12, 11))):
+        raw_packer.load_or_ingest(
+            layer,
+            lambda wf=wf, cf=cf: _make_csf_prepared(w13_normalized=False, w1_fill=wf, csf_fill=cf),
+            device=torch.device("cpu"),
+        )
+    _, raw_segs, raw_layout = raw_packer.finalize()
+    manifest_path = extents_dir / "extents_manifest.json"
+    scales_path = extents_dir / "layer_scales.pt"
+    assert json.loads(manifest_path.read_text())["w13_normalized"] is False
+    assert torch.load(scales_path, map_location="cpu", weights_only=True)["w13_normalized"] is False
+    assert raw_segs[0].read_bytes()[: raw_layout.b_w1] == bytes([0x11]) * raw_layout.b_w1
+
+    # 3. Flipping w13_normalized False -> True into the same dir must invalidate segments and cached scales.
+    norm_loads: list[int] = []
+    norm_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    norm_packer.load_or_ingest(
+        0,
+        lambda: norm_loads.append(0) or _make_csf_prepared(w13_normalized=True, w1_fill=0x31, csf_fill=30),
+        device=torch.device("cpu"),
+    )
+    assert norm_packer._reuse_existing is False
+    assert norm_packer.can_reuse_cached_scales(1) is False
+    norm_l1 = norm_packer.load_or_ingest(
+        1,
+        lambda: norm_loads.append(1) or _make_csf_prepared(w13_normalized=True, w1_fill=0x32, csf_fill=31),
+        device=torch.device("cpu"),
+    )
+    _, norm_segs, norm_layout = norm_packer.finalize()
+    assert norm_loads == [0, 1]
+    assert json.loads(manifest_path.read_text())["w13_normalized"] is True
+    assert torch.load(scales_path, map_location="cpu", weights_only=True)["w13_normalized"] is True
+    assert norm_segs[0].read_bytes()[: norm_layout.b_w1] == bytes([0x31]) * norm_layout.b_w1
+    assert torch.equal(norm_l1.w1_csf, torch.full((2, 32), 31, dtype=torch.uint8))
+
+    # 4. Subsequent w13_normalized=True run reuses both segments and cached CSF scales.
+    reuse_loads: list[int] = []
+    reuse_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    reuse_packer.load_or_ingest(
+        0,
+        lambda: reuse_loads.append(0) or _make_csf_prepared(w13_normalized=True, w1_fill=0x31, csf_fill=30),
+        device=torch.device("cpu"),
+    )
+    assert reuse_packer._reuse_existing is True
+    assert reuse_packer.can_reuse_cached_scales(1) is True
+    reuse_l1 = reuse_packer.load_or_ingest(
+        1,
+        lambda: reuse_loads.append(1) or _make_csf_prepared(w13_normalized=True, w1_fill=0x32, csf_fill=31),
+        device=torch.device("cpu"),
+    )
+    reuse_packer.finalize()
+    assert reuse_loads == [0]
+    assert torch.equal(reuse_l1.w1_csf, norm_l1.w1_csf)
+
+    # 5. Mismatched layer_scales.pt w13_normalized is rejected even if extents_manifest.json matches.
+    stale_scales = torch.load(scales_path, map_location="cpu", weights_only=True)
+    stale_scales["w13_normalized"] = False
+    torch.save(stale_scales, scales_path)
+    bad_scales_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    bad_scales_packer.load_or_ingest(
+        0,
+        lambda: _make_csf_prepared(w13_normalized=True, w1_fill=0x31, csf_fill=30),
+        device=torch.device("cpu"),
+    )
+    assert bad_scales_packer._reuse_existing is True
+    assert bad_scales_packer.can_reuse_cached_scales(1) is False
+    bad_scales_packer.close()
+
+    # 6. Flipping True -> False via attach_resident_layer rebuilds cleanly instead of failing byte verification.
+    attach_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    attach_packer.attach_resident_layer(0, _make_csf_prepared(w13_normalized=False, w1_fill=0x51, csf_fill=50))
+    assert attach_packer._reuse_existing is False
+    attach_packer.attach_resident_layer(1, _make_csf_prepared(w13_normalized=False, w1_fill=0x52, csf_fill=51))
+    _, rebuilt_segs, rebuilt_layout = attach_packer.finalize()
+    assert json.loads(manifest_path.read_text())["w13_normalized"] is False
+    assert rebuilt_segs[0].read_bytes()[: rebuilt_layout.b_w1] == bytes([0x51]) * rebuilt_layout.b_w1
+
+    # 7. Legacy manifest + scale cache without "w13_normalized" default to False:
+    #    w13_normalized=False reuses seamlessly, while w13_normalized=True rejects and rebuilds.
+    legacy_meta = json.loads(manifest_path.read_text())
+    legacy_meta.pop("w13_normalized", None)
+    manifest_path.write_text(json.dumps(legacy_meta))
+    legacy_scales = torch.load(scales_path, map_location="cpu", weights_only=True)
+    legacy_scales.pop("w13_normalized", None)
+    torch.save(legacy_scales, scales_path)
+
+    legacy_false = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    legacy_false.load_or_ingest(
+        0,
+        lambda: _make_csf_prepared(w13_normalized=False, w1_fill=0x51, csf_fill=50),
+        device=torch.device("cpu"),
+    )
+    assert legacy_false._reuse_existing is True
+    assert legacy_false.can_reuse_cached_scales(1) is True
+    legacy_false.close()
+
+    legacy_true = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    legacy_true.load_or_ingest(
+        0,
+        lambda: _make_csf_prepared(w13_normalized=True, w1_fill=0x61, csf_fill=60),
+        device=torch.device("cpu"),
+    )
+    assert legacy_true._reuse_existing is False
+    assert legacy_true.can_reuse_cached_scales(1) is False
+    legacy_true.close()
+
+
+

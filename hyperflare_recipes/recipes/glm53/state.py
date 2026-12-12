@@ -53,11 +53,29 @@ class DecoderMetadata:
     sample_indices: torch.Tensor
     recurrent: DeltaMetadata
     indexed: IndexMetadata
+    steering_scale: torch.Tensor | None = None
 
     @classmethod
-    def allocate(cls, tokens, sequences, blocks, device, *, samples=None, verification_columns=1):
+    def allocate(
+        cls,
+        tokens,
+        sequences,
+        blocks,
+        device,
+        *,
+        samples=None,
+        verification_columns=1,
+        steering: bool = False,
+    ):
         recurrent = DeltaMetadata.allocate(sequences, device, verification_columns=verification_columns)
         indexed = IndexMetadata.allocate(tokens, sequences, blocks, device)
-        return cls(torch.zeros(tokens, dtype=torch.int64, device=device),
-                   torch.zeros(sequences if samples is None else samples, dtype=torch.int64, device=device),
-                   recurrent, indexed)
+        steering_scale = (
+            torch.zeros((tokens, 1), dtype=torch.float32, device=device) if steering else None
+        )
+        return cls(
+            torch.zeros(tokens, dtype=torch.int64, device=device),
+            torch.zeros(sequences if samples is None else samples, dtype=torch.int64, device=device),
+            recurrent,
+            indexed,
+            steering_scale=steering_scale,
+        )

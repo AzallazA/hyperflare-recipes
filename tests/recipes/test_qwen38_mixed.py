@@ -35,7 +35,9 @@ def test_joint_catalog_covers_both_axes_without_cross_product(concurrency, width
     params = replace(
         PreparationConfig().parameters,
         max_concurrency=concurrency,
-        speculation=replace(RECIPE.speculation, draft_tokens=drafts, mtp_only=drafts > 0),
+        speculation=replace(RECIPE.speculation, draft_tokens=drafts, mtp_only=drafts > 0,
+                            graph_budget=RECIPE.speculation.graph_budget if drafts else None,
+                            packed_verification=drafts > 0),
         mixed_prefill=MixedPrefillParameters(enabled=True),
     )
     config = PreparationConfig(parameters=params)

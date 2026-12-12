@@ -4,12 +4,13 @@
 
 """Fixed native uploads and captured request metadata for GLM text forwards."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.components.sampling import ERROR, RUNNING, DeviceRequestState
+from hyperflare_recipes.components.steering import gather_token_steering_scale
 from hyperflare_recipes.components.token_state import PreparedTokenState
 
 from .state import DecoderMetadata
@@ -25,19 +26,30 @@ class BatchInputs:
     token_ids: torch.Tensor
     page_tables: torch.Tensor
     sample_enabled: torch.Tensor
+    steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
-    def allocate(cls, tokens, blocks, device, *, capacity=4):
+    def allocate(cls, tokens, blocks, device, *, capacity=4, steering: bool = False):
         if any(type(value) is not int or value <= 0 for value in (tokens, blocks)):
             raise ValueError("GLM upload capacities require positive token and page counts")
-        return cls(torch.zeros((capacity, 8), dtype=torch.int64, device=device),torch.full((capacity,), -1, dtype=torch.int32, device=device),
-            torch.zeros(capacity, dtype=torch.int64, device=device), torch.zeros(1, dtype=torch.int32, device=device),
-            torch.zeros(capacity, dtype=torch.int32, device=device), torch.zeros(tokens, dtype=torch.int64, device=device),
+        return cls(
+            torch.zeros((capacity, 8), dtype=torch.int64, device=device),
+            torch.full((capacity,), -1, dtype=torch.int32, device=device),
+            torch.zeros(capacity, dtype=torch.int64, device=device),
+            torch.zeros(1, dtype=torch.int32, device=device),
+            torch.zeros(capacity, dtype=torch.int32, device=device),
+            torch.zeros(tokens, dtype=torch.int64, device=device),
             torch.full((capacity, blocks), -1, dtype=torch.int32, device=device),
-            torch.zeros(capacity, dtype=torch.int32, device=device))
+            torch.zeros(capacity, dtype=torch.int32, device=device),
+            steering_scales=torch.zeros(capacity, dtype=torch.float32, device=device) if steering else None,
+        )
 
     def buffers(self):
-        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+        return {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+            if getattr(self, name) is not None
+        }
 
 
 class PreparedBatch:
@@ -66,6 +78,7 @@ class PreparedBatch:
         self.blocks = inputs.page_tables.shape[1]
         self.sample_count = metadata.sample_indices.numel()
         self.verification_columns = metadata.recurrent.state_indices.shape[1]
+        self._has_steering = metadata.steering_scale is not None
         from .dcp import ContextShards
 
         self.shards = ContextShards() if shards is None else shards
@@ -137,8 +150,15 @@ class PreparedBatch:
         live_token = token_offsets < ends[-1]
         position = positions[request] + token_offsets - starts[request]
         tokens = b.token_ids[:self.tokens] if self.mode == "prefill" else pending_tokens[request]
-        metadata = DecoderMetadata.allocate(self.tokens, self.rows, self.blocks, self.inputs.token_ids.device,
-            samples=self.sample_count, verification_columns=self.verification_columns)
+        metadata = DecoderMetadata.allocate(
+            self.tokens,
+            self.rows,
+            self.blocks,
+            self.inputs.token_ids.device,
+            samples=self.sample_count,
+            verification_columns=self.verification_columns,
+            steering=self._has_steering,
+        )
         g, index = metadata.recurrent, metadata.indexed
         query_start_loc = torch.cat((torch.zeros((1,), dtype=torch.int32, device=ends.device), ends))
         state = b.request_state_rows[slots.clamp(0, self.capacity - 1), 0]
@@ -164,6 +184,12 @@ class PreparedBatch:
         index.positions.copy_(torch.where(live_token, position, -1))
         index.token_slots.copy_(torch.where(live_token, self.shards.token_slots(position, pages[request]), -1))
         metadata.token_ids.copy_(torch.where(live_token, tokens, 0))
+        if self._has_steering:
+            if b.steering_scales is None:
+                raise ValueError("steering metadata requires submission-row steering scales")
+            metadata.steering_scale.copy_(
+                gather_token_steering_scale(b.steering_scales[: self.rows], request, valid_mask=live_token)
+            )
         return metadata
 
     def finish(self, metadata):

@@ -9,19 +9,13 @@ from b12x.attention import paged, paged_decode, paged_kv_write, paged_nvfp4
 from b12x.preparation import PreparedCall, plan_from_handle
 
 from ignition.preparation.persistent import persistent_copy, persistent_empty
-from ignition.preparation.scratch import planned_scratch, prime_owners
+from ignition.preparation.scratch import prime_owners
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
+
+from .native_operator import resolve_scratch
 
 
 _BOUND_OPERAND = object()
-
-
-def _scratch(specs, workspace):
-    specs = tuple(specs)
-    if not specs:
-        return []
-    values = planned_scratch(specs, workspace)
-    return list(values) if isinstance(values, tuple) else [values]
 
 
 @torch.library.custom_op("flare::paged_attention", mutates_args=("output", "scratch", "live_metadata"))
@@ -325,7 +319,7 @@ class PreparedPagedAttention:
                 specs = state.scratch_specs()
             else:
                 specs = state.scratch_plan.scratch_specs()
-            scratch = _scratch(specs, workspace)
+            scratch = resolve_scratch(specs, workspace)
             kwargs = {"plan": self.plan} if (self.decode or self.nvfp4_prefill) else {"window_left": window}
             binding = state.bind(scratch=scratch, **arguments, **kwargs)
             return PreparedCall(run=lambda: state.run(binding),
@@ -376,7 +370,7 @@ class PreparedPagedAttention:
         register_finalizer(session, self.rebind, workspace=workspace)
 
     def rebind(self):
-        self.scratch = _scratch(self.plan.scratch_specs(), self.workspace)
+        self.scratch = resolve_scratch(self.plan.scratch_specs(), self.workspace)
         if not self.decode and not self.nvfp4_prefill:
             paged.bind(self.plan, scratch=self.scratch, **self.arguments, window_left=self.window)
 

@@ -5,8 +5,9 @@
 
 from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
+
+from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot as resolve_draft_snapshot
 
 
 def _matches(actual, expected) -> bool:
@@ -217,42 +218,3 @@ def draft_context_specs(config, shard):
         for name, width in (("key", geometry.key_dim), ("value", geometry.value_dim)):
             yield f"draft{layer}.{name}", (geometry.window, heads, width), torch.float8_e4m3fn
 
-
-def resolve_draft_snapshot(
-    draft_snapshot: Path | str,
-    *,
-    repository: str,
-    revision: str,
-    rank: int,
-    hosts: tuple[str, ...] | None = None,
-    cache_dir: Path | str | None = None,
-) -> Path:
-    """Return a readable local DFlash2 checkpoint directory on this rank.
-
-    Rank zero downloads the pinned draft checkpoint into config.draft_snapshot
-    before dispatching multi-host preparation. When a peer rank runs on another
-    host whose filesystem does not contain rank zero's path (for example, when
-    rank zero caches checkpoints on a host-local mount), fetch the pinned
-    (repository, revision) into the peer's local Hugging Face cache.
-    """
-    local = Path(draft_snapshot)
-    if (local / "config.json").is_file() and (local / "model.safetensors").is_file():
-        return local
-    if (
-        rank == 0
-        or hosts is None
-        or len(set(hosts)) < 2
-        or (0 <= rank < len(hosts) and hosts[rank] == hosts[0])
-    ):
-        return local
-    from huggingface_hub import snapshot_download
-
-    resolved_cache = cache_dir if cache_dir is not None else os.environ.get("HF_HUB_CACHE")
-    return Path(
-        snapshot_download(
-            repository,
-            revision=revision,
-            cache_dir=resolved_cache,
-            allow_patterns=("config.json", "model.safetensors"),
-        )
-    )

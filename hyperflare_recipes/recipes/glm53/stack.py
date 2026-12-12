@@ -524,7 +524,8 @@ class PreparedDecoder:
                 contiguous_shards=self.contiguous_shards,
                 mlp_quarters=self.mlp_quarters,
                 gathered_mlp=gathered_mlp,
-                num_valid_tokens=metadata.recurrent.num_tokens if gathered_input is None else None)
+                num_valid_tokens=metadata.recurrent.num_tokens if gathered_input is None else None,
+                steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index))
             self.layers.append(layer)
             if progress is not None:
                 progress(f"declared {mode} layer {index + 1}/45")
@@ -605,6 +606,8 @@ class PreparedDecoder:
                 layer.attention.rebind_pages()
 
     def __call__(self, metadata, *, records=None):
+        if getattr(self.weights, "steering", None) is not None and getattr(metadata, "steering_scale", None) is None:
+            raise ValueError("steering-enabled GLM decoder requires per-token scale metadata")
         language = self.weights.tree.model.language_model
         embedded = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.recurrent.num_tokens)
         if self._tiered_moe is not None and self.mode == "decode":
@@ -614,10 +617,13 @@ class PreparedDecoder:
         if self.pipelined:
             return self._call_pipelined(language, embedded, metadata, records=records)
         pos_sh = None
+        token_scale = getattr(metadata, "steering_scale", None)
         if self.shard_rows is not None:
             embedded = torch.index_select(embedded, 0, self.shard_rows)
             if metadata.indexed is not None:
                 pos_sh = torch.index_select(metadata.indexed.positions, 0, self.shard_rows)
+            if token_scale is not None:
+                token_scale = torch.index_select(token_scale, 0, self.shard_rows)
         value, carry = embedded[:, None, :].expand(-1, 4, -1).contiguous(), None
         use_channel_order = self.weight_gather is not None
         channel_token = torch.empty(1, dtype=torch.int32, device=self.device) if use_channel_order else None
@@ -651,7 +657,8 @@ class PreparedDecoder:
                             pos_sh=pos_sh if indexed else None, attn_weights=attn_w,
                             weight_gather=self.weight_gather, layer_index=index,
                             next_layer_index=next_idx, channel_token=channel_token,
-                            num_valid_tokens=metadata.recurrent.num_tokens)
+                            num_valid_tokens=metadata.recurrent.num_tokens,
+                            token_scale=token_scale)
                 if len(res) == 3:
                     value, carry, pending_roce_w = res
                 else:
@@ -662,7 +669,8 @@ class PreparedDecoder:
                 value, carry = layer(value, attention_metadata, carry, records=layer_records,
                                      pos_sh=pos_sh if indexed else None, attn_weights=attn_w,
                                      channel_token=channel_token,
-                                     num_valid_tokens=metadata.recurrent.num_tokens)
+                                     num_valid_tokens=metadata.recurrent.num_tokens,
+                                     token_scale=token_scale)
         if channel_token is not None:
             order_barrier(value, [channel_token])
         if not self.need_final_norm:
@@ -712,6 +720,10 @@ class PreparedDecoder:
         if metadata.indexed is not None:
             pos_a = torch.index_select(metadata.indexed.positions, 0, self.shard_rows_a)
             pos_b = torch.index_select(metadata.indexed.positions, 0, self.shard_rows_b)
+        scale_a = scale_b = None
+        if getattr(metadata, "steering_scale", None) is not None:
+            scale_a = torch.index_select(metadata.steering_scale, 0, self.shard_rows_a)
+            scale_b = torch.index_select(metadata.steering_scale, 0, self.shard_rows_b)
         channel_token = torch.empty(1, dtype=torch.int32, device=self.device)
         order_barrier(channel_token, [embedded])
         pending_mlp_b = None
@@ -750,6 +762,8 @@ class PreparedDecoder:
                 next_layer_index=next_idx,
                 pending_cur_o=cur_pending_o,
                 channel_token=channel_token,
+                scale_a=scale_a,
+                scale_b=scale_b,
             )
             if len(result) == 3:
                 incoming, pending_mlp_b, pending_weights = result

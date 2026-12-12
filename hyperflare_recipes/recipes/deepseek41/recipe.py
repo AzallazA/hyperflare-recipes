@@ -34,7 +34,7 @@ from hyperflare_recipes.parameters import (
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
 )
-from .config import DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
+from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
 
 _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
 _STANDARD_HEADROOM_OVERHEAD = 8 << 30
@@ -67,18 +67,25 @@ def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
     return getattr(checkpoint, "trellismx_sidecar_bytes", None)
 
 
-def _resolve_dfly2_checkpoint(snapshot, plan):
-    local = Path(snapshot) / "dfly2"
-    if (local / "config.json").is_file():
-        return str(local)
+def _resolve_dfly2_checkpoint(snapshot, plan) -> tuple[str, bool]:
+    from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
+
+    local = Path(snapshot) / DFLY2_DRAFT_DIRECTORY
+    if has_draft_checkpoint_files(local, allow_sharded=True):
+        return str(local), True
     from huggingface_hub import snapshot_download
 
-    return str(snapshot_download(
-        DFLY2_REPOSITORY,
-        revision=DFLY2_REVISION,
-        cache_dir=plan.hub_cache,
-        allow_patterns=("config.json", "model.safetensors*", "*.index.json"),
-    ))
+    return (
+        str(
+            snapshot_download(
+                DFLY2_REPOSITORY,
+                revision=DFLY2_REVISION,
+                cache_dir=plan.hub_cache,
+                allow_patterns=DFLY2_ALLOW_PATTERNS,
+            )
+        ),
+        False,
+    )
 
 
 @dataclass(frozen=True)
@@ -389,11 +396,10 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     from ignition.preparation.rank_group import prepare_group
     from .bootstrap import PreparationConfig, prepare_rank
 
-    draft_checkpoint = (
-        _resolve_dfly2_checkpoint(snapshot, plan)
-        if plan.speculation is not None and plan.speculation.method == "dfly2"
-        else None
-    )
+    if plan.speculation is not None and plan.speculation.method == "dfly2":
+        draft_checkpoint, draft_is_embedded = _resolve_dfly2_checkpoint(snapshot, plan)
+    else:
+        draft_checkpoint, draft_is_embedded = None, False
     from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
 
     tmx_source = resolve_trellismx_source(snapshot, world_size=plan.world_size)
@@ -427,6 +433,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         hosts=None if ranks is None else ranks.hosts,
         minimum_pages=plan.minimum_pages,
         draft_checkpoint=draft_checkpoint,
+        draft_is_embedded=draft_is_embedded,
         sm103=getattr(plan, "sm103", None),
         lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
         **extra_config,

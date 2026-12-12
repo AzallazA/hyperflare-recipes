@@ -12,6 +12,12 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from math import prod
 import json
+from pathlib import Path
+
+from hyperflare_recipes.components.draft_snapshot import (
+    has_draft_checkpoint_files as has_draft_checkpoint_files,
+    resolve_draft_snapshot as resolve_draft_snapshot,
+)
 import sys
 import weakref
 from time import monotonic
@@ -2178,4 +2184,3 @@ def _aligned_range(selected, extent, alignment):
             or start % alignment or end % alignment):
         raise ValueError("weight partition must be aligned, nonempty and in range")
     return start, end
-

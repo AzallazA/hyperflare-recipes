@@ -328,15 +328,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def packed_verification(self) -> bool:
-        if not (self.parameters.speculation and self.parameters.speculation.packed_verification):
-            return False
-        if (
-            self.tiered_moe_offload.enabled
-            and self.max_active <= 4
-            and self.parameters.speculation.graph_budget is None
-        ):
-            return False
-        return True
+        return self.parameters.packed_verification
 
     @property
     def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:

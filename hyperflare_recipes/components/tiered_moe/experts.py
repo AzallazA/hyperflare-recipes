@@ -32,6 +32,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_wait_only,
     precompile_staged_csf_scales,
     register_pred_params,
+    require_nvfp4_w1_rows,
     validate_and_slice_resident_csf,
 )
 from hyperflare_recipes.components.tiered_moe.packer import (
@@ -40,7 +41,9 @@ from hyperflare_recipes.components.tiered_moe.packer import (
 )
 from hyperflare_recipes.components.tiered_moe.runtime import (
     TieredMoeRuntime,
+    direct_pool_nvfp4_probe_kwargs,
     direct_pool_nvfp4_slab_compatible,
+    direct_pool_nvfp4_w13_layout,
 )
 
 # Positional tail arguments appended to ``_op_wait_and_bind_p8``:
@@ -242,9 +245,11 @@ class PreparedTieredRoutedExperts:
         inter = int(runtime.config.intermediate_size)
         impl_plan = getattr(runtime.layout, "template_impl_plan", None)
         activation = str(getattr(impl_plan, "activation", "silu"))
-        w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
+        w13_layout = direct_pool_nvfp4_w13_layout(runtime.layout)
         swiglu_limit = getattr(impl_plan, "swiglu_limit", None)
         swiglu_clamp_after_silu = bool(getattr(impl_plan, "swiglu_clamp_after_silu", False))
+        swiglu_alpha = getattr(impl_plan, "swiglu_alpha", None)
+        swiglu_beta = getattr(impl_plan, "swiglu_beta", None)
         w1_csf = None if self._is_trellis_p8 else getattr(lay, "w1_csf", None)
         w2_csf = None if self._is_trellis_p8 else getattr(lay, "w2_csf", None)
         self._csf_resident = bool(w1_csf is not None and w2_csf is not None)
@@ -287,7 +292,9 @@ class PreparedTieredRoutedExperts:
             )
         )
 
-        csf_kwargs: dict[str, Any] = {"csf_inline_scales": True} if self._csf_resident else {}
+        prefill_probe_kwargs, decode_probe_kwargs = direct_pool_nvfp4_probe_kwargs(
+            impl_plan, csf_resident=self._csf_resident
+        )
         self._use_direct_pool_decode = (
             not self.is_tiled_prefill
             and allow_direct_pool
@@ -300,7 +307,7 @@ class PreparedTieredRoutedExperts:
                 top_k=self.top_k,
                 activation=activation,
                 w13_layout=w13_layout,
-                **csf_kwargs,
+                **decode_probe_kwargs,
             )
         )
         self._use_direct_pool_prefill = (
@@ -317,11 +324,12 @@ class PreparedTieredRoutedExperts:
                 activation=activation,
                 w13_layout=w13_layout,
                 source_tile_m=self._direct_pool_prefill_tile_m,
-                **csf_kwargs,
+                **prefill_probe_kwargs,
             )
         )
         if self._csf_resident:
             assert self._csf_w1s is not None and self._csf_w2s is not None
+            self._csf_w1_rows = require_nvfp4_w1_rows(activation, inter)
             self._csf_w1s_view, self._csf_w2s_view = validate_and_slice_resident_csf(
                 self._csf_w1s,
                 self._csf_w2s,
@@ -329,8 +337,10 @@ class PreparedTieredRoutedExperts:
                 inter=inter,
                 num_experts=runtime.config.num_experts,
                 device=source.device,
+                activation=activation,
             )
         else:
+            self._csf_w1_rows = 0
             self._csf_w1s_view = None
             self._csf_w2s_view = None
 
@@ -350,11 +360,14 @@ class PreparedTieredRoutedExperts:
                     num_experts=runtime.config.num_experts,
                     ids_dtype=ids.dtype,
                     weights_dtype=weights.dtype,
+                    activation=activation,
                     w13_layout=w13_layout,
                     per_expert_a1=int(lay.a1_gscale.numel()) > 1,
                     per_expert_a2=int(lay.a2_gscale.numel()) > 1,
                     swiglu_limit=swiglu_limit,
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                    swiglu_alpha=swiglu_alpha,
+                    swiglu_beta=swiglu_beta,
                     fast_math=True,
                     csf_inline_scales=self._csf_resident,
                 ),
@@ -553,6 +566,7 @@ class PreparedTieredRoutedExperts:
                     hidden=hidden,
                     inter=inter,
                     num_experts=runtime.config.num_experts,
+                    activation=activation,
                 )
 
     @property
@@ -609,6 +623,7 @@ class PreparedTieredRoutedExperts:
             rt.config.num_experts,
             self._direct_pool_hidden,
             self._direct_pool_inter,
+            self._csf_w1_rows,
             self.s_active,
             rt.cache_dir,
         )

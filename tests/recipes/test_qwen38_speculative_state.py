@@ -151,6 +151,8 @@ def test_recursive_draft_reorders_residuals_and_tokens(temperature):
         draft_tables=torch.ones((4, 4), dtype=torch.int32))
     operation = PreparedSpeculativeRound.__new__(PreparedSpeculativeRound)
     operation.owner, operation.batch, operation.width = owner, batch, width
+    operation.effective_width = width
+    operation.use_compact_logits = batch > 1
     operation.gdn_commit = None
     operation.draft_metadata = DraftMetadata(tokens=batch, rows=batch, context=256, device="cpu").functional()
     operation.absorb_metadata = DraftMetadata(tokens=batch * width, rows=batch, context=256, device="cpu").functional()

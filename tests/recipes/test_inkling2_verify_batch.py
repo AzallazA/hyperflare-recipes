@@ -932,19 +932,20 @@ def test_folded_forward_and_fp8_kernels_compile_offline():
         ),
         target=target,
     )
-    triton.compile(
-        ASTSource(
-            fn=_stage_kv_kernel,
-            signature={
-                "KeyRings": "*fp8e4nv", "ValRings": "*fp8e4nv", "KeyVals": "*bf16", "ValVals": "*bf16",
-                "StateRows": "*i32", "Starts": "*i32", "Lengths": "*i32", "QueryStartLoc": "*i32",
-                "OutKey": "*fp8e4nv", "OutVal": "*fp8e4nv", "OutLengths": "*i32",
-            },
-            constexprs=dict(RING_LEN=1152, RING_ROW_STRIDE=1179648, WINDOW=1024, CAPACITY=1152,
-                            ROW_ELEMS=1024, MAX_TOKENS=8, BLOCK_E=1024),
-        ),
-        target=target,
-    )
+    for right_aligned in (False, True):
+        triton.compile(
+            ASTSource(
+                fn=_stage_kv_kernel,
+                signature={
+                    "KeyRings": "*fp8e4nv", "ValRings": "*fp8e4nv", "KeyVals": "*bf16", "ValVals": "*bf16",
+                    "StateRows": "*i32", "Starts": "*i32", "Lengths": "*i32", "QueryStartLoc": "*i32",
+                    "OutKey": "*fp8e4nv", "OutVal": "*fp8e4nv", "OutLengths": "*i32",
+                },
+                constexprs=dict(RING_LEN=1152, RING_ROW_STRIDE=1179648, WINDOW=1024, CAPACITY=1152,
+                                ROW_ELEMS=1024, MAX_TOKENS=8, BLOCK_E=1024, RIGHT_ALIGNED=right_aligned),
+            ),
+            target=target,
+        )
     triton.compile(
         ASTSource(
             fn=_retain_kv_kernel,

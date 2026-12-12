@@ -2534,13 +2534,17 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_csf_resident_decode_and_prefill_parit
         rt.close()
 
 
-def test_tiered_moe_cuda_nvfp4_staged_csf_resident_decode_and_prefill_parity(tmp_path, kernel_cache_dir):
-    """Verify staged resident-CSF offload parity for non-128-multiple intermediate sizes (e.g. TP2 I=320)."""
+@pytest.mark.parametrize("I_local", [320, 160])
+def test_tiered_moe_cuda_nvfp4_staged_csf_resident_decode_and_prefill_parity(
+    I_local, tmp_path, kernel_cache_dir,
+):
+    """Verify staged resident-CSF offload parity for non-128-multiple intermediate sizes (TP2 I=320 and TP4 I=160)."""
     device = torch.device("cuda:0")
     if torch.cuda.get_device_capability(device)[0] < 12:
         pytest.skip("SM120+ required for NVFP4 CSF kernels")
 
     from b12x.moe import fused_moe as moe
+    from b12x.quantization import swizzle_block_scale
     from ignition.preparation.scratch import ScratchArena
     from ignition.preparation.tuning import RecordedPreparationSession
     from hyperflare_recipes.components.moe import PreparedRoutedExperts
@@ -2550,7 +2554,7 @@ def test_tiered_moe_cuda_nvfp4_staged_csf_resident_decode_and_prefill_parity(tmp
         TieredMoeRuntime,
     )
 
-    L, E, H, I_local, top_k = 2, 24, 2560, 320, 4
+    L, E, H, top_k = 2, 24, 2560, 4
     torch.manual_seed(42)
 
     plan = moe.plan_weights(
@@ -2559,25 +2563,43 @@ def test_tiered_moe_cuda_nvfp4_staged_csf_resident_decode_and_prefill_parity(tmp
         geometry=moe.MoEGeometry(num_experts=E, hidden_size=H, intermediate_size=I_local),
         constraints=moe.WeightPlanConstraints(scale_compression="csf"),
     )
+    native_plan = moe.plan_weights(
+        source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+        activation=moe.ActivationSpec(mode="a4", nonlinearity="silu", io_dtype=torch.bfloat16),
+        geometry=moe.MoEGeometry(num_experts=E, hidden_size=H, intermediate_size=I_local),
+        constraints=moe.WeightPlanConstraints(scale_compression=None),
+    )
+    w1_s_rows = ((2 * I_local + 127) // 128) * 128
+    w1_s_cols = ((H // 16 + 3) // 4) * 4
+    w2_s_rows = ((H + 127) // 128) * 128
+    w2_s_cols = ((I_local // 16 + 3) // 4) * 4
     scratch = (
-        torch.empty((E, 2 * I_local, H // 16), dtype=torch.float8_e4m3fn, device=device),
-        torch.empty((E, H, I_local // 16), dtype=torch.float8_e4m3fn, device=device),
+        torch.empty((E, w1_s_rows, w1_s_cols), dtype=torch.float8_e4m3fn, device=device),
+        torch.empty((E, w2_s_rows, w2_s_cols), dtype=torch.float8_e4m3fn, device=device),
     )
 
+    csf_experts = []
     ref_experts = []
     for layer_idx in range(L):
         hi = 56 if layer_idx == 0 else 112
+        w13_s = swizzle_block_scale(
+            torch.randint(36, hi, (E, 2 * I_local, H // 16), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn)
+        )
+        w2_s = swizzle_block_scale(
+            torch.randint(36, hi, (E, H, I_local // 16), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn)
+        )
         packed = moe.PackedWeights(
             w13=torch.randint(0, 256, (E, 2 * I_local, H // 2), dtype=torch.uint8, device=device),
             w2=torch.randint(0, 256, (E, H, I_local // 2), dtype=torch.uint8, device=device),
-            w13_block_scales=torch.randint(36, hi, (E, 2 * I_local, H // 16), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn),
-            w2_block_scales=torch.randint(36, hi, (E, H, I_local // 16), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn),
+            w13_block_scales=w13_s,
+            w2_block_scales=w2_s,
             w13_global_scales=torch.full((E,), 1.0, dtype=torch.float32, device=device),
             w2_global_scales=torch.full((E,), 1.0, dtype=torch.float32, device=device),
             input_scale=torch.full((E,), 1.0, dtype=torch.float32, device=device),
             intermediate_scale=torch.full((E,), 1.0, dtype=torch.float32, device=device),
         )
-        ref_experts.append(moe.prepare_weights(plan=plan, weights=packed, scale_scratch=scratch))
+        ref_experts.append(moe.prepare_weights(plan=native_plan, weights=packed))
+        csf_experts.append(moe.prepare_weights(plan=plan, weights=packed, scale_scratch=scratch))
 
     cfg = TieredMoeConfig(
         num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_local, top_k=top_k,
@@ -2586,13 +2608,13 @@ def test_tiered_moe_cuda_nvfp4_staged_csf_resident_decode_and_prefill_parity(tmp
     )
     packer_res = TieredExpertExtentPacker(cfg)
     for l in range(L):
-        packer_res.attach_resident_layer(l, ref_experts[l])
+        packer_res.attach_resident_layer(l, csf_experts[l])
     packer_res.finalize()
     assert packer_res.layout.csf_resident_scales is True
     assert packer_res.layout.b_w1s == 0 and packer_res.layout.b_w2s == 0
 
     packer = TieredExpertExtentPacker(cfg)
-    scales = [packer.load_or_ingest(l, lambda l=l: ref_experts[l], device=device) for l in range(L)]
+    scales = [packer.load_or_ingest(l, lambda l=l: csf_experts[l], device=device) for l in range(L)]
     packer.finalize()
 
     routers = tuple(torch.randn((E, H), dtype=torch.bfloat16, device=device) * 0.05 for _ in range(L))
@@ -5099,3 +5121,233 @@ def test_tiered_moe_cuda_completion_error_bit_aborts_wait_done_and_acquire(kerne
     finally:
         worker.stop()
         control.close()
+
+
+@pytest.mark.parametrize(
+    ("activation", "w13_layout", "swiglu_alpha", "swiglu_beta", "swiglu_limit", "csf_resident"),
+    [
+        ("swigluoai_uninterleave", "w31", 1.702, 1.0, 7.0, False),
+        ("swigluoai_uninterleave", "w31", 1.702, 1.0, 7.0, True),
+        ("relu2", "w13", None, None, None, False),
+        ("relu2", "w13", None, None, None, True),
+    ],
+)
+def test_tiered_moe_cuda_nvfp4_direct_pool_swigluoai_and_relu2_parity(
+    activation, w13_layout, swiglu_alpha, swiglu_beta, swiglu_limit, csf_resident,
+    tmp_path, kernel_cache_dir, monkeypatch,
+):
+    """Verify tiered direct-pool NVFP4 decode TC matches dense b12x for SwiGLUOAI and ReLU^2 (native and CSF)."""
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device)[0] < 12:
+        pytest.skip("SM120+ required for NVFP4 decode TC direct-pool kernels")
+
+    from b12x.moe import fused_moe as moe
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.components.moe import PreparedRoutedExperts
+    from hyperflare_recipes.components.tiered_moe_offload import (
+        TieredExpertExtentPacker,
+        TieredMoeConfig,
+        TieredMoeRuntime,
+    )
+
+    L, E, H, I_local, top_k = 1, 16, 512, 256, 4
+    w1_rows = I_local if activation == "relu2" else 2 * I_local
+    torch.manual_seed(617)
+
+    act_kwargs = {}
+    if swiglu_alpha is not None:
+        act_kwargs["swiglu_alpha"] = swiglu_alpha
+    if swiglu_beta is not None:
+        act_kwargs["swiglu_beta"] = swiglu_beta
+    if swiglu_limit is not None:
+        act_kwargs["swiglu_limit"] = swiglu_limit
+
+    plan = moe.plan_weights(
+        source=moe.PackedSource(format="modelopt_nvfp4", w13_layout=w13_layout),
+        activation=moe.ActivationSpec(mode="a4", nonlinearity=activation, io_dtype=torch.bfloat16, **act_kwargs),
+        geometry=moe.MoEGeometry(num_experts=E, hidden_size=H, intermediate_size=I_local),
+        constraints=moe.WeightPlanConstraints(scale_compression="csf" if csf_resident else None),
+    )
+    scale_scratch = (
+        (
+            torch.empty((E, w1_rows, H // 16), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((E, H, I_local // 16), dtype=torch.float8_e4m3fn, device=device),
+        )
+        if csf_resident
+        else None
+    )
+    packed = moe.PackedWeights(
+        w13=torch.randint(0, 256, (E, w1_rows, H // 2), dtype=torch.uint8, device=device),
+        w2=torch.randint(0, 256, (E, H, I_local // 2), dtype=torch.uint8, device=device),
+        w13_block_scales=torch.randint(40, 72, (E, w1_rows, H // 16), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn),
+        w2_block_scales=torch.randint(40, 72, (E, H, I_local // 16), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn),
+        w13_global_scales=torch.full((E,), 0.02, dtype=torch.float32, device=device),
+        w2_global_scales=torch.full((E,), 0.02, dtype=torch.float32, device=device),
+        input_scale=torch.full((E,), 1.0, dtype=torch.float32, device=device),
+        intermediate_scale=torch.full((E,), 1.0, dtype=torch.float32, device=device),
+    )
+    ref_experts = moe.prepare_weights(plan=plan, weights=packed, scale_scratch=scale_scratch)
+
+    ext_dir = tmp_path / f"dp_{activation}_{int(csf_resident)}"
+    cfg = TieredMoeConfig(
+        num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_local, top_k=top_k,
+        extents_dir=ext_dir, predictor_mode="none",
+        s_active_decode=E, s_active_prefill=E, max_decode_tokens=4,
+    )
+    packer = TieredExpertExtentPacker(cfg)
+    scales = [packer.load_or_ingest(0, lambda: ref_experts, device=device)]
+    packer.finalize()
+    routers = (torch.randn((E, H), dtype=torch.bfloat16, device=device) * 0.05,)
+    rt = TieredMoeRuntime(
+        cfg, packer, router_weights=routers, router_biases=None,
+        device=device, kernel_cache=kernel_cache_dir, core_storage=None,
+    )
+    assert rt.direct_pool_nvfp4 is True
+    try:
+        slab_bytes = rt.layout.slab_bytes
+        seg_raw = [p.read_bytes() for p in rt.seg_paths]
+        dir_raw = rt.dir_path.read_bytes()
+        disk_slabs = torch.empty((L * E, slab_bytes), dtype=torch.uint8)
+        for idx in range(L * E):
+            seg_idx, _rsv, off, nb = struct.unpack_from("<IIQQ", dir_raw, idx * 24)
+            disk_slabs[idx, :nb].copy_(torch.frombuffer(bytearray(seg_raw[seg_idx][off : off + nb]), dtype=torch.uint8))
+
+        T_dec = 4
+        x_dec = torch.randn((T_dec, H), dtype=torch.bfloat16, device=device) * 0.5
+        ids_dec = torch.stack(
+            [torch.randperm(E, device=device)[:top_k].to(torch.int32) for _ in range(T_dec)],
+            dim=0,
+        )
+        wts_dec = torch.softmax(torch.randn((T_dec, top_k), dtype=torch.float32, device=device), dim=-1)
+        out_ref = torch.empty((T_dec, H), dtype=torch.bfloat16, device=device)
+        out_off = torch.empty((T_dec, H), dtype=torch.bfloat16, device=device)
+
+        T_pre = 36
+        x_pre = torch.randn((T_pre, H), dtype=torch.bfloat16, device=device) * 0.5
+        ids_pre = torch.stack(
+            [torch.randperm(E, device=device)[:top_k].to(torch.int32) for _ in range(T_pre)],
+            dim=0,
+        )
+        wts_pre = torch.softmax(torch.randn((T_pre, top_k), dtype=torch.float32, device=device), dim=-1)
+        out_pre_ref = torch.empty((T_pre, H), dtype=torch.bfloat16, device=device)
+        out_pre_off = torch.empty((T_pre, H), dtype=torch.bfloat16, device=device)
+
+        decode_tc_cfg = moe.MoeDecodeConfig(
+            backend="micro",
+            route_planner="internal",
+            max_active_clusters=None,
+            dynamic_tile_m=None,
+            dynamic_route_mode=None,
+            nvfp4_decode_tc=True,
+            csf_inline_scales=csf_resident,
+        )
+        orig_plan_execution = moe.plan_execution
+
+        def _plan_exec_with_decode_tc(*args, **kwargs):
+            capacity = kwargs.get("capacity")
+            if capacity is not None and getattr(capacity, "max_tokens", 0) <= T_dec:
+                return orig_plan_execution(*args, **{**kwargs, "override": decode_tc_cfg})
+            return orig_plan_execution(*args, **kwargs)
+
+        monkeypatch.setattr(moe, "plan_execution", _plan_exec_with_decode_tc)
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint=f"nvfp4-dp-{activation}",
+            workload_schema="nvfp4-dp-acts",
+            numerical_policy="default",
+            autotune_effort="off",
+        ) as session:
+            arena = ScratchArena(device)
+            session.register_scratch(arena)
+            ref_op = PreparedRoutedExperts(
+                x_dec, ref_experts, ids_dec, wts_dec, out_ref,
+                session=session, name="ref_dec", workspace=arena,
+            ).functional(session=session)
+            off_op = PreparedRoutedExperts(
+                x_dec, scales[0], ids_dec, wts_dec, out_off,
+                session=session, name="off_dec", workspace=arena,
+            ).functional(session=session)
+            ref_pre_op = PreparedRoutedExperts(
+                x_pre, ref_experts, ids_pre, wts_pre, out_pre_ref,
+                session=session, name="ref_pre", workspace=arena,
+            ).functional(session=session)
+            off_pre_op = PreparedRoutedExperts(
+                x_pre, scales[0], ids_pre, wts_pre, out_pre_off,
+                session=session, name="off_pre", workspace=arena,
+            ).functional(session=session)
+            session.tune(show_progress=False)
+            session.freeze()
+
+            assert off_op._use_direct_pool_decode is True
+            assert off_op.staged is None
+            assert off_op.plan.component_id == "moe.nvfp4_decode_tc_direct_pool"
+            assert off_op.plan.query.activation == activation
+            assert off_op.plan.query.csf_inline_scales is csf_resident
+            if swiglu_alpha is not None:
+                assert off_op.plan.query.swiglu_alpha == swiglu_alpha
+                assert off_op.plan.query.swiglu_beta == swiglu_beta
+            assert off_pre_op._use_direct_pool_prefill is False
+            assert off_pre_op.staged is not None
+            if csf_resident:
+                assert rt.layout.w1s_shape == (
+                    ((w1_rows + 127) // 128) * 128,
+                    ((H // 16 + 3) // 4) * 4,
+                )
+
+            compute_stream = torch.cuda.Stream(device=device)
+            worker = _HostTransferWorker(
+                control=rt.control_region,
+                device_pool=rt.device_pool[:E],
+                device_completions=rt.device_completions,
+                disk_slabs=disk_slabs,
+                host_pool_bytes=0,
+                ring_capacity=cfg.ring_capacity,
+                completion_slots=cfg.completion_slots,
+                use_device_completions=True,
+            )
+            worker.start()
+            try:
+                with torch.cuda.stream(compute_stream):
+                    rt.mod.tiered_moe_init(
+                        rt.control_tensor, rt.device_completions, rt.dir_meta,
+                        rt.layer_weights, rt.priority_order,
+                        rt.vram_slot, rt.ram_slot,
+                        rt.inflight_slot, rt.inflight_is_bypass, rt.inflight_comp, rt.inflight_cookie,
+                        rt.ram_inflight_slot, rt.ram_inflight_comp, rt.ram_inflight_cookie,
+                        rt.admit_score,
+                        rt.vram_owner, rt.vram_last_use, rt.vram_pin_step, rt.vram_slot_comp, rt.vram_slot_cookie,
+                        rt.ram_owner, rt.ram_last_use, rt.ram_slot_comp, rt.ram_slot_cookie,
+                        rt.init_status,
+                        L, E, slab_bytes, E, 0, E, E,
+                    )
+                compute_stream.synchronize()
+                assert int(rt.init_status.item()) == 0
+                with torch.cuda.stream(compute_stream):
+                    y_ref = ref_op(x_dec, ids_dec, wts_dec)
+                    y_off = off_op(x_dec, ids_dec, wts_dec)
+                    y_pre_ref = ref_pre_op(x_pre, ids_pre, wts_pre)
+                    y_pre_off = off_pre_op(x_pre, ids_pre, wts_pre)
+                compute_stream.synchronize()
+                cos = torch.nn.functional.cosine_similarity(
+                    y_off.float().flatten(), y_ref.float().flatten(), dim=0
+                ).item()
+                max_abs = float(y_ref.float().abs().max().item())
+                max_diff = float((y_off.float() - y_ref.float()).abs().max().item())
+                assert cos > 0.99999, f"{activation} csf={csf_resident} cos={cos}"
+                assert max_diff <= max(2e-2, 0.01 * max_abs), (
+                    f"{activation} csf={csf_resident} max_diff={max_diff} vs max_abs={max_abs}"
+                )
+                pre_cos = torch.nn.functional.cosine_similarity(
+                    y_pre_off.float().flatten(), y_pre_ref.float().flatten(), dim=0
+                ).item()
+                pre_max_abs = float(y_pre_ref.float().abs().max().item())
+                pre_max_diff = float((y_pre_off.float() - y_pre_ref.float()).abs().max().item())
+                assert pre_cos > 0.9999, f"{activation} prefill csf={csf_resident} cos={pre_cos}"
+                assert pre_max_diff <= max(5e-2, 0.02 * pre_max_abs), (
+                    f"{activation} prefill csf={csf_resident} max_diff={pre_max_diff} vs max_abs={pre_max_abs}"
+                )
+            finally:
+                worker.stop()
+    finally:
+        rt.close()

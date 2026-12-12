@@ -21,7 +21,9 @@ def test_preparation_pages_cover_prefill_and_partial_verification_pages(concurre
         PreparationConfig().parameters,
         max_concurrency=concurrency,
         prefill_chunk=prefill,
-        speculation=replace(RECIPE.speculation, draft_tokens=drafts, mtp_only=drafts > 0),
+        speculation=replace(RECIPE.speculation, draft_tokens=drafts, mtp_only=drafts > 0,
+                            graph_budget=RECIPE.speculation.graph_budget if drafts else None,
+                            packed_verification=drafts > 0),
     )
     config = PreparationConfig(parameters=params)
     # A row beginning at the last token of a page needs a second page for wider verification.

@@ -43,8 +43,11 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   by default (sharing reader and row cache across local GPUs) or from host RAM
   with `flare run --embedding-table-storage ram`. Each vision feature slot holds
   16,384 BF16 vectors of width 2,560 (`80 MiB` per rank; `320 MiB` for 4 slots).
-- **Speculation:** Default MTP (5 drafts, packed 128-row target cap: 21 packed +
-  7 width-one graphs at concurrency 32). `--speculative-method dflash2` selects
+- **Speculation:** Default MTP uses 5 drafts, a 128-token target capacity and a
+  budget of 64 packed graphs excluding width-one graphs. Offload-only export
+  defaults to 4 requests and 8 target tokens. Without an explicit graph budget,
+  offload uses rectangular verification at concurrency 4 or below and the
+  canonical packed catalog above 4. `--speculative-method dflash2` selects
   `incoai/Qwen3.8-Flash-Next-DFlash2@a22a1744` (8-token block, up to 7 drafts,
   taps averaged hyperconnection layers 5/15/25/35/45, five 2,048-token draft
   rings); rejects `--mixed-prefill` and YaRN contexts `> 262,144`.

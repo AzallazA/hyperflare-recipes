@@ -21,6 +21,7 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
+    ExpertScaleCompressionParameters,
     KvCacheDtypeParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
@@ -34,6 +35,7 @@ class NemotronHParameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
     kv_cache_dtype: KvCacheDtypeParameters = KvCacheDtypeParameters(
         nvfp4_global_page_bytes=((1, 524_288), (2, 262_144)),
     )
@@ -119,6 +121,7 @@ RECIPE = Recipe(
             revision="ae1368329b1fc76b71534c5d04b87b35d9cc6e15", architecture="NemotronH_Omni_Reasoning_V3",
             served_model_name="NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4",
             stored_bytes=74_986_817_096, device_bytes=74_531_164_588, draft_bytes=1_317_933_948,
+            scale_compressed_device_bytes={"csf": 74_531_164_588},
             expansion_bytes=6 << 30, decode_weight_bytes=9_765_491_976,
             ranks={
                 1: RankCosts(188_629_760, 524_288, 6 << 30),
