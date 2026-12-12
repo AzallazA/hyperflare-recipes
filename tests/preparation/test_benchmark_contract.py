@@ -88,7 +88,6 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "PreparedVarlenGather": 1,
     },
     "components.compressed_mla": {"PreparedCompressedCacheWriter": 1},
-    "components.dense_epilogues": {"PreparedFusedSwiGLUDown": 1},  # temporary tracked exception
     "components.embedding": {"PreparedEmbedding": 1},
     "components.fp8_indexer": {"PreparedFP8Indexer:self.query_plan": 1},
     "components.gated_delta": {"PreparedGDN:self.fused_verify_plan": 1},
