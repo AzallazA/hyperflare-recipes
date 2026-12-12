@@ -729,12 +729,16 @@ def test_attention_output_benchmark_inputs_shared_via_benchmark_resource(monkeyp
 
 
 def test_expert_overlap_missing_activation_plan_raises(monkeypatch):
-    """Non-fused shared expert with missing activation plan handle (0) raises ValueError."""
+    """Non-fused shared expert with missing activation plan handle (0) raises before auxiliary-stream enqueue."""
     import b12x.preparation.types as b12x_prep_types
     from hyperflare_recipes.components import sm103_projection
 
+    stream_entries: list[bool] = []
+    projected_calls: list[bool] = []
+
     class _FakeStream:
         def __enter__(self):
+            stream_entries.append(True)
             return self
 
         def __exit__(self, *exc):
@@ -742,7 +746,7 @@ def test_expert_overlap_missing_activation_plan_raises(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "stream", lambda _s: _FakeStream())
     monkeypatch.setattr(expert_overlap, "is_fused_swiglu_down_plan", lambda _h: False)
-    monkeypatch.setattr(sm103_projection, "bf16_out", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sm103_projection, "bf16_out", lambda *_a, **_kw: projected_calls.append(True))
     monkeypatch.setattr(b12x_prep_types, "plan_from_handle", lambda h: SimpleNamespace(handle=h, component_id="other"))
 
     src = torch.zeros((4, 16), dtype=torch.bfloat16)
@@ -771,6 +775,8 @@ def test_expert_overlap_missing_activation_plan_raises(monkeypatch):
             [0, 0, 0],
             [0, 0],
         )
+    assert stream_entries == []
+    assert projected_calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -2393,6 +2399,133 @@ def test_unquantized_projection_finalize_persistent_flags_validates_4byte_alignm
     assert allocs[0][1] == torch.uint32
     assert proj_ok.persistent_flags is not None
     assert tuple(proj_ok.persistent_flags.shape) == (4,)
+
+
+def test_unquantized_projection_forwards_alpha_and_candidate_flags(monkeypatch):
+    """UnquantizedProjection forwards alpha != 1.0 (and omits alpha == 1.0) across query/prepare/benchmark/run_into and scopes candidate split-K flags."""
+    from hyperflare_recipes.components import linear
+    from hyperflare_recipes.fixtures import bf16_gemv as bf16_fixtures
+
+    query_calls: list[dict[str, object]] = []
+    mm_calls: list[dict[str, object]] = []
+    declared_requests: list[dict[str, object]] = []
+
+    class _FakePlan:
+        def request(self, *, name, prepare_call, benchmark_call):
+            req = {"name": name, "prepare_call": prepare_call, "benchmark_call": benchmark_call}
+            declared_requests.append(req)
+            return req
+
+    monkeypatch.setattr(linear.sm103_projection, "is_sm103", lambda _dev: False)
+    monkeypatch.setattr(linear.decode_gemv, "decode_gemv_supported", lambda *_a, **_kw: False)
+    monkeypatch.setattr(linear, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(linear, "declare", lambda _session, _reqs: None)
+    monkeypatch.setattr(linear, "register_finalizer", lambda _session, _fn: None)
+    monkeypatch.setattr(
+        linear.bf16_gemv,
+        "query_from_call",
+        lambda source, weight, *, out=None, bias=None, **kw: (query_calls.append(dict(kw)), kw)[1],
+    )
+    monkeypatch.setattr(linear.bf16_gemv, "plan", lambda _query, **_kw: _FakePlan())
+    monkeypatch.setattr(
+        linear.bf16_gemv,
+        "mm",
+        lambda source, rhs, *, out, plan, bias=None, **kw: (mm_calls.append(dict(kw)), out)[1],
+    )
+
+    source = torch.zeros((4, 16), dtype=torch.bfloat16)
+    weight = torch.ones((8, 16), dtype=torch.bfloat16)
+    output = torch.zeros((4, 8), dtype=torch.bfloat16)
+    session = SimpleNamespace(benchmark_storage=None)
+
+    def _make_state(*, persistent_flags_bytes: int = 0, accept_extra: bool = True):
+        calls: list[dict[str, object]] = []
+        if accept_extra:
+            def _run(x, w, *, out=None, bias=None, **kw):
+                calls.append({"x": x, "w": w, "out": out, "bias": bias, "kw": dict(kw)})
+                return out
+        else:
+            def _run(x, w, *, out=None, bias=None):
+                calls.append({"x": x, "w": w, "out": out, "bias": bias, "kw": {}})
+                return out
+
+        state = SimpleNamespace(run=_run)
+        if persistent_flags_bytes:
+            state.persistent_flags_bytes = persistent_flags_bytes
+        return state, calls
+
+    # (a) alpha == 0.5 forwards alpha=0.5 to query_from_call, prepare_call, benchmark_call, and run_into.
+    proj_scaled = linear.UnquantizedProjection(
+        source, weight, output, session=session, name="proj.scaled", alpha=0.5
+    )
+    assert proj_scaled.dense is False
+    assert proj_scaled.fused is False
+    assert query_calls[-1] == {"alpha": 0.5}
+
+    req_scaled = declared_requests[-1]
+    state_no_flags, no_flag_calls = _make_state()
+    prep_call = req_scaled["prepare_call"](state_no_flags)
+    assert prep_call.owners == ()
+    prep_call.invoke()
+    assert no_flag_calls[-1]["kw"] == {"alpha": 0.5}
+
+    bench_call = req_scaled["benchmark_call"](state_no_flags)
+    assert len(bench_call.owners) == 3
+    bench_call.invoke()
+    assert no_flag_calls[-1]["kw"] == {"alpha": 0.5}
+
+    # Candidate with persistent_flags_bytes > 0 receives a zeroed uint32 flags buffer scoped to priming/benchmarking.
+    state_splitk, splitk_calls = _make_state(persistent_flags_bytes=16)
+    prep_splitk = req_scaled["prepare_call"](state_splitk)
+    assert prep_splitk.owners == ()
+    prep_splitk.invoke()
+    prep_flags = splitk_calls[-1]["kw"]["flags"]
+    assert splitk_calls[-1]["kw"]["alpha"] == 0.5
+    assert isinstance(prep_flags, torch.Tensor)
+    assert prep_flags.dtype == torch.uint32
+    assert tuple(prep_flags.shape) == (4,)
+    assert prep_flags.tolist() == [0, 0, 0, 0]
+
+    bench_splitk = req_scaled["benchmark_call"](state_splitk)
+    assert len(bench_splitk.owners) == 4
+    bench_flags = bench_splitk.owners[3]
+    bench_splitk.invoke()
+    assert splitk_calls[-1]["kw"]["alpha"] == 0.5
+    assert splitk_calls[-1]["kw"]["flags"] is bench_flags
+    assert bench_flags.dtype == torch.uint32
+    assert tuple(bench_flags.shape) == (4,)
+    assert bench_flags.tolist() == [0, 0, 0, 0]
+    assert proj_scaled.persistent_flags is None
+
+    # Non-4-byte-aligned persistent_flags_bytes fails fast.
+    state_bad_flags, _ = _make_state(persistent_flags_bytes=6)
+    with pytest.raises(ValueError, match="persistent_flags_bytes must be a multiple of 4"):
+        req_scaled["prepare_call"](state_bad_flags).invoke()
+    with pytest.raises(ValueError, match="persistent_flags_bytes must be a multiple of 4"):
+        req_scaled["benchmark_call"](state_bad_flags)
+    with pytest.raises(ValueError, match="persistent_flags_bytes must be a multiple of 4"):
+        bf16_fixtures.candidate_flags(state_bad_flags, source.device)
+
+    proj_scaled.run_into(source, output)
+    assert mm_calls[-1] == {"alpha": 0.5}
+
+    # (b) alpha == 1.0 omits alpha across query_from_call, prepare_call, benchmark_call, and run_into,
+    #     preserving compatibility with state.run signatures that do not accept alpha or flags.
+    proj_default = linear.UnquantizedProjection(
+        source, weight, output, session=session, name="proj.default", alpha=1.0
+    )
+    assert query_calls[-1] == {}
+
+    req_default = declared_requests[-1]
+    strict_state, strict_calls = _make_state(accept_extra=False)
+    req_default["prepare_call"](strict_state).invoke()
+    assert strict_calls[-1]["kw"] == {}
+
+    req_default["benchmark_call"](strict_state).invoke()
+    assert strict_calls[-1]["kw"] == {}
+
+    proj_default.run_into(source, output)
+    assert mm_calls[-1] == {}
 
 
 def test_split_draft_confidence_active_steps_and_missing_markov_staged(monkeypatch):

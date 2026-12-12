@@ -735,14 +735,15 @@ class PreparedFusedSwiGLUDown:
             if tensor is not None:
                 record_numeric_tensor(tensor)
 
-        val_shape, _, mma_shape = dense_rows_storage_shapes_aligned(
+        # Discard the row-scale shape: downstream DenseGemm consumes scale_mma
+        # exclusively and write_scale_rows=False (flashinfer#342) leaves the
+        # scale_rows slot untouched, so a minimal (1, 1) placeholder suffices.
+        val_shape, _unused_row_shape, mma_shape = dense_rows_storage_shapes_aligned(
             self.rows, self.padded_k, k_alignment=self.k_alignment
         )
-        # Downstream DenseGemm consumes scale_mma exclusively, so scale_rows writes are
-        # disabled explicitly (flashinfer#342) and only a (1, 1) placeholder is allocated.
         self.encoded_layout = (
             (val_shape, torch.float8_e4m3fn),
-            ((1, 1), torch.uint8),
+            ((1, 1), torch.uint8),  # Intentional placeholder for write_scale_rows=False.
             (mma_shape, torch.uint8),
         )
         device = gate_up.device

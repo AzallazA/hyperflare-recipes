@@ -295,6 +295,7 @@ class PreparedMLANormQuant:
                                    fuse_kv_rope=False, split_angles=False, write_scale_rows=None,
                                    fuse_swa_write=False, swa_page_size=128, swa_slot_dtype=torch.int64,
                                    write_kv=True, skip_q8=False):
+        """Prepare fused split-K reduce-norm; returning ``False`` (here or from ``prepare_reduce_norm``) intentionally directs callers to the non-fused fallback."""
         if not fuse_swa_write and not write_kv:
             raise ValueError("split-K MLA reduce-norm requires write_kv=True when fuse_swa_write=False")
         if not supports_reduce_norm():

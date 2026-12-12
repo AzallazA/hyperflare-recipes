@@ -273,12 +273,23 @@ class UnquantizedProjection:
         self.weight = weight
         self.bias = bias
         self.output = output
+
+        def _prepare_call(state):
+            def _run():
+                call_extra = dict(query_extra)
+                flags = bf16_fixtures.candidate_flags(state, source.device)
+                if flags is not None:
+                    call_extra["flags"] = flags
+                return state.run(source, weight, out=output, bias=bias, **call_extra)
+
+            return PreparedCall(run=_run)
+
         declare(session, (self.plan.request(
             name=name,
-            prepare_call=lambda state: PreparedCall(run=lambda: state.run(source, weight, out=output, bias=bias)),
+            prepare_call=_prepare_call,
             benchmark_call=partial(bf16_fixtures.benchmark_call,
                 inputs=input_factory(source, output, storage=getattr(session, "benchmark_storage", None), session=session),
-                                   weight=weight, bias=bias),
+                                   weight=weight, bias=bias, alpha=self.alpha),
         ),))
         register_finalizer(session, self._finalize_persistent_flags)
 

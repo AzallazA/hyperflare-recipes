@@ -13,7 +13,13 @@ from ignition.preparation.persistent import persistent_cat, persistent_copy, per
 
 
 def _pack_mxfp8_pair_persistent(rows):
-    """Bind ``(values, scale_mma)`` into one 512B-aligned persistent buffer for zero-copy prepack."""
+    """Copy ``(values, scale_mma)`` into one 512B-aligned persistent buffer for downstream zero-copy consumption.
+
+    The one-time staging copy packs transient per-projection packing buffers into a single
+    contiguous persistent allocation so downstream prepack/gather paths can consume the
+    ``(values, scale_mma)`` pair without further copies; the transient inputs are released
+    when this helper returns.
+    """
     vals = rows.values
     scale_mma = rows.scale_mma
     if scale_mma is None:
