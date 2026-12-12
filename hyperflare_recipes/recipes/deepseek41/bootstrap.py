@@ -2311,17 +2311,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if tight_tp3_resident and policy.memory.unmap_dynamic_during_compile:
             _release_dynamic_regions(core_storage, unbacked_dynamic)
         has_steering = getattr(weights, "steering", None) is not None
-        requests, requests_host = _pack_dataclass_persistent(
-            DeviceRequestState.allocate(device, vocab_size=129280, capacity=slots)
-        )
-        extra_host_regions.extend(requests_host)
-        inputs = BatchInputs.allocate(
-            config.prefill_chunk_size, blocks, device, capacity=slots, steering=has_steering, persistent=True,
-        )
         admission_host_alloc = (
             core_storage.host_allocate
             if (shard.world_size > 1 and policy is not None and policy.memory.admission_histogram_host)
             else None
+        )
+        requests, requests_host = _pack_dataclass_persistent(
+            DeviceRequestState.allocate(device, vocab_size=129280, capacity=slots),
+            host_allocator=admission_host_alloc,
+            host_fields=("histogram",),
+        )
+        extra_host_regions.extend(requests_host)
+        inputs = BatchInputs.allocate(
+            config.prefill_chunk_size, blocks, device, capacity=slots, steering=has_steering, persistent=True,
         )
         admission, admission_host = _pack_dataclass_persistent(
             AdmissionBuffers.allocate(device, vocab_size=129280, capacity=slots),

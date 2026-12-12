@@ -100,13 +100,13 @@ PIN_MID_QKV_NORM: dict[str, dict[str, Any]] = {
 }
 
 # Canonical prefill capacity ladders for 768-aligned TP=3 chunks.
-# Every bucket is 16 or a multiple of 64 (compatible with origin/main Helios without prefill32).
+# Every bucket must be a positive multiple of 64 (required by Helios catalog.rs).
 _TP3_PREFILL_LADDERS: dict[int, tuple[int, ...]] = {
-    7680: (16, 64, 128, 256, 512, 768, 1536, 3072, 4608, 6144, 7680),
-    9216: (16, 64, 128, 256, 512, 768, 1536, 3072, 4608, 6144, 8448, 9216),
-    12288: (16, 64, 128, 256, 512, 768, 1536, 3072, 4608, 6144, 8448, 9216, 12288),
-    15360: (16, 64, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360),
-    18432: (16, 64, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360, 18432),
+    7680: (64, 128, 256, 512, 768, 1536, 3072, 4608, 6144, 7680),
+    9216: (64, 128, 256, 512, 768, 1536, 3072, 4608, 6144, 8448, 9216),
+    12288: (64, 128, 256, 512, 768, 1536, 3072, 4608, 6144, 8448, 9216, 12288),
+    15360: (64, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360),
+    18432: (64, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360, 18432),
 }
 
 # Default encoder-only skip-suffix capacities for TP=3 chunks.
@@ -304,7 +304,7 @@ class PrefillSchedulePolicy:
     # Peak-pool0 discipline (<= 962 MiB at PREFILL=18432).
     defer_qb_half_b: bool = False
     hide_wob_8k: bool = False
-    hide_wob_max_h: int = 7680
+    hide_wob_max_h: int = 4224
     comp_views3: bool = False
     ffn_packed_views3: bool = False
     comp_pre_qb_half_b: bool = False
@@ -651,7 +651,7 @@ class DeepSeek41TP3Policy:
                 moe_reserve_sms=2 if use_rs else None,
                 defer_qb_half_b=use_rsa,
                 hide_wob_8k=use_rsa,
-                hide_wob_max_h=7680,
+                hide_wob_max_h=4224,
                 comp_views3=use_rsa,
                 ffn_packed_views3=use_rs,
                 comp_pre_qb_half_b=use_rsa,
@@ -706,7 +706,7 @@ class DeepSeek41TP3Policy:
                 engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
-                staged_row_shard_max_tokens=6144,
+                staged_row_shard_max_tokens=0,
             )
 
             decode = DecodeFusionPolicy(

@@ -122,15 +122,16 @@ def test_tp3_resident_18k_policy_defaults():
     for chunk in (7680, 9216, 12288, 15360, 18432):
         ladder = default_tp3_prefill_ladder(chunk)
         assert ladder is not None
+        assert 16 not in ladder
         assert 32 not in ladder
-        assert ladder[:3] == (16, 64, 128)
-        assert all(bucket == 16 or bucket % 64 == 0 for bucket in ladder)
+        assert ladder[:3] == (64, 128, 256)
+        assert all(bucket > 0 and bucket % 64 == 0 for bucket in ladder)
     assert p.prefill_skip_suffix == (18432,)
     assert p.weight_prepack is True
     assert p.phased_wg_l1_19 is True
     assert p.wg_decouple_wob is True
     assert p.wob_double_buf is True
-    assert p.hide_wob_max_h == 7680
+    assert p.hide_wob_max_h == 4224
     assert p.comp_views3 is True
     assert p.ffn_packed_views3 is True
     assert p.indexer_query_rows == 3072
@@ -139,7 +140,7 @@ def test_tp3_resident_18k_policy_defaults():
     assert p.engram_cute_blocks4 is True
     assert p.fused_post_engram_halfa is True
     assert p.staged_compile is True
-    assert p.staged_row_shard_max_tokens == 6144
+    assert p.staged_row_shard_max_tokens == 0
 
     # Decode fusion & native CuTe megakernel.
     d = pol.decode
