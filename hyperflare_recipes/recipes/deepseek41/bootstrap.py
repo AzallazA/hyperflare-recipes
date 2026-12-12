@@ -1465,8 +1465,9 @@ def _preparation_identity_payload(
         "headers": list(headers),
         "world_size": world_size,
         "contract": "deepseek41.graph-inputs.v1",
-        "expert_scale_compression": expert_scale_compression,
     }
+    if expert_scale_compression is not None:
+        payload["expert_scale_compression"] = expert_scale_compression
     if trellismx_manifest_sha256 is not None:
         payload["trellismx_manifest_sha256"] = trellismx_manifest_sha256
     if dfly_identity is not None:
@@ -1670,11 +1671,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     offload_params = config.tiered_moe_offload
     if tmx_source is not None and offload_params.enabled:
         offload_params = replace(offload_params, default_predictor_model=model_tag)
+    base_offload_params = offload_params
     export_opts = core_snapshot._OPTIONS.get()
     offload_params = _resolve_resident_canonical_offload_params(
         offload_params,
         lcm_shards=lcm_shards,
-        lcm_atom_dir=None if export_opts is None else export_opts.lcm_atom_dir,
+        lcm_atom_dir=None if export_opts is None else getattr(export_opts, "lcm_atom_dir", None),
         tmx_source=tmx_source,
         device_capability=lambda: torch.cuda.get_device_capability(device),
     )
@@ -1700,6 +1702,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         world_size=shard.world_size,
         lcm_shards=lcm_shards,
     )
+    if offload_params is not base_offload_params and tiered.shares_resident_slabs and progress is not None:
+        progress(f"Canonical resident MXFP4 expert atom sharing: LCM={lcm_shards}")
     dfly_identity = None
     with core_storage.transient():
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,

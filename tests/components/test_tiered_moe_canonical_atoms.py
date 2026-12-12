@@ -952,7 +952,7 @@ def test_attachment_canonical_properties_zero_ranges_and_legacy_fallback(tmp_pat
 
 
 def test_canonical_w13_layout_enforcement_repack_flag_identity_and_close(tmp_path: Path):
-    from hyperflare_recipes.components.tiered_moe.packer import _is_w4a8_mxfp4_layer
+    from hyperflare_recipes.components.tiered_moe.packer import _is_mxfp4_layer, _is_w4a8_mxfp4_layer
 
     L, E, H, I_full, M = 2, 2, 256, 512, 4
     I_tp4 = I_full // 4
@@ -978,6 +978,31 @@ def test_canonical_w13_layout_enforcement_repack_flag_identity_and_close(tmp_pat
     w13_prep = _make_layer(I_tp4, n64=True, w13_layout="w13")
     assert _is_w4a8_mxfp4_layer(w31_prep._impl) is False
     assert _is_w4a8_mxfp4_layer(w13_prep._impl) is True
+    assert _is_mxfp4_layer(w31_prep._impl) is True
+    assert _is_mxfp4_layer(w13_prep._impl) is True
+
+    # Explicit None attributes on representation/value must fall back cleanly to plan.
+    none_attr_impl = SimpleNamespace(
+        representation=SimpleNamespace(
+            quant_mode=None,
+            value=SimpleNamespace(
+                source_format=None,
+                w13_rp=w13_prep._impl.representation.value.w13_rp,
+                w2_rp=w13_prep._impl.representation.value.w2_rp,
+                w13_sfb=w13_prep._impl.representation.value.w13_sfb,
+                w2_sfb=w13_prep._impl.representation.value.w2_sfb,
+            ),
+        ),
+        plan=SimpleNamespace(quant_mode="w4a8_mx", source_format="fp4_e8m0_k32", w13_layout=None),
+    )
+    assert _is_mxfp4_layer(none_attr_impl) is True
+    assert _is_w4a8_mxfp4_layer(none_attr_impl) is True
+    all_none_impl = SimpleNamespace(
+        representation=SimpleNamespace(quant_mode=None, value=SimpleNamespace(source_format=None)),
+        plan=SimpleNamespace(quant_mode=None, source_format=None, w13_layout=None),
+    )
+    assert _is_mxfp4_layer(all_none_impl) is False
+    assert _is_w4a8_mxfp4_layer(all_none_impl) is False
 
     cfg_w31 = TieredMoeConfig(
         num_layers=1, num_experts=E, hidden_size=H, intermediate_size=I_tp4, top_k=2,

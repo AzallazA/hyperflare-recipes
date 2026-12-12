@@ -517,9 +517,9 @@ def _is_mxfp4_layer(impl: Any) -> bool:
     rep = getattr(impl, "representation", None)
     rep_val = getattr(rep, "value", None) if rep is not None else None
     plan = getattr(impl, "plan", None)
-    quant_mode = str(getattr(rep, "quant_mode", getattr(plan, "quant_mode", ""))).lower()
+    quant_mode = str(getattr(rep, "quant_mode", None) or getattr(plan, "quant_mode", None) or "").lower()
     source_fmt = str(
-        getattr(rep_val, "source_format", getattr(plan, "source_format", ""))
+        getattr(rep_val, "source_format", None) or getattr(plan, "source_format", None) or ""
     ).lower()
     return quant_mode == "w4a8_mx" or source_fmt == "fp4_e8m0_k32"
 
@@ -532,11 +532,12 @@ def _is_w4a8_mxfp4_layer(impl: Any, *, allow_missing_sfb: bool = False) -> bool:
     rep_val = getattr(rep, "value", None)
     if rep_val is None:
         return False
-    quant_mode = str(getattr(rep, "quant_mode", "")).lower()
+    plan = getattr(impl, "plan", None)
+    quant_mode = str(getattr(rep, "quant_mode", None) or getattr(plan, "quant_mode", None) or "").lower()
     source_fmt = str(
-        getattr(rep_val, "source_format", getattr(getattr(impl, "plan", None), "source_format", ""))
+        getattr(rep_val, "source_format", None) or getattr(plan, "source_format", None) or ""
     ).lower()
-    w13_layout = str(getattr(getattr(impl, "plan", None), "w13_layout", "w13")).lower()
+    w13_layout = str(getattr(plan, "w13_layout", None) or "w13").lower()
     required_attrs = ("w13_rp", "w2_rp") if allow_missing_sfb else ("w13_rp", "w2_rp", "w13_sfb", "w2_sfb")
     return (
         quant_mode == "w4a8_mx"

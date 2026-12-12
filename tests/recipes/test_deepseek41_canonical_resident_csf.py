@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import fields, replace
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -201,8 +201,14 @@ def test_pure_resident_multi_tp_uses_lcm_atom_dir_and_auto_extents_provenance(tm
         enabled_offload, lcm_shards=12, lcm_atom_dir=atom_dir, tmx_source=None, device_capability=_forbid_cap,
     ) is enabled_offload
 
-    # 3. Explicit --offload-extents-dir is preserved verbatim in reproduction_args/status_parts and fails on SM103.
-    explicit_params = replace(params, tiered_moe_offload=explicit_offload)
+    # 3. Explicit --offload-extents-dir (both arbitrary paths AND user paths directly under
+    #    <kernel_cache>/tiered-moe-extents/...) is preserved verbatim in reproduction_args/status_parts,
+    #    rejected on SM103, and rejected on pre-encoded MXFP4 CSF (both outside and inside export_options).
+    kcache_user_dir = str(kcache / "tiered-moe-extents" / "user-custom")
+    preencoded_ckpt = DeepSeek41Checkpoint(
+        **{f.name: getattr(ckpt, f.name) for f in fields(ckpt)},
+        preencoded_mxfp4_csf=True,
+    )
     ctx_explicit = ParameterContext(
         recipe=RECIPE,
         checkpoint=ckpt,
@@ -211,13 +217,77 @@ def test_pure_resident_multi_tp_uses_lcm_atom_dir_and_auto_extents_provenance(tm
         gpus=tuple(_gpu((12, 1)) for _ in range(3)),
         command="export",
     )
-    assert explicit_params.tiered_moe_offload.reproduction_args(ctx_explicit) == [
-        "--offload-extents-dir",
-        explicit_dir,
-    ]
-    assert explicit_params.tiered_moe_offload.status_parts(ctx_explicit) == ["shared slab extents"]
+    for user_dir in (explicit_dir, kcache_user_dir):
+        user_params = replace(
+            params,
+            tiered_moe_offload=replace(params.tiered_moe_offload, extents_dir=user_dir),
+        )
+        assert user_params.tiered_moe_offload.reproduction_args(ctx_explicit) == [
+            "--offload-extents-dir",
+            user_dir,
+        ]
+        assert user_params.tiered_moe_offload.status_parts(ctx_explicit) == ["shared slab extents"]
+        with pytest.raises(UsageError, match="SM120/SM121"):
+            user_params.validate(
+                ParameterContext(
+                    recipe=RECIPE,
+                    checkpoint=ckpt,
+                    world_size=4,
+                    lcm_shards=12,
+                    gpus=tuple(_gpu((10, 3)) for _ in range(4)),
+                    command="export",
+                )
+            )
+        for bad_lcm in (None, 1):
+            with pytest.raises(UsageError, match="pre-encoded MXFP4 CSF"):
+                user_params.validate(
+                    ParameterContext(
+                        recipe=RECIPE,
+                        checkpoint=preencoded_ckpt,
+                        world_size=4,
+                        lcm_shards=bad_lcm,
+                        gpus=tuple(_gpu((12, 0)) for _ in range(4)),
+                        command="export",
+                    )
+                )
+        # Active ignition export_options() must NEVER misclassify or suppress user --offload-extents-dir.
+        for active_lcm in (1, 4, 12):
+            with core_snapshot.export_options(
+                None, kernel_cache=kcache, lcm_atom_dir=atom_dir, lcm_shards=active_lcm,
+            ):
+                assert user_params.tiered_moe_offload.reproduction_args(ctx_explicit) == [
+                    "--offload-extents-dir",
+                    user_dir,
+                ]
+                assert user_params.tiered_moe_offload.status_parts(ctx_explicit) == ["shared slab extents"]
+                with pytest.raises(UsageError, match="SM120/SM121"):
+                    user_params.validate(
+                        ParameterContext(
+                            recipe=RECIPE,
+                            checkpoint=ckpt,
+                            world_size=4,
+                            lcm_shards=active_lcm,
+                            gpus=tuple(_gpu((10, 3)) for _ in range(4)),
+                            command="export",
+                        )
+                    )
+                if active_lcm <= 1:
+                    with pytest.raises(UsageError, match="pre-encoded MXFP4 CSF"):
+                        user_params.validate(
+                            ParameterContext(
+                                recipe=RECIPE,
+                                checkpoint=preencoded_ckpt,
+                                world_size=4,
+                                lcm_shards=active_lcm,
+                                gpus=tuple(_gpu((12, 0)) for _ in range(4)),
+                                command="export",
+                            )
+                        )
+
+    # Even auto_extents_dir=True fails closed in validate() on SM103 and pre-encoded non-canonical CSF.
+    auto_only_params = replace(params, tiered_moe_offload=resolved_sm120)
     with pytest.raises(UsageError, match="SM120/SM121"):
-        explicit_params.validate(
+        auto_only_params.validate(
             ParameterContext(
                 recipe=RECIPE,
                 checkpoint=ckpt,
@@ -227,10 +297,21 @@ def test_pure_resident_multi_tp_uses_lcm_atom_dir_and_auto_extents_provenance(tm
                 command="export",
             )
         )
+    with pytest.raises(UsageError, match="pre-encoded MXFP4 CSF"):
+        auto_only_params.validate(
+            ParameterContext(
+                recipe=RECIPE,
+                checkpoint=preencoded_ckpt,
+                world_size=4,
+                lcm_shards=1,
+                gpus=tuple(_gpu((12, 0)) for _ in range(4)),
+                command="export",
+            )
+        )
 
-    # 4. --enable-offload unified_export_variants() suppresses auto-staged extents_dir for BOTH
-    #    staging_dir and staging_dir=None (kernel_cache/tiered-moe-extents/...) via explicit
-    #    auto_extents_dir AND ignition ExportOptions provenance in child subprocesses.
+    # 4. --enable-offload unified_export_variants() suppresses auto-staged extents_dir in-process
+    #    for BOTH staging_dir and staging_dir=None via explicit auto_extents_dir=True, while
+    #    preserving explicit user --offload-extents-dir (including under kcache/tiered-moe-extents/).
     offload_params = replace(
         params,
         tiered_moe_offload=replace(params.tiered_moe_offload, enabled=True),
@@ -252,21 +333,24 @@ def test_pure_resident_multi_tp_uses_lcm_atom_dir_and_auto_extents_provenance(tm
             assert off_entry.parameters.tiered_moe_offload.auto_extents_dir is True
             assert "--offload-extents-dir" not in off_entry.parameters.reproduction_args(ctx_off)
         assert "shared slab extents" not in off_entries[0].parameters.status_parts(ctx_off)
-        # Simulate child subprocess re-parsing --offload-extents-dir inside ignition export_options().
-        child_parsed = replace(
+
+        explicit_offload_params = replace(
             params,
-            tiered_moe_offload=replace(params.tiered_moe_offload, extents_dir=expected_dir),
+            tiered_moe_offload=replace(
+                params.tiered_moe_offload, enabled=True, extents_dir=kcache_user_dir,
+            ),
         )
-        with core_snapshot.export_options(None, kernel_cache=kcache, lcm_atom_dir=atom_dir, lcm_shards=4):
-            assert child_parsed.tiered_moe_offload.uses_shared_extents is True
-            assert "--offload-extents-dir" not in child_parsed.reproduction_args(ctx_off)
-            assert "shared slab extents" not in child_parsed.status_parts(ctx_off)
-            # Explicit user --offload-extents-dir is STILL preserved inside export_options().
-            assert explicit_params.tiered_moe_offload.reproduction_args(ctx_off) == [
-                "--offload-extents-dir",
-                explicit_dir,
-            ]
-            assert explicit_params.tiered_moe_offload.status_parts(ctx_off) == ["shared slab extents"]
+        explicit_entries = explicit_offload_params.unified_export_entries(
+            ctx_off, kernel_cache=kcache, staging_dir=stage_arg,
+        )
+        assert explicit_entries is not None and len(explicit_entries) == 2
+        for explicit_entry in explicit_entries:
+            assert explicit_entry.parameters.tiered_moe_offload.auto_extents_dir is False
+            repro = explicit_entry.parameters.tiered_moe_offload.reproduction_args(ctx_off)
+            assert "--offload-extents-dir" in repro and kcache_user_dir in repro
+        assert explicit_entries[0].parameters.tiered_moe_offload.status_parts(ctx_off) == [
+            "shared slab extents"
+        ]
 
 
 def test_adjust_weights_and_headroom_parent_child_agreement_across_offload_and_resident(tmp_path: Path):
@@ -513,12 +597,14 @@ def test_deepseek41_identity_payload_separates_csf_and_native_codecs():
     eff_canon_csf = effective_backbone_scale_compression("csf", share_expert_slabs=True, lcm_shards=4)
     eff_single_slab = effective_backbone_scale_compression("csf", share_expert_slabs=True, lcm_shards=1)
     eff_offload = effective_backbone_scale_compression("csf", offload_enabled=True, lcm_shards=4)
+    eff_trellismx = effective_backbone_scale_compression("csf", trellismx=True)
 
     assert eff_plain_csf == "csf"
     assert eff_canon_csf == "csf"
     assert eff_plain_native is None
     assert eff_single_slab is None
     assert eff_offload is None
+    assert eff_trellismx is None
 
     p_csf = bootstrap._preparation_identity_payload(
         cfg, headers, world_size=4, expert_scale_compression=eff_canon_csf,
@@ -529,9 +615,24 @@ def test_deepseek41_identity_payload_separates_csf_and_native_codecs():
     p_native = bootstrap._preparation_identity_payload(
         cfg, headers, world_size=4, expert_scale_compression=eff_single_slab,
     )
+    p_offload = bootstrap._preparation_identity_payload(
+        cfg, headers, world_size=4, expert_scale_compression=eff_offload,
+    )
+    p_trellismx = bootstrap._preparation_identity_payload(
+        cfg, headers, world_size=4, expert_scale_compression=eff_trellismx, trellismx_manifest_sha256="ab" * 32,
+    )
     assert p_csf["expert_scale_compression"] == "csf"
-    assert p_native["expert_scale_compression"] is None
     assert p_csf == p_plain_csf
+    # Native / offloaded / TrellisMX omit expert_scale_compression to preserve existing tuning cache keys.
+    assert "expert_scale_compression" not in p_native
+    assert p_native == {
+        "config": cfg,
+        "headers": headers,
+        "world_size": 4,
+        "contract": "deepseek41.graph-inputs.v1",
+    }
+    assert p_offload == p_native
+    assert "expert_scale_compression" not in p_trellismx
 
     id_csf = hashlib.sha256(json.dumps(p_csf, sort_keys=True).encode()).hexdigest()
     id_native = hashlib.sha256(json.dumps(p_native, sort_keys=True).encode()).hexdigest()

@@ -615,43 +615,10 @@ class TieredMoeOffloadParameters(ParameterGroup):
     auto_extents_dir: bool = False
     SUPPORTED_GPU_CAPABILITIES: ClassVar[tuple[tuple[int, int], ...]] = ((12, 0), (12, 1))
 
-    @staticmethod
-    def _is_ignition_auto_extents_dir(extents_dir: str | None) -> bool:
-        """True when ``extents_dir`` matches an active ignition unified-export auto-staged path.
-
-        Uses ignition's explicit ``ExportOptions`` provenance (``lcm_atom_dir`` / ``kernel_cache``)
-        rather than path-name heuristics, covering both the ``staging_dir`` path
-        (``<work_dir>/shared/tiered-moe-extents``) and the ``staging_dir=None`` fallback
-        (``<kernel_cache>/tiered-moe-extents/<key>``).
-        """
-        if not extents_dir:
-            return False
-        import os
-        from pathlib import Path
-        from ignition.preparation import core_snapshot
-
-        opts = core_snapshot._OPTIONS.get()
-        if opts is None or (opts.lcm_atom_dir is None and opts.lcm_shards is None):
-            return False
-        ext_path = Path(os.path.normpath(str(extents_dir)))
-        if opts.lcm_atom_dir is not None:
-            staged = Path(os.path.normpath(str(Path(opts.lcm_atom_dir).parent / "shared" / "tiered-moe-extents")))
-            if ext_path == staged:
-                return True
-        if opts.kernel_cache is not None:
-            fallback_parent = Path(os.path.normpath(str(Path(opts.kernel_cache) / "tiered-moe-extents")))
-            if ext_path.parent == fallback_parent:
-                return True
-        return False
-
     @property
     def _has_user_extents_dir(self) -> bool:
         """True when ``extents_dir`` was explicitly supplied by the user rather than auto-staged."""
-        return (
-            self.extents_dir is not None
-            and not self.auto_extents_dir
-            and not self._is_ignition_auto_extents_dir(self.extents_dir)
-        )
+        return self.extents_dir is not None and not self.auto_extents_dir
 
     @classmethod
     def supports_gpus(cls, gpus) -> bool:
@@ -747,7 +714,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     "--offload-predictor and --offload-predictor-weights "
                     "require --enable-offload"
                 )
-            if self._has_user_extents_dir and any(
+            if self.extents_dir is not None and any(
                 gpu.capability not in self.SUPPORTED_GPU_CAPABILITIES for gpu in context.gpus
             ):
                 raise UsageError("--offload-extents-dir requires SM120/SM121 packed FP4 experts")
