@@ -635,6 +635,7 @@ class PreparedMixedGeneration:
             frame,
             sequence,
             sample_enabled=dummy_sample,
+            grammar_delivery=False,
         )
         self.prompt_sampler = PreparedSampling(
             logits[b:],
@@ -646,6 +647,7 @@ class PreparedMixedGeneration:
             frame,
             sequence,
             sample_enabled=dummy_sample[:1],
+            grammar_delivery=False,
         )
         self.decode_sampler.prepare()
         self.prompt_sampler.prepare()

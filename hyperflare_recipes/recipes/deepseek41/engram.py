@@ -84,7 +84,7 @@ class Tables:
 
     @classmethod
     def prepare(cls, manifest, config, *, tokens, device, sequence, frame, host_allocator, progress=None, shard=None,
-                lcm_shards=None):
+                lcm_shards=None, extra_readiness_intervals=0):
         from transformers import PreTrainedTokenizerFast
         from hyperflare_recipes.components.parallel import TensorParallelShard
 
@@ -103,7 +103,7 @@ class Tables:
         staged_heads = 24 // shard.world_size if compact_heads else 24
         advisory_prefetch = _supports_advisory_prefetch()
         sources, inputs, mailboxes, prefetch_mailboxes, row_mapping = {}, {}, {}, {}, {}
-        timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids))
+        timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids) + extra_readiness_intervals)
         with phase(progress, "Prepare embedding tables") as stage:
             for index, layer in enumerate(geometry.layer_ids):
                 rows = geometry.num_embeddings[index]
@@ -141,6 +141,10 @@ class Tables:
     def device_token_map(self):
         device = next(iter(self.inputs.values())).hashes.device
         return persistent_copy(torch.tensor(self.token_map, dtype=torch.int64, device=device))
+
+    @property
+    def timings(self):
+        return next(iter(self.inputs.values())).timings
 
     def buffers(self):
         return {**{name: tensor for layer, inputs in self.inputs.items() for name, tensor in inputs.buffers(layer).items()},

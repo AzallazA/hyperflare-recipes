@@ -58,6 +58,7 @@ from ignition.progress import phase
 
 from .recipe import MiMoV2Parameters, RECIPE
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from .decoder import PreparedDecoder, Scratch
 from .dflash import SpeculativePreparation
@@ -292,6 +293,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         commands = StateCommands.allocate(device, capacity=slots)
         frame = persistent_zeros((1,), torch.int32, device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame)
         coordinator = CollectivePreparation(group)
         hidden = weights.config.text["hidden_size"]
         draft_block_size = weights.config.draft.block_size if config.dflash else 0
@@ -682,6 +684,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         buffers=buffers,
         signatures=signatures,
         max_active=config.max_active,
+        grammar_delivery=grammar_delivery,
         session=session,
         server_config=server_config,
         memory_report=memory,

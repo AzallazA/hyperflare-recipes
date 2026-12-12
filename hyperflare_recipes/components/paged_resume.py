@@ -8,6 +8,7 @@ import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce, prepare_sampling_broadcast
 from hyperflare_recipes.components.resume import PreparedResumeState
+from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
 from ignition.components.sampling import PreparedSampling
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
@@ -37,6 +38,7 @@ class PreparedResume:
     ):
         if logits_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("resume logits require BF16 or FP32 storage")
+        self.requests, self.inputs, self.sequence, self._rows = requests, inputs, sequence, rows
         self.state = PreparedResumeState(
             requests,
             pool.last_hidden,
@@ -91,8 +93,19 @@ class PreparedResume:
         self.compilation_variant = "sample"
 
     def __call__(self):
+        self.forward()
+
+    def forward(self):
         validation, present = self.state.validate()
         totals = self.validation(validation)
         hidden = self.state.gather(totals, present=present)
+        publish_single_token_grammar_proposals(
+            self.requests,
+            self.inputs.row_slot_ids[:self._rows],
+            self.inputs.row_generations[:self._rows],
+            self.inputs.live_rows,
+            self.sequence,
+        )
         logits = self.projection(hidden)
         self.completion.run(logits)
+        return hidden, logits

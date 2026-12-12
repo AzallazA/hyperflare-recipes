@@ -119,10 +119,14 @@ def _score_tiles(
     SampleIndices,
     SampleLimits,
     Gate,
+    RowOffsets,
+    RowMaskIndex,
+    CompactMasks,
     logit_row_stride,
     logit_step_stride,
     hist_stride,
     mask_stride,
+    async_mask_stride,
     LOCAL: tl.constexpr,
     VOCAB: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -141,6 +145,9 @@ def _score_tiles(
     HAS_LIMITS: tl.constexpr = False,
     HAS_INDICES: tl.constexpr = False,
     HAS_GATE: tl.constexpr = False,
+    HAS_ASYNC_GRAMMAR: tl.constexpr = False,
+    HAS_ROW_OFFSETS: tl.constexpr = False,
+    MAX_PACKED_ROWS: tl.constexpr = 1,
 ):
     if HAS_GATE:
         if tl.load(Gate) == 0:
@@ -201,7 +208,24 @@ def _score_tiles(
         value -= (count > 0).to(tl.float32) * presence
         value -= count.to(tl.float32) * frequency
     value = tl.div_rn(value, tl.where(temperature > 0, temperature, 1.0))
-    if tl.load(GrammarEnabled + slot) != 0:
+    if HAS_ASYNC_GRAMMAR:
+        packed_row = (
+            tl.load(RowOffsets + request_row).to(tl.int64)
+            if HAS_ROW_OFFSETS
+            else (request_row.to(tl.int64) * WIDTH)
+        ) + position.to(tl.int64)
+        row_mask_idx = tl.load(
+            RowMaskIndex + packed_row,
+            (packed_row >= 0) & (packed_row < MAX_PACKED_ROWS),
+            other=-1,
+        ).to(tl.int64)
+        if row_mask_idx >= 0:
+            allowed = tl.load(CompactMasks + row_mask_idx * async_mask_stride + global_id // 32, present, other=0)
+            present &= ((allowed >> (global_id % 32)) & 1) != 0
+        elif tl.load(GrammarEnabled + slot) != 0:
+            allowed = tl.load(Grammar + slot * mask_stride + global_id // 32, present, other=0)
+            present &= ((allowed >> (global_id % 32)) & 1) != 0
+    elif tl.load(GrammarEnabled + slot) != 0:
         allowed = tl.load(Grammar + slot * mask_stride + global_id // 32, present, other=0)
         present &= ((allowed >> (global_id % 32)) & 1) != 0
     value = tl.where(present, value, -float("inf"))
@@ -900,6 +924,8 @@ class PreparedVocabularySoftmax:
         sample_indices=None,
         sample_limits=None,
         active_steps=None,
+        row_offsets=None,
+        grammar_delivery=None,
     ):
         sample = tokens is not None
         has_indices = sample_indices is not None
@@ -988,6 +1014,22 @@ class PreparedVocabularySoftmax:
         self.tile_masses, self.has_masses = tile_masses, tile_masses is not None
         self.limits, self.has_token_limits = token_limits, token_limits is not None
         self.confidence, self.has_confidence = confidence, confidence is not None
+        if sample or grammar_delivery is False:
+            grammar_delivery = None
+        elif grammar_delivery is None:
+            grammar_delivery = getattr(requests, "grammar_delivery", None)
+        if grammar_delivery is not None and grammar_delivery.mask_words < (requests.vocab_size + 31) // 32:
+            raise ValueError("grammar_delivery.mask_words must cover vocabulary softmax vocabulary")
+        if row_offsets is not None:
+            _tensor(row_offsets, (b,), torch.int32, device, "row offsets")
+        self.grammar_delivery = grammar_delivery
+        self.row_offsets = row_offsets if grammar_delivery is not None else None
+        self.has_row_offsets = self.row_offsets is not None
+        self._grammar_wait = None
+        if grammar_delivery is not None:
+            from ignition.components.grammar_delivery import PreparedGrammarWait
+
+            self._grammar_wait = PreparedGrammarWait(grammar_delivery)
         self.state, self.slots, self.generations, self.live_rows = requests, slots, generations, live_rows
         self.candidates, self.start, self.world, self.batch, self.width, self.local = (
             candidates,
@@ -1132,11 +1174,29 @@ class PreparedVocabularySoftmax:
                     **score_kwargs,
                 )
             else:
+                gd = self.grammar_delivery
+                row_offsets_arg = self.row_offsets if self.has_row_offsets else self.slots
+                rmi_arg = gd.row_mask_index if gd is not None else self.slots
+                compact_arg = gd.masks if gd is not None else state.grammar_mask
+                async_stride = gd.mask_words if gd is not None else 1
                 score = prepare_triton(
                     _score_tiles,
-                    (*score_prefix_args, self.sample_indices, self.sample_limits, step_gate_arg, *score_stride_args),
+                    (
+                        *score_prefix_args,
+                        self.sample_indices,
+                        self.sample_limits,
+                        step_gate_arg,
+                        row_offsets_arg,
+                        rmi_arg,
+                        compact_arg,
+                        *score_stride_args,
+                        async_stride,
+                    ),
                     (blocks, summary_rows, 1),
                     HAS_INDICES=self.has_indices,
+                    HAS_ASYNC_GRAMMAR=gd is not None,
+                    HAS_ROW_OFFSETS=self.has_row_offsets,
+                    MAX_PACKED_ROWS=gd.max_packed_rows if gd is not None else 1,
                     **score_kwargs,
                 )
             summary = prepare_triton(
@@ -1200,7 +1260,8 @@ class PreparedVocabularySoftmax:
             valid=self.valid, candidates=self.candidates, pending=self.pending,
             seeds=self.seeds, offsets=self.offsets, tokens=self.tokens,
             tile_masses=self.tile_masses, limits=self.limits, confidence=self.confidence,
-            sample_indices=self.sample_indices, sample_limits=self.sample_limits)
+            sample_indices=self.sample_indices, sample_limits=self.sample_limits,
+            row_offsets=self.row_offsets)
         self.local_layout = {name: (tuple(value.shape), value.dtype) for name, value in values.items()
                              if value is not None}
         names = {id(value): name for name, value in values.items() if value is not None}
@@ -1219,7 +1280,7 @@ class PreparedVocabularySoftmax:
         self.gather.functional(session=session)
         self.logits = self.probabilities = self.valid = self.candidates = self.pending = None
         self.seeds = self.offsets = self.tokens = self.scratch = self.tile_masses = self.limits = self.confidence = None
-        self.sample_indices = self.sample_limits = None
+        self.sample_indices = self.sample_limits = self.row_offsets = None
         self._step_gate_views = ()
         return self
 
@@ -1255,13 +1316,13 @@ class PreparedVocabularySoftmax:
     def run(self, logits, candidates, *, pending=None, seeds=None, offsets=None,
             probabilities=None, valid=None, tokens=None, tile_masses=None, token_limits=None,
             confidence=None, sample_indices=None, sample_limits=None,
-            step_gates=None):
+            step_gates=None, row_offsets=None):
         return self._run_steps(self.steps, logits, candidates, pending=pending, seeds=seeds,
             offsets=offsets, probabilities=probabilities, valid=valid, tokens=tokens,
             tile_masses=tile_masses, token_limits=token_limits,
             confidence=confidence,
             sample_indices=sample_indices, sample_limits=sample_limits,
-            step_gates=step_gates, start_step=0)
+            step_gates=step_gates, row_offsets=row_offsets, start_step=0)
 
     def run_step(self, step, logits, candidates, *, pending=None, seeds=None, offsets=None,
                  probabilities=None, valid=None, tokens=None, tile_masses=None, token_limits=None,
@@ -1275,11 +1336,11 @@ class PreparedVocabularySoftmax:
             tile_masses=tile_masses, token_limits=token_limits,
             confidence=confidence,
             sample_indices=sample_indices, sample_limits=sample_limits,
-            step_gates=step_gates, start_step=step)
+            step_gates=step_gates, row_offsets=None, start_step=step)
 
     def _run_steps(self, steps, logits, candidates, *, pending, seeds, offsets, probabilities, valid, tokens,
                    tile_masses=None, token_limits=None, confidence=None,
-                   sample_indices=None, sample_limits=None, step_gates=None, start_step=0):
+                   sample_indices=None, sample_limits=None, step_gates=None, row_offsets=None, start_step=0):
         if (token_limits is not None) != self.has_token_limits:
             raise ValueError("vocabulary distribution token limits must match the prepared mask contract")
         if self.has_masses and tile_masses is None:
@@ -1288,12 +1349,16 @@ class PreparedVocabularySoftmax:
             raise ValueError("vocabulary distribution requires caller-owned confidence when prepared with confidence")
         if (sample_indices is not None) != self.has_indices or (sample_limits is not None) != self.has_indices:
             raise ValueError("vocabulary distribution sample indices must match the prepared compact contract")
+        if self.has_row_offsets and row_offsets is None:
+            raise ValueError("vocabulary distribution row_offsets must match the prepared contract")
         if step_gates is not None and not self.step_gated:
             raise ValueError("proposal step gates require a step-gated proposal distribution")
+        if self._grammar_wait is not None:
+            self._grammar_wait(logits)
         skip = {
             "logits", "candidates", "pending", "seeds", "offsets", "limits",
             "tile_masses", "confidence",
-            "sample_indices", "sample_limits",
+            "sample_indices", "sample_limits", "row_offsets",
         }
         if step_gates is not None:
             skip.add("step_gates")
@@ -1302,7 +1367,8 @@ class PreparedVocabularySoftmax:
                  if name not in skip}
         local.update(logits=logits, candidates=candidates, pending=pending, seeds=seeds, offsets=offsets,
                      limits=token_limits,
-                     sample_indices=sample_indices, sample_limits=sample_limits)
+                     sample_indices=sample_indices, sample_limits=sample_limits,
+                     row_offsets=row_offsets)
         for name, value in (("probabilities", probabilities), ("valid", valid), ("tokens", tokens),
                             ("tile_masses", tile_masses), ("confidence", confidence)):
             if value is not None:
@@ -1345,6 +1411,8 @@ class PreparedVocabularySoftmax:
     def __call__(self):
         if self.steps is None:
             raise RuntimeError("vocabulary distributions require preparation")
+        if self._grammar_wait is not None:
+            self._grammar_wait(self.logits)
         if self.step_gate_kernel is not None:
             self.step_gate_kernel()
         for step_idx, (score, summary, normalize) in enumerate(self.steps):

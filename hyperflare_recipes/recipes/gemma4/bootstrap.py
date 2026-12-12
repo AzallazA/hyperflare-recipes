@@ -40,6 +40,7 @@ from hyperflare_recipes.components.packed_prefill import (
     require_packed_prefill_support,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.weights import transient_storage_context
@@ -419,6 +420,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame)
         mixed_completions = (completion.private(), completion.private()) if config.mixed_shapes else None
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
@@ -942,6 +944,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         buffers=buffers,
         signatures=signatures,
         max_active=config.max_active,
+        grammar_delivery=grammar_delivery,
         session=session,
         server_config=server_config,
         memory_report=memory,

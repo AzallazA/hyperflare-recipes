@@ -70,7 +70,7 @@ def _rank(rank, world, rendezvous, snapshot, capacity, generate=False, sockets=(
     from hyperflare_recipes.recipes.glm53.generation import PreparedGeneration
     from hyperflare_recipes.recipes.glm53.maintenance import PreparedMaintenance
     from hyperflare_recipes.recipes.glm53.pool import ContinuationPool
-    from hyperflare_recipes.recipes.glm53.resume import PreparedResume
+    from hyperflare_recipes.components.paged_resume import PreparedResume
     from hyperflare_recipes.recipes.glm53.stack import DecoderScratch, PreparedDecoder
     from hyperflare_recipes.recipes.glm53.state import DecoderMetadata
     from hyperflare_recipes.recipes.glm53.weights import ModelWeights

@@ -8,6 +8,7 @@ import torch
 from dataclasses import dataclass
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
+from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
 from ignition.components.sampling import PreparedSampling
 from ignition.components.state import save_hidden
 
@@ -39,6 +40,8 @@ class PreparedGeneration:
         if decoder.state is not pool.decoder:
             raise ValueError("GLM generation requires the decoder's continuation pool")
         self.decoder, self.batch, self.pool = decoder, batch, pool
+        self.sequence = submission_sequence
+        self._rows = batch.rows
         self.sample = bool(sample)
         validation = torch.empty((1, max(8, 2 * batch.capacity)), dtype=torch.bfloat16,
                                  device=decoder.metadata.token_ids.device)
@@ -48,7 +51,11 @@ class PreparedGeneration:
         arguments = (batch.requests, b.row_slot_ids[:rows], b.row_generations[:rows], b.live_rows,
                      completion, frame_index, submission_sequence)
         self.completion = PreparedSampling(
-            decoder.scratch.logits, *arguments, sample_enabled=b.sample_enabled[:rows])
+            decoder.scratch.logits,
+            *arguments,
+            sample_enabled=b.sample_enabled[:rows],
+            grammar_delivery=None if self.sample else False,
+        )
         self.completion.prepare()
         if self.sample:
             from hyperflare_recipes.components.collectives import prepare_sampling_broadcast
@@ -73,6 +80,15 @@ class PreparedGeneration:
     def forward(self):
         validation_input, present = self.batch.validate()
         metadata = self.batch.begin(self.validation(validation_input), present)
+        if self.sample:
+            b = self.batch.inputs
+            publish_single_token_grammar_proposals(
+                self.batch.requests,
+                b.row_slot_ids[:self._rows],
+                b.row_generations[:self._rows],
+                b.live_rows,
+                self.sequence,
+            )
         hidden, logits, feedback, _ = self.decoder(metadata)
         if self.sample:
             save_hidden(hidden, self.pool.last_hidden, metadata.recurrent.convolution_slots,

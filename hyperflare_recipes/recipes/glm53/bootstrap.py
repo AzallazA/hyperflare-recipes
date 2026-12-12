@@ -12,6 +12,7 @@ from pathlib import Path
 
 import torch
 
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.prefill_capacity import (
     aligned_prefill_capacities,
@@ -59,7 +60,7 @@ from .batch import BatchInputs, PreparedBatch
 from .generation import PreparedGeneration
 from .maintenance import PreparedMaintenance
 from .pool import ContinuationPool, continuation_layout
-from .resume import PreparedResume
+from hyperflare_recipes.components.paged_resume import PreparedResume
 from .stack import (
     DMA_PREFILL_TOKENS,
     DecoderScratch,
@@ -492,6 +493,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame)
         # One rank holds whole sums and vocabularies: it prepares no collectives.
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
@@ -942,7 +944,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         **({'steering': 'steering'} if has_steering else {}),
     }
     return PreparedModel(rebuild_weights=declare_weights(weights, components=rebuild_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
-        max_active=config.max_active, resources=resources, session=session, **tiered_export,
+        max_active=config.max_active, grammar_delivery=grammar_delivery, resources=resources, session=session, **tiered_export,
         forwards={name: compiled.get(name, forward) for name, forward in forwards.items()},
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges(),
                             *tiered.zero_ranges()),

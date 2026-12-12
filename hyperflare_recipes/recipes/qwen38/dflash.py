@@ -222,6 +222,20 @@ class PreparedQwenContextAbsorption:
             query_start_loc=runtime.gdn.query_start_loc,
             rotary_positions=runtime.qsa.rope_positions)
         runtime.capture_metadata = metadata
+        gd = getattr(decoder, "grammar_delivery", None)
+        if gd is not None:
+            from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
+
+            inputs = decoder.state.inputs
+            rows = decoder.state.rows
+            publish_single_token_grammar_proposals(
+                decoder.state.requests,
+                inputs.row_slot_ids[:rows],
+                inputs.row_generations[:rows],
+                inputs.live_rows,
+                decoder._submission_sequence,
+                grammar_delivery=gd,
+            )
         _, _, auxiliary, _ = decoder(runtime)
         self.context(auxiliary.draft_features, metadata.lengths, metadata)
 

@@ -462,7 +462,7 @@ class PreparedResume:
     def __init__(self, inputs, requests, pool, sample_hidden, logits, lm_head_weight,
                  completion, frame_index, submission_sequence, *, session, name,
                  local_logits=None, vocabulary_runtime=None, result_runtime=None, coordinator=None,
-                 sampling_workspace=None, workspace=None):
+                 sampling_workspace=None, workspace=None, grammar_delivery=None):
         from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
         from ignition.components.sampling import PreparedSampling
 
@@ -489,9 +489,21 @@ class PreparedResume:
             self.projection = PreparedVocabularyProjection(sample_hidden, lm_head_weight, local_logits, logits,
                 runtime=vocabulary_runtime, session=session, coordinator=coordinator, name=name,
                 activation_mode="auto", workspace=workspace)
+        if grammar_delivery is False:
+            resolved_gd = None
+        elif grammar_delivery is None:
+            resolved_gd = getattr(requests, "grammar_delivery", None)
+        else:
+            resolved_gd = grammar_delivery
+        self.grammar_delivery = resolved_gd
+        self._grammar_inputs = inputs
+        self._grammar_requests = requests
+        self._grammar_sequence = submission_sequence
+        self._grammar_rows = rows
         self.sampler = PreparedSampling(logits, requests, inputs.row_slot_ids[:rows],
             inputs.row_generations[:rows], inputs.live_rows, completion, frame_index, submission_sequence,
-            sample_enabled=inputs.sample_enabled[:rows], workspace=sampling_workspace)
+            sample_enabled=inputs.sample_enabled[:rows], workspace=sampling_workspace,
+            grammar_delivery=resolved_gd if resolved_gd is not None else False)
         self.sampler.prepare()
         from hyperflare_recipes.components.collectives import prepare_sampling_broadcast
 
@@ -511,6 +523,19 @@ class PreparedResume:
 
     def __call__(self):
         from ignition.preparation.triton import launch_triton
+        if self.grammar_delivery is not None:
+            from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
+
+            inputs = self._grammar_inputs
+            rows = self._grammar_rows
+            publish_single_token_grammar_proposals(
+                self._grammar_requests,
+                inputs.row_slot_ids[:rows],
+                inputs.row_generations[:rows],
+                inputs.live_rows,
+                self._grammar_sequence,
+                grammar_delivery=self.grammar_delivery,
+            )
         shape, stride, dtype = self.hidden_layout
         hidden = torch.empty_strided(shape, stride, dtype=dtype, device=self.sampler.state.generation.device)
         args = list(self._gather.args)

@@ -435,10 +435,36 @@ class PreparedRound:
         candidates[:, 1:].copy_(drafts)
         metadata = Metadata.pack(before, limits, states, pages, candidates, self.inputs.live_rows,
                                  token_capacity=b * w, sample_count=b * w, max_query_tokens=w)
+        gd = getattr(target, "grammar_delivery", None)
+        row_offsets = metadata.query_start_loc[:b]
+        if gd is not None:
+            from ignition.components.grammar_delivery import publish_grammar_proposals
+
+            publish_grammar_proposals(
+                self.inputs.row_slot_ids[:b],
+                self.inputs.row_generations[:b],
+                row_offsets,
+                metadata.lengths,
+                self.inputs.live_rows,
+                metadata.query_start_loc[b:b + 1],
+                drafts,
+                self.requests.generation,
+                self.requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                self.sequence,
+            )
         hidden, logits, _, _ = self.decoder(metadata)
         target_scratch = {name: torch.empty(shape, dtype=dtype, device=slots.device)
                           for name, (shape, dtype) in target.layout.items()}
-        target.run(target_scratch, logits.view(b, w, -1), candidates=drafts)
+        target.run(
+            target_scratch,
+            logits.view(b, w, -1),
+            candidates=drafts,
+            **({"row_offsets": row_offsets} if gd is not None else {}),
+        )
         verify_scratch = {name: torch.empty(shape, dtype=dtype, device=slots.device)
                           for name, (shape, dtype) in verify.layout.items()}
         acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
@@ -549,7 +575,9 @@ class PreparedMixedRound:
         args = (self.requests, dummy_slots, dummy_gens, dummy_live)
         decode_logits = self.decoder.scratch.logits[: b * w].view(b, w, -1)
         prompt_logits = self.decoder.scratch.logits[b * w :]
-        target = PreparedSpeculativeDistributions(decode_logits, *args, self.drafts, token_limits=dummy_limits)
+        target = PreparedSpeculativeDistributions(
+            decode_logits, *args, self.drafts, token_limits=dummy_limits, grammar_delivery=False
+        )
         proposals = tuple(
             PreparedDraftDistribution(
                 self.draft.logits.view(b, 1, -1),
@@ -597,6 +625,7 @@ class PreparedMixedRound:
             rng=self.rng,
             token_limits=dummy_limits,
             draft_context_lag=0,
+            grammar_delivery=False,
         )
         commit.prepare()
         prompt_sampler = PreparedSampling(
@@ -609,6 +638,7 @@ class PreparedMixedRound:
             self.frame,
             self.sequence,
             sample_enabled=dummy_sample[:1],
+            grammar_delivery=False,
         )
         prompt_sampler.prepare()
         prepare_sampling_broadcast(

@@ -22,6 +22,7 @@ from hyperflare_recipes.components.packed_prefill import (
     require_packed_prefill_support,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
@@ -428,6 +429,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         width = max((w for _, w, _ in config.speculative_round_shapes), default=1)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + width), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame)
         coordinator = CollectivePreparation(group) if group is not None else None
         runtime, vocabulary_runtime, sampling_runtime, logprob_runtime = _collective_runtimes(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
@@ -689,7 +691,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         components = (*components, "draft_head")
     rebuild_weights = declare_weights(weights, components=components)
     return PreparedModel(rebuild_weights=rebuild_weights, device=config.devices[rank], graphs=graphs, buffers=buffers,
-        signatures={name: signatures[name] for name in graphs}, max_active=config.max_active, session=session,
+        signatures={name: signatures[name] for name in graphs}, max_active=config.max_active,
+        grammar_delivery=grammar_delivery, session=session,
         server_config=server_config, memory_report=memory,
         forwards={name: compiled.get(name, forwards[name]) for name in graphs},
         export_zero_ranges=(*storage_ranges(weights.scale_scratch), *completion.zero_ranges()),

@@ -227,17 +227,21 @@ class PreparedLayer:
         return hidden_states * self.layer_scalar.to(hidden_states.dtype)
 
 
+class _SoftcappedProjection:
+    def __init__(self, projection, softcap: float | None):
+        self.projection, self.softcap = projection, softcap
+
+    def __call__(self, source):
+        logits = self.projection(source)
+        softcap_logits(logits, self.softcap)
+        return logits
+
+
 class SoftcappedResume(PreparedResume):
     def __init__(self, *args, softcap: float | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.softcap = softcap
-
-    def __call__(self):
-        validation, present = self.state.validate()
-        hidden = self.state.gather(self.validation(validation), present=present)
-        logits = self.projection(hidden)
-        softcap_logits(logits, self.softcap)
-        self.completion.run(logits)
+        self.projection = _SoftcappedProjection(self.projection, softcap)
 
 
 class PreparedDecoder:

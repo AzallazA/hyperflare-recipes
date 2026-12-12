@@ -22,7 +22,7 @@ Repository layout:
   component benchmarks, and model/recipe test suites.
 - `NVIDIA/hyperflare-inference` owns the Helios Rust runtime (`helios/`), `flare`
   and `flare-cli` binaries, `flare_heliopause` (`heliopause/`), and recipe-free
-  core `ignition/` (including the 14 Helios-ABI modules in `ignition/components/`,
+  core `ignition/` (including the 15 Helios-ABI modules in `ignition/components/`,
   such as `roce` and `async_transfer`).
 
 ## Required setup, commit review, and prose rules
@@ -109,7 +109,7 @@ documentation.
     graph preparation in `hyperflare_recipes/recipes/` and reusable b12x/Triton
     building blocks in `hyperflare_recipes/components/`. Core `ignition` in
     `NVIDIA/hyperflare-inference` stays recipe-free (`ignition/components/`
-    holds only the 14 Helios-ABI modules).
+    holds only the 15 Helios-ABI modules).
   - Never read environment variables as feature toggles, tuning overrides, or
     debug switches; configuration lives in `RecipeParameters`, `config.toml`, or
     CLI flags ([CLI design](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/cli-design.md)).

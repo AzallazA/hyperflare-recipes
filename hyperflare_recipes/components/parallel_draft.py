@@ -395,6 +395,8 @@ class PreparedParallelDraftRound:
         device = o.requests.histogram.device
         sparse_verification = self.sparse_verification
         compact_target = self.use_compact_target_logits
+        private = getattr(o, "study_width", None) is not None or o.completion is None
+        grammar_kw = {"grammar_delivery": False} if private else {}
         if self.proposal_only:
             target = None
         elif sparse_verification:
@@ -417,7 +419,9 @@ class PreparedParallelDraftRound:
                 name=self.name + ".target",
                 max_top_k=self.vocabulary_top_k,
                 token_limits=o.inputs.query_lengths[:b],
+                row_offsets=self.metadata.query_start_loc[:b],
                 workspace=None,
+                **grammar_kw,
             )
         elif compact_target:
             target = PreparedSpeculativeDistributions(
@@ -426,12 +430,14 @@ class PreparedParallelDraftRound:
                 sample_indices=self.metadata.sample_indices,
                 batch=b, width=w,
                 workspace=None,
+                **grammar_kw,
             )
         else:
             target = PreparedSpeculativeDistributions(
                 self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
                 token_limits=o.inputs.query_lengths[:b],
                 workspace=None,
+                **grammar_kw,
             )
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
         from .markov_sampling import RowScaledFP8MarkovWeight
@@ -731,7 +737,10 @@ class PreparedParallelDraftRound:
         )
         target = PreparedVocabularySoftmax(logits, retained["probabilities"], retained["valid"], *args,
             self.drafts, **options, name=self.name + ".target", workspace=None,
-            tile_masses=retained["tile_masses"], token_limits=o.inputs.query_lengths[:b], **index_kwargs)
+            tile_masses=retained["tile_masses"], token_limits=o.inputs.query_lengths[:b],
+            row_offsets=self.metadata.query_start_loc[:b],
+            grammar_delivery=False if (getattr(o, "study_width", None) is not None or o.completion is None) else None,
+            **index_kwargs)
         target.prepare()
         verify = PreparedVocabularyBlockVerification(self.probabilities, self.drafts, target.probabilities, *args,
             **options, name=self.name + ".verification", rng=o.rng, draft_valid=self.valid,
@@ -1272,6 +1281,27 @@ class PreparedParallelDraftRound:
             proposal.candidates, o.inputs.live_rows, token_capacity=self.target_token_capacity,
             sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets,
             steering_scales=getattr(o.inputs, "steering_scales", None))
+        gd = getattr(target, "grammar_delivery", None)
+        row_offsets = metadata.query_start_loc[:b]
+        if gd is not None:
+            from ignition.components.grammar_delivery import publish_grammar_proposals
+
+            publish_grammar_proposals(
+                o.inputs.row_slot_ids[:b],
+                o.inputs.row_generations[:b],
+                row_offsets,
+                metadata.lengths,
+                o.inputs.live_rows,
+                metadata.query_start_loc[b:b + 1],
+                proposal.drafts,
+                o.requests.generation,
+                o.requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                o.sequence,
+            )
         if getattr(self.decoder, "accepts_draft_ctx", False):
             ctx_offset = 0 if getattr(getattr(self, "draft", None), "logit_pre_sliced", False) else o.logit_offset
             draft_ctx = gather_packed_draft_ctx(proposal.features, metadata, batch=b, logit_offset=ctx_offset)
@@ -1306,13 +1336,16 @@ class PreparedParallelDraftRound:
         limit_kwargs = {} if token_limits is None else {"token_limits": query_limits}
         if self.vocabulary_parallel:
             target_tile_masses = torch.empty(self.target_mass_shape, dtype=torch.float32, device=logits.device)
+            offset_kwargs = {"row_offsets": row_offsets} if gd is not None else {}
             if use_compact:
                 target_probabilities, target_valid, _ = target.run(logits, proposal.drafts,
                     tile_masses=target_tile_masses, token_limits=query_limits,
-                    sample_indices=metadata.sample_indices, sample_limits=metadata.lengths)
+                    sample_indices=metadata.sample_indices, sample_limits=metadata.lengths,
+                    **offset_kwargs)
             else:
                 target_probabilities, target_valid, _ = target.run(logits.view(b, w, -1), proposal.drafts,
-                    tile_masses=target_tile_masses, token_limits=query_limits)
+                    tile_masses=target_tile_masses, token_limits=query_limits,
+                    **offset_kwargs)
             if proposal.tile_masses is None:
                 if w > 1:
                     raise ValueError(
@@ -1329,8 +1362,9 @@ class PreparedParallelDraftRound:
                 acceptance = verify.run(probabilities, proposal.drafts, target_probabilities, proposal.valid, target_valid,
                     token_limits=query_limits, draft_tile_masses=draft_masses, target_tile_masses=target_tile_masses)
         elif self.sparse_verification:
+            offset_kwargs = {"row_offsets": row_offsets} if gd is not None else {}
             target_ids, target_probs, target_valid = target.run(
-                logits.view(b, w, -1), proposal.drafts, **limit_kwargs
+                logits.view(b, w, -1), proposal.drafts, **limit_kwargs, **offset_kwargs
             )
             acceptance = verify.run(
                 proposal.support_ids,
@@ -1353,8 +1387,9 @@ class PreparedParallelDraftRound:
             }
             target_logits = logits if use_compact else logits.view(b, w, -1)
             compact_kwargs = {"sample_indices": metadata.sample_indices} if use_compact else {}
+            offset_kwargs = {"row_offsets": row_offsets} if gd is not None else {}
             target.run(target_scratch, target_logits, candidates=proposal.drafts,
-                **compact_kwargs, **limit_kwargs)
+                **compact_kwargs, **limit_kwargs, **offset_kwargs)
             verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
             acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
                 target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,

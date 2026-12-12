@@ -92,7 +92,8 @@ class PreparedMixedRound:
             self.prompt_sampler = PreparedSampling(full_scratch.logits[-1:], owner.requests,
                 self.prompt_inputs.row_slot_ids[:1], self.prompt_inputs.row_generations[:1],
                 self.prompt_inputs.live_rows, self.prompt_completion, frame, sequence,
-                sample_enabled=self.prompt_inputs.sample_enabled[:1], workspace=owner.sampling_workspace)
+                sample_enabled=self.prompt_inputs.sample_enabled[:1], workspace=owner.sampling_workspace,
+                grammar_delivery=False)
             self.prompt_sampler.prepare()
             result_runtime = (owner.collectives["vocabulary_runtime"]
                               if getattr(owner, "result_runtime", None) is None else owner.result_runtime)
@@ -105,6 +106,7 @@ class PreparedMixedRound:
         if enabled:
             decode_owner = copy(owner)
             decode_owner.inputs, decode_owner.completion = self.decode_inputs, self.decode_completion
+            decode_owner.grammar_delivery = False
             # The speculative round requires a callable exposing only its verification logits.
             def speculative_decoder(*args, **kwargs):
                 view = decoder_factory(*args, **kwargs)
@@ -124,7 +126,8 @@ class PreparedMixedRound:
             self.decode_sampler = PreparedSampling(self.decoder.scratch.logits[:batch], owner.requests,
                 self.decode_inputs.row_slot_ids[:batch], self.decode_inputs.row_generations[:batch],
                 self.decode_inputs.live_rows, self.decode_completion, owner.frame, owner.sequence,
-                sample_enabled=self.decode_inputs.sample_enabled[:batch], workspace=owner.sampling_workspace)
+                sample_enabled=self.decode_inputs.sample_enabled[:batch], workspace=owner.sampling_workspace,
+                grammar_delivery=False)
             self.decode_sampler.prepare()
             result_runtime = (owner.collectives["vocabulary_runtime"]
                               if getattr(owner, "result_runtime", None) is None else owner.result_runtime)

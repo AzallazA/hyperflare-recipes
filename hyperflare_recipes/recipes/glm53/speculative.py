@@ -445,10 +445,37 @@ class PreparedRound:
         o.draft_generation.copy_(torch.where(matched, o.requests.generation, o.draft_generation))
         candidates = torch.cat((pending[:, None], drafts), dim=1)
         metadata = self.target_metadata(slots, limits, active, before, candidates)
+        gd = getattr(target, "grammar_delivery", None)
+        cu_i32 = metadata.recurrent.query_start_loc[:b]
+        if gd is not None:
+            from ignition.components.grammar_delivery import publish_grammar_proposals
+
+            row_counts = metadata.recurrent.query_start_loc[1:b + 1] - cu_i32
+            publish_grammar_proposals(
+                o.inputs.row_slot_ids[:b],
+                o.inputs.row_generations[:b],
+                cu_i32,
+                row_counts,
+                o.inputs.live_rows,
+                metadata.recurrent.num_tokens,
+                drafts,
+                o.requests.generation,
+                o.requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                o.sequence,
+            )
         records = o.records()
         hidden, logits, _, _ = self.decoder(metadata, records=records)
         logits = logits.view(b, w, -1)
-        target.run(scratch['target'], logits, candidates=drafts)
+        target.run(
+            scratch['target'],
+            logits,
+            candidates=drafts,
+            **({"row_offsets": cu_i32} if gd is not None else {}),
+        )
         acceptance = verify.run(scratch['verify'], probabilities, scratch['target']['probabilities'],
             scratch['target']['valid'], drafts=drafts, draft_valid=valid)
         committed = commit(logits, acceptance=acceptance, inputs=candidates)

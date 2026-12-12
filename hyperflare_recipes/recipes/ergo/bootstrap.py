@@ -18,6 +18,7 @@ from hyperflare_recipes.components.collectives import (
     create_all_reduce_runtime,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
@@ -255,6 +256,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion_width = max((w for _, w, _ in config.speculative_round_shapes), default=1)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + completion_width), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame)
 
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
@@ -680,6 +682,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         buffers=buffers,
         signatures=signatures,
         max_active=config.max_active,
+        grammar_delivery=grammar_delivery,
         session=session,
         server_config=server_config,
         memory_report=memory,

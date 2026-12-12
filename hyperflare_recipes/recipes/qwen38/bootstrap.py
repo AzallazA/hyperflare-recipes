@@ -44,6 +44,7 @@ from hyperflare_recipes.components.collectives import (
     one_shot_all_reduce_tokens,
 )
 from ignition.components.capacity import speculative_token_capacity, batch_capacities, request_capacity, serving_modes
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from ignition.components.sampling import AdmissionBuffers
 from hyperflare_recipes.recipes.qwen38.checkpoint import (
     frontend_asset_path,
@@ -942,6 +943,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
     graphs = {}
+    grammar_delivery = None
     try:
         with phase(progress, "Allocate model state"):
             speculative_tokens = 7 if config.mtp else 0
@@ -991,8 +993,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             sequence = torch.zeros(1, dtype=torch.int64, device=device)
             table.sequence = sequence
             from ignition.components.readiness import ReadinessTimings
-            table.timings = ReadinessTimings.allocate(frame, 1)
+            table.timings = ReadinessTimings.allocate(frame, 2)
             completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+            grammar_delivery = attach_recipe_grammar_delivery(
+                requests,
+                config,
+                completion,
+                timings=table.timings,
+                readiness_interval=1,
+                min_packed_rows=sample_rows,
+            )
             features = (
                 VisionFeatureState.allocate(
                     device, capacity=slots, image_slots=config.image_concurrency,
@@ -1386,9 +1396,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             export_zero_ranges=(*export_zero_ranges, *(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges(),
                                 *((t.data_ptr(), t.nbytes) for t in table.buffers().values()),
                                 *tiered.zero_ranges()),
-            export_events=table.events(), core_data=table if rank == 0 else None,
+            export_events=table.events(),
+            grammar_delivery=grammar_delivery,
+            core_data=table if rank == 0 else None,
             resources=resources, server_config=server_config, memory_report=memory, session=session,
-            close_resources=(table, *((scoring,) if scoring is not None else ()),
+            close_resources=(table,
+                             *((scoring,) if scoring is not None else ()),
                              *tiered.close_resources(),
                              *tuple(runtime for runtime in (prefill_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, target_topk_gather_collective, logprob_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective)
                                     if runtime is not None and runtime is not collective),
@@ -1399,5 +1412,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             graph.reset()
         tiered.close()
         session.close()
+        if grammar_delivery is not None:
+            grammar_delivery.close()
         table.close()
         raise

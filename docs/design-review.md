@@ -30,7 +30,7 @@ architectural invariants.
    `hyperflare_recipes/recipes/` own composition and checkpoint mapping;
    reusable projections, experts, attention, collectives, and execution blocks
    belong in `hyperflare_recipes/components/`. Core `ignition/components/` in
-   `NVIDIA/hyperflare-inference` stays limited to the 14 Helios-ABI interface
+   `NVIDIA/hyperflare-inference` stays limited to the 15 Helios-ABI interface
    modules. Native transport, scheduling, cache ownership, input packing,
    frontend, and request handling stay shared—never rely on per-model native
    traits, model-identity dispatch, `supports_*`/`can_*`/default-false policy

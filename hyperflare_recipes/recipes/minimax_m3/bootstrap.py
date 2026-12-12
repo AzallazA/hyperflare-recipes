@@ -15,6 +15,7 @@ import torch
 from ignition.components.capacity import (batch_capacities, prefill_capacities, request_capacity,
     image_capacity, speculative_shapes, speculative_token_capacity, serving_modes)
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
@@ -325,6 +326,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame)
         coordinator = CollectivePreparation(group)
         if coordinator.spans_hosts:
             sample_rows = max(decode_samples, draft_tokens)
@@ -581,7 +583,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             disposable.append(forward.encoder.scratch_tensors())
     return PreparedModel(rebuild_weights=declare_weights(weights, components=("embedding", "norm", "head", "draft", "vision")),
         device=config.devices[rank], graphs=graphs, buffers=buffers, signatures={name: signatures[name] for name in graphs},
-        max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
+        max_active=config.max_active, grammar_delivery=grammar_delivery, session=session, server_config=server_config, memory_report=memory,
         forwards={name: compiled.get(name, forwards[name]) for name in graphs},
         export_zero_ranges=(*storage_ranges(disposable), *completion.zero_ranges()),
         resources=(weights, pool, requests, inputs, admission, commands, completion, forwards, arena, session, compiled, stream, graph_pool, coordinator,

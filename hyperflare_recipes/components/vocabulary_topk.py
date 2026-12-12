@@ -148,6 +148,9 @@ def _topk_target_stage1(
     Params,
     GrammarMask,
     GrammarEnabled,
+    RowOffsets,
+    RowMaskIndex,
+    CompactMasks,
     TokenLimits,
     OutKeys,
     logit_stride,
@@ -162,6 +165,10 @@ def _topk_target_stage1(
     PREFIX_OFFSET: tl.constexpr,
     MAX_PREFIX: tl.constexpr,
     HAS_3D_GRAMMAR: tl.constexpr,
+    HAS_ASYNC_GRAMMAR: tl.constexpr,
+    HAS_ROW_OFFSETS: tl.constexpr,
+    MAX_PACKED_ROWS: tl.constexpr,
+    ASYNC_MASK_WORDS: tl.constexpr,
     HAS_TOKEN_LIMITS: tl.constexpr,
     PADDED: tl.constexpr,
     IS_BF16: tl.constexpr,
@@ -209,7 +216,21 @@ def _topk_target_stage1(
         & (frequency.to(tl.int32, bitcast=True) == 0)
     )
     temp_divisor = tl.where(temperature > 0.0, temperature, 1.0)
-    grammar_enabled = tl.load(GrammarEnabled + safe) != 0
+    if HAS_ASYNC_GRAMMAR:
+        packed_row = (
+            tl.load(RowOffsets + row).to(tl.int64) if HAS_ROW_OFFSETS else (row.to(tl.int64) * WIDTH)
+        ) + col.to(tl.int64)
+        row_mask_idx = tl.load(
+            RowMaskIndex + packed_row,
+            (packed_row >= 0) & (packed_row < MAX_PACKED_ROWS),
+            other=-1,
+        ).to(tl.int64)
+        use_async_mask = row_mask_idx >= 0
+    else:
+        row_mask_idx = tl.full((), -1, dtype=tl.int64)
+        use_async_mask = False
+    sync_grammar = tl.load(GrammarEnabled + safe) != 0
+    grammar_enabled = sync_grammar | use_async_mask
 
     offs = tl.arange(0, TILE)
     chunk_base = chunk * (TILES_PER_CHUNK * TILE)
@@ -292,7 +313,12 @@ def _topk_target_stage1(
             score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
         score = tl.math.div_rn(score, temp_divisor)
         if grammar_enabled:
-            if HAS_3D_GRAMMAR:
+            if HAS_ASYNC_GRAMMAR and use_async_mask:
+                word = tl.load(
+                    CompactMasks + row_mask_idx * ASYNC_MASK_WORDS + gid // 32,
+                    mask=inside, other=0,
+                )
+            elif HAS_3D_GRAMMAR:
                 word = tl.load(
                     GrammarMask + safe * mask_row_stride + prefix.to(tl.int64) * mask_col_stride + gid // 32,
                     mask=inside, other=0,
@@ -722,6 +748,8 @@ class PreparedVocabularyTopKDistributions:
         grammar_masks: torch.Tensor | None = None,
         grammar_mask_count: torch.Tensor | None = None,
         token_limits: torch.Tensor | None = None,
+        row_offsets: torch.Tensor | None = None,
+        grammar_delivery=None,
         workspace=None,
     ):
         if type(max_top_k) is not int or not 1 <= max_top_k <= MAX_TOP_K:
@@ -777,6 +805,22 @@ class PreparedVocabularyTopKDistributions:
         self.token_limits = token_limits
         self._has_token_limits = token_limits is not None
         self._has_3d_grammar = grammar_masks is not None
+        if grammar_delivery is False:
+            grammar_delivery = None
+        elif grammar_delivery is None:
+            grammar_delivery = getattr(requests, "grammar_delivery", None)
+        if grammar_delivery is not None and grammar_delivery.mask_words < (vocab + 31) // 32:
+            raise ValueError("grammar_delivery.mask_words must cover vocabulary top-k vocabulary")
+        if row_offsets is not None:
+            _tensor(row_offsets, (batch,), torch.int32, device, "row_offsets")
+        self.grammar_delivery = grammar_delivery
+        self.row_offsets = row_offsets
+        self._has_row_offsets = grammar_delivery is not None and row_offsets is not None
+        self._grammar_wait = None
+        if grammar_delivery is not None:
+            from ignition.components.grammar_delivery import PreparedGrammarWait
+
+            self._grammar_wait = PreparedGrammarWait(grammar_delivery)
         self.batch, self.width, self.local_vocab = batch, width, local_vocab
         self.vocab_size, self.world, self.max_top_k = vocab, world, max_top_k
         self.padded = (local_vocab * world) != vocab
@@ -820,10 +864,16 @@ class PreparedVocabularyTopKDistributions:
         gmask = self.grammar_masks if self._has_3d_grammar else state.grammar_mask
         g_rows = gmask.shape[1] if self._has_3d_grammar else 0
         max_prefix = w - 1 + self.prefix_offset
+        gd = self.grammar_delivery
         s1_opts = dict(
             CAPACITY=state.capacity, WIDTH=w, LOCAL_VOCAB=self.local_vocab, VOCAB_SIZE=self.vocab_size,
             PREFIX_OFFSET=self.prefix_offset, MAX_PREFIX=max_prefix,
-            HAS_3D_GRAMMAR=self._has_3d_grammar, HAS_TOKEN_LIMITS=self._has_token_limits,
+            HAS_3D_GRAMMAR=self._has_3d_grammar,
+            HAS_ASYNC_GRAMMAR=gd is not None,
+            HAS_ROW_OFFSETS=self._has_row_offsets,
+            MAX_PACKED_ROWS=gd.max_packed_rows if gd is not None else 1,
+            ASYNC_MASK_WORDS=gd.mask_words if gd is not None else 1,
+            HAS_TOKEN_LIMITS=self._has_token_limits,
             PADDED=self.padded, IS_BF16=self._is_bf16, K_MAX=self.max_top_k, K_PAD=self._k_pad,
             TILE=self._tile, TILES_PER_CHUNK=self._tpc, NUM_CHUNKS=self._num_chunks,
             num_warps=self._stage1_warps, enable_fp_fusion=False,
@@ -849,12 +899,17 @@ class PreparedVocabularyTopKDistributions:
             )
         return s1_opts, pack_opts, finish_opts
 
-    def _s1_args(self, logits, candidates, slots, limits, stage1_keys):
+    def _s1_args(self, logits, candidates, slots, limits, stage1_keys, row_offsets=None):
         state = self.state
         gmask = self.grammar_masks if self._has_3d_grammar else state.grammar_mask
+        gd = self.grammar_delivery
+        offsets = slots if (not self._has_row_offsets or row_offsets is None) else row_offsets
+        rmi = gd.row_mask_index if gd is not None else slots
+        compact = gd.masks if gd is not None else state.grammar_mask
         return (
             logits, self.vocabulary_offset, state.histogram, candidates, slots,
             state.parameters, gmask, state.grammar_enabled,
+            offsets, rmi, compact,
             slots if limits is None else limits, stage1_keys,
             logits.stride(-2), state.histogram.stride(0), gmask.stride(0),
             gmask.stride(1) if self._has_3d_grammar else 0, candidates.stride(0),
@@ -878,7 +933,9 @@ class PreparedVocabularyTopKDistributions:
         rows = self.batch * self.width
         s1_opts, pack_opts, finish_opts = self._kernel_specs()
 
-        s1_args = self._s1_args(self.logits, self.candidates, self.slots, self.token_limits, self._stage1_keys)
+        s1_args = self._s1_args(
+            self.logits, self.candidates, self.slots, self.token_limits, self._stage1_keys, self.row_offsets
+        )
         s1_grid = (rows, self._num_chunks, 1)
         op_s1 = PreparedTriton(
             _topk_target_stage1, warmup_triton(_topk_target_stage1, s1_args, s1_grid, **s1_opts), (), s1_grid, s1_opts,
@@ -912,6 +969,7 @@ class PreparedVocabularyTopKDistributions:
         if self.gather is not None:
             self.gather.functional(session=session)
         self.logits = self.candidates = self.ids = self.probabilities = self.valid = None
+        self.row_offsets = None
         self._stage1_keys = self._packet = self._gathered = None
         if dynamic_inputs:
             self.slots = self.generations = self.live_rows = None
@@ -920,14 +978,19 @@ class PreparedVocabularyTopKDistributions:
         self._functional = True
         return self
 
-    def _execute(self, logits, candidates, slots, generations, live_rows, limits, ids, probabilities, valid):
+    def _execute(
+        self, logits, candidates, slots, generations, live_rows, limits, ids, probabilities, valid,
+        row_offsets=None,
+    ):
+        if self._grammar_wait is not None:
+            self._grammar_wait(logits)
         device, rows = logits.device, self.batch * self.width
         stage1_keys = (
             torch.empty((rows, self._total_cands), dtype=torch.int64, device=device)
             if self._functional
             else self._stage1_keys
         )
-        _launch_op(self.operations[0], self._s1_args(logits, candidates, slots, limits, stage1_keys))
+        _launch_op(self.operations[0], self._s1_args(logits, candidates, slots, limits, stage1_keys, row_offsets))
         if self.world == 1:
             in_data, op_f = stage1_keys, self.operations[1]
         else:
@@ -955,6 +1018,7 @@ class PreparedVocabularyTopKDistributions:
         generations: torch.Tensor | None = None,
         live_rows: torch.Tensor | None = None,
         token_limits: torch.Tensor | None = None,
+        row_offsets: torch.Tensor | None = None,
         ids: torch.Tensor | None = None,
         probabilities: torch.Tensor | None = None,
         valid: torch.Tensor | None = None,
@@ -966,6 +1030,8 @@ class PreparedVocabularyTopKDistributions:
         limits = self.token_limits if token_limits is None else token_limits
         if (limits is not None) != self._has_token_limits:
             raise ValueError("vocabulary top-k token_limits must match the prepared contract")
+        if self._has_row_offsets and row_offsets is None:
+            raise ValueError("vocabulary top-k row_offsets must match the prepared contract")
         if logits.ndim not in (2, 3) or not logits.is_contiguous():
             raise ValueError("vocabulary top-k run() requires contiguous 2D or 3D logits")
         slots, generations, live_rows = _resolve_rows(self, slots, generations, live_rows, "vocabulary top-k")
@@ -975,7 +1041,10 @@ class PreparedVocabularyTopKDistributions:
             torch.empty((b, w, k), dtype=torch.float32, device=device) if probabilities is None else probabilities
         )
         valid = torch.empty((b, w), dtype=torch.bool, device=device) if valid is None else valid
-        return self._execute(logits, candidates, slots, generations, live_rows, limits, ids, probabilities, valid)
+        return self._execute(
+            logits, candidates, slots, generations, live_rows, limits, ids, probabilities, valid,
+            row_offsets=row_offsets,
+        )
 
     def __call__(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if not self.operations:
@@ -985,6 +1054,7 @@ class PreparedVocabularyTopKDistributions:
         return self._execute(
             self.logits, self.candidates, self.slots, self.generations, self.live_rows,
             self.token_limits, self.ids, self.probabilities, self.valid,
+            row_offsets=self.row_offsets,
         )
 
 
