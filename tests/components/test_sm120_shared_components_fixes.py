@@ -2827,7 +2827,7 @@ def test_parallel_draft_verify_4tuple_records_does_not_pass_angles_to_3arg_conte
         def commit_prepared_main(self, pending, counts, metadata, *, dependencies=(), angles=None):
             opt_in_calls.append(("main", angles))
 
-        def start_prepare_main(self, auxiliary):
+        def start_prepare_main(self, auxiliary, *, anchors=()):
             return ("pending_main", auxiliary)
 
     for overlap_main in (False, True):

@@ -564,6 +564,7 @@ class PreparedContext:
     fused_commit = False
     compact = False
     project = None
+    _tail_overlap_supported = False
 
     def __init__(self, weights, auxiliary, metadata, pool, *, session, name, workspace,
                  cache_format="deepseek_v41", compact_prefill=False, side_stream=False,
