@@ -487,6 +487,8 @@ class PreparedContext:
     """Project accepted target feedback into persistent draft context rings."""
 
     fused_commit = False
+    compact = False
+    project = None
 
     def __init__(self, weights, auxiliary, metadata, pool, *, session, name, workspace,
                  cache_format="deepseek_v41", compact_prefill=False,
@@ -772,22 +774,23 @@ class PreparedContext:
             order_barrier(anchor, [local_projected])
         return auxiliary, local_projected, workspace_buf
 
-    def _commit_kv(self, kv, metadata, counts, positions, slots, *, compute_slot=False, angles=None):
-        if self.fused_commit:
-            w0, w1, w2 = self.draft_windows
-            rows = kv.shape[0]
-            if angles is None:
-                angles = torch.empty((rows, 64), dtype=torch.float32, device=kv.device)
-                torch.library.wrap_triton(_rotary_angles_kernel)[(rows,)](
-                    positions, self.rotary.frequencies[False], angles, True, num_warps=1)
-            torch.library.wrap_triton(_draft_kv_commit_3l_kernel)[(rows, 3)](
-                kv, self.kv_norm_weights, angles, slots,
-                metadata.positions, metadata.requests, metadata.starts, counts, metadata.state_rows,
-                w0, w1, w2, kv.stride(0),
-                w0.stride(0), w1.stride(0), w2.stride(0),
-                w0.shape[0] * 128, w1.shape[0] * 128, w2.shape[0] * 128,
-                self.eps, compute_slot, num_warps=4)
-        elif self.fused_stage_norm_rope:
+    def _commit_kv_fused(self, kv, metadata, counts, positions, slots, *, compute_slot=False, angles=None):
+        w0, w1, w2 = self.draft_windows
+        rows = kv.shape[0]
+        if angles is None:
+            angles = torch.empty((rows, 64), dtype=torch.float32, device=kv.device)
+            torch.library.wrap_triton(_rotary_angles_kernel)[(rows,)](
+                positions, self.rotary.frequencies[False], angles, True, num_warps=1)
+        torch.library.wrap_triton(_draft_kv_commit_3l_kernel)[(rows, 3)](
+            kv, self.kv_norm_weights, angles, slots,
+            metadata.positions, metadata.requests, metadata.starts, counts, metadata.state_rows,
+            w0, w1, w2, kv.stride(0),
+            w0.stride(0), w1.stride(0), w2.stride(0),
+            w0.shape[0] * 128, w1.shape[0] * 128, w2.shape[0] * 128,
+            self.eps, compute_slot, num_warps=4)
+
+    def _commit_kv(self, kv, positions, slots):
+        if self.fused_stage_norm_rope:
             normalized_all = torch.empty((len(self.stages), kv.shape[0], 512), dtype=torch.bfloat16, device=kv.device)
             torch.library.wrap_triton(_context_kv_norm_rope_kernel)[(kv.shape[0], len(self.stages))](
                 kv, self.kv_norm_weights, positions, self.rotary.frequencies[False], normalized_all,
@@ -822,7 +825,10 @@ class PreparedContext:
         if getattr(self.project, "hidden", None) is not None:
             projected = projected[:, :self.project.hidden]
         kv = self.context_projection(self.norm(projected))
-        self._commit_kv(kv, m, counts, positions, slots, compute_slot=compute_slot, angles=angles)
+        if self.fused_commit:
+            self._commit_kv_fused(kv, m, counts, positions, slots, compute_slot=compute_slot, angles=angles)
+        else:
+            self._commit_kv(kv, positions, slots)
 
     def commit_prepared(self, state, counts, metadata):
         """Join the auxiliary context preparation stream and commit accepted KV rows."""
@@ -876,7 +882,10 @@ class PreparedContext:
             live = (positions >= 0) & (offset < count) & (offset >= (count - 128).clamp_min(0))
             slots = torch.where(live, m.state_rows[m.requests] * 128 + positions % 128, -1)
         kv = self.context_projection(self.norm(self.project(auxiliary)))
-        self._commit_kv(kv, m, counts, positions, slots, compute_slot=compute_slot, angles=angles)
+        if self.fused_commit:
+            self._commit_kv_fused(kv, m, counts, positions, slots, compute_slot=compute_slot, angles=angles)
+        else:
+            self._commit_kv(kv, positions, slots)
 
 
 class PreparedMarkovEmbedding:
