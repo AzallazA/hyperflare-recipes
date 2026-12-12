@@ -149,7 +149,11 @@ alongside universal `ignition` flags (`--max-concurrency`,
   and `8` target rows). Configure lookahead with `--offload-predictor
   auto|learned|direct|none`, `--offload-predictor-weights PATH|hf://...`
   (defaulting to pinned `local-inference-lab/hyperflare-offload-predictors` when
-  available), and `--offload-extents-dir DIR`. Incompatible with
+  available; on `deepseek41` multi-GPU TrellisMX exports `auto` selects
+  demand-only `none` while still loading published knapsack placement
+  priorities, whereas standard MXFP4 multi-GPU exports keep `learned` and
+  explicit `--offload-predictor none` performs no network fetch), and
+  `--offload-extents-dir DIR`. Incompatible with
   `--mixed-prefill` and `--row-shard-prefill`. On `qwen38` and `qwen4_35b`
   W4A4 NVFP4 paths, `--expert-scale-compression csf` works alongside
   `--enable-offload` by keeping compressed CSF scales resident in VRAM while

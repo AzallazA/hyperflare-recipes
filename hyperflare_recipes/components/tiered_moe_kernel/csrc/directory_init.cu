@@ -1537,7 +1537,7 @@ void tiered_moe_init_varrate(
         atom_cfg, hidden_size);
 
     if (atoms_per_expert > 1) {
-        tiered_moe_init_unpack_trellismx_kernel<<<scratch_slots, 256, 0, stream>>>(
+        tiered_moe_init_unpack_trellismx_kernel<<<scratch_slots, 1024, 0, stream>>>(
             dir_meta.data_ptr<int64_t>(),
             status_out.data_ptr<int32_t>(),
             device_pool->data_ptr<uint8_t>(),

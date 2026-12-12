@@ -1116,12 +1116,15 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         draft_snapshot: object = None
         geometry: object = None
         draft_checkpoint: object = None
+        draft_is_embedded: bool = False
         sm103: object = None
         lcm_shards: object = None
+        trellismx_sidecar_sha256: object = None
+        trellismx_source: object = None
 
-    def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None):
-        assert mode == "learned"
+    def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None, include_default_knapsack=False):
         assert weights is None
+        assert mode == "learned" or (mode == "none" and include_default_knapsack)
         return tmp_path / f"{model_tag}_model.safetensors"
 
     monkeypatch.setattr(runtime_mod, "resolve_predictor_weights", _fake_resolve)
@@ -1193,8 +1196,9 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
     assert glm_plan.parameters.tiered_moe_offload.predictor_mode == "auto"
     assert glm_plan.parameters.tiered_moe_offload.predictor_weights is None
 
-    # Exercise deepseek41.recipe.prepare with default --tiered-moe-offload (auto -> learned, TP2).
+    # Exercise deepseek41.recipe.prepare on standard MXFP4 (no TrellisMX sidecar): TP2 keeps learned.
     import ignition.preparation.rank_group as rank_group_mod
+    import hyperflare_recipes.recipes.deepseek41.trellismx as ds41_trellismx
 
     ds41_seen = {}
     ds41_params = replace(
@@ -1226,6 +1230,26 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
     assert ds41_seen["config"].parameters.tiered_moe_offload.predictor_weights == str(tmp_path / "deepseek41_model.safetensors")
     assert ds41_plan.parameters.tiered_moe_offload.predictor_mode == "auto"
     assert ds41_plan.parameters.tiered_moe_offload.predictor_weights is None
+
+    # Exercise deepseek41.recipe.prepare with a TrellisMX sidecar: TP2 resolves auto -> none + knapsack.
+    ds41_tmx_seen = {}
+    tmx_tag = ds41_trellismx.TRELLISMX_PREDICTOR_MODEL_TAG
+    fake_tmx = SimpleNamespace(
+        manifest_sha256="tmxsha0",
+        avg_bpw=3.0,
+        predictor_model_tag=tmx_tag,
+    )
+    monkeypatch.setattr(ds41_trellismx, "resolve_trellismx_source", lambda snap, **kw: fake_tmx)
+    monkeypatch.setattr(
+        rank_group_mod,
+        "prepare_group",
+        lambda snapshot, config, fn, **kw: ds41_tmx_seen.setdefault("config", config),
+    )
+    ds41_recipe.prepare(tmp_path, ds41_plan, compile_forwards=False, kernel_cache=tmp_path, progress=None)
+    assert ds41_tmx_seen["config"].parameters.tiered_moe_offload.predictor_mode == "none"
+    assert ds41_tmx_seen["config"].parameters.tiered_moe_offload.predictor_weights == str(
+        tmp_path / f"{tmx_tag}_model.safetensors"
+    )
 
 
 def test_kimi31_tp8_offload_parameter_contracts_and_dict_runtime_recovery(tmp_path):
@@ -3985,4 +4009,197 @@ def test_tiered_packer_w13_normalized_manifest_reuse_and_mixed_layer_rejection(t
     legacy_true.close()
 
 
+def test_auto_predictor_mode_resolves_to_none_with_knapsack_for_multi_gpu(tmp_path, monkeypatch):
+    """Multi-GPU auto offload defaults to demand-only ('none') while preserving published knapsack placement."""
+    import huggingface_hub
+    from hyperflare_recipes.parameters import ParameterContext, TieredMoeOffloadParameters
+    from hyperflare_recipes.recipes.deepseek41.trellismx import TRELLISMX_PREDICTOR_MODEL_TAG
 
+    downloads: list[dict[str, object]] = []
+
+    def _fake_download(*, repo_id, filename, revision, cache_dir):
+        downloads.append({
+            "repo_id": repo_id,
+            "filename": filename,
+            "revision": revision,
+            "cache_dir": cache_dir,
+        })
+        out = Path(cache_dir) / filename.replace("/", "_")
+        out.write_bytes(b"ok")
+        return str(out)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_download)
+
+    # Recipes opting into multi-GPU demand-only (e.g. deepseek41) resolve TP=1 -> learned, TP>=2 -> none.
+    params = TieredMoeOffloadParameters(
+        enabled=True,
+        default_predictor_model=TRELLISMX_PREDICTOR_MODEL_TAG,
+        default_multi_gpu_predictor="none",
+    )
+    assert params.resolved_predictor_mode() == "learned"
+    assert params.resolved_predictor_mode(world_size=1) == "learned"
+    assert params.resolved_predictor_mode(world_size=2) == "none"
+    assert params.resolved_predictor_mode(world_size=4) == "none"
+    assert params.status_parts(ParameterContext(world_size=1, gpus=())) == ["tiered MoE offload (learned)"]
+    assert params.status_parts(ParameterContext(world_size=2, gpus=())) == ["tiered MoE offload (none)"]
+
+    # Recipes without default_multi_gpu_predictor (e.g. glm53, qwen38) preserve learned on TP>=2.
+    default_params = TieredMoeOffloadParameters(
+        enabled=True, default_predictor_model=TRELLISMX_PREDICTOR_MODEL_TAG,
+    )
+    assert default_params.resolved_predictor_mode(world_size=1) == "learned"
+    assert default_params.resolved_predictor_mode(world_size=2) == "learned"
+    assert default_params.status_parts(ParameterContext(world_size=2, gpus=())) == ["tiered MoE offload (learned)"]
+
+    # Explicit overrides always win regardless of world_size.
+    explicit_learned = TieredMoeOffloadParameters(
+        enabled=True,
+        predictor_mode="learned",
+        default_predictor_model=TRELLISMX_PREDICTOR_MODEL_TAG,
+        default_multi_gpu_predictor="none",
+    )
+    assert explicit_learned.resolved_predictor_mode(world_size=2) == "learned"
+    explicit_direct = TieredMoeOffloadParameters(
+        enabled=True,
+        predictor_mode="direct",
+        default_predictor_model=TRELLISMX_PREDICTOR_MODEL_TAG,
+        default_multi_gpu_predictor="none",
+    )
+    assert explicit_direct.resolved_predictor_mode(world_size=2) == "direct"
+
+    # Multi-GPU resolve_parameters resolves mode='none' AND fetches the pinned checkpoint for knapsack placement.
+    tmx_rev = DEFAULT_PREDICTOR_REVISIONS[TRELLISMX_PREDICTOR_MODEL_TAG]
+    resolved_tp2 = TieredMoeAttachment.resolve_parameters(
+        params,
+        model_tag=TRELLISMX_PREDICTOR_MODEL_TAG,
+        hub_cache=tmp_path,
+        world_size=2,
+    )
+    assert resolved_tp2.predictor_mode == "none"
+    assert resolved_tp2.predictor_weights == str(tmp_path / f"{TRELLISMX_PREDICTOR_MODEL_TAG}_model.safetensors")
+    assert downloads == [{
+        "repo_id": DEFAULT_PREDICTOR_REPOSITORY,
+        "filename": f"{TRELLISMX_PREDICTOR_MODEL_TAG}/model.safetensors",
+        "revision": tmx_rev,
+        "cache_dir": str(tmp_path),
+    }]
+
+    # identity_fields_for at world_size=2 reflects mode='none' + pinned knapsack weights ID.
+    id_tp2 = TieredMoeAttachment.identity_fields_for(
+        params, model_tag=TRELLISMX_PREDICTOR_MODEL_TAG, world_size=2,
+    )
+    assert id_tp2 == {
+        "tiered_moe_offload": "none",
+        "tiered_moe_weights": f"{DEFAULT_PREDICTOR_REPOSITORY}@{tmx_rev}:{TRELLISMX_PREDICTOR_MODEL_TAG}/model.safetensors",
+    }
+
+    # Explicit predictor_mode='none' without weights still performs zero network access.
+    downloads.clear()
+    explicit_none = TieredMoeOffloadParameters(
+        enabled=True, predictor_mode="none", default_predictor_model=TRELLISMX_PREDICTOR_MODEL_TAG,
+    )
+    resolved_none = TieredMoeAttachment.resolve_parameters(
+        explicit_none,
+        model_tag=TRELLISMX_PREDICTOR_MODEL_TAG,
+        hub_cache=tmp_path,
+        world_size=2,
+    )
+    assert resolved_none.predictor_mode == "none"
+    assert resolved_none.predictor_weights is None
+    assert downloads == []
+
+    # Invalid default_multi_gpu_predictor fails fast at parameter construction.
+    with pytest.raises(ValueError, match="default_multi_gpu_predictor"):
+        TieredMoeOffloadParameters(enabled=True, default_multi_gpu_predictor="invalid")
+
+
+def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scratch(tmp_path, monkeypatch):
+    """Demand-only TrellisMX P8 runs single-pass decode up to s_active_decode // top_k and caps unpack scratch to 16."""
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
+    import hyperflare_recipes.components.tiered_moe.runtime as runtime_mod
+    from hyperflare_recipes.components.tiered_moe.packer import OffloadedTrellisLayer
+
+    assert runtime_mod.TRELLIS_UNPACK_SCRATCH_SLOTS == 16
+
+    monkeypatch.setattr(experts_mod, "PreparedRoutedExperts", lambda *a, **kw: SimpleNamespace(plan="stub_plan"))
+
+    E, H, inter, top_k = 384, 64, 32, 6
+    p8_rt = SimpleNamespace(
+        w13_expert_base_upload=torch.zeros((2 * E,), dtype=torch.int64),
+        w2_expert_base=torch.zeros((E,), dtype=torch.int64),
+    )
+    z = torch.zeros((1,), dtype=torch.uint8)
+    lay = OffloadedTrellisLayer(
+        w13_sfb=z, w2_sfb=z, scale_component_packed=z,
+        ones=torch.ones((1,), dtype=torch.float32),
+        expert_rate=torch.zeros((E,), dtype=torch.int32),
+        sentinel=z, zero_lut=z, zero_rotation=z,
+        num_experts=E, hidden_size=H, intermediate_size=inter,
+        global_intermediate_size=inter, top_k=top_k, swiglu_limit=7.0, layer=0,
+    )
+    lay.bind_p8_runtime(p8_rt, {})
+
+    def _build(predictor_mode: str, tokens: int) -> PreparedTieredRoutedExperts:
+        cfg = TieredMoeConfig(
+            num_layers=1,
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size=inter,
+            top_k=top_k,
+            extents_dir=tmp_path / "extents",
+            predictor_mode=predictor_mode,
+            predictor_weights_path=tmp_path / "pred.safetensors" if predictor_mode == "learned" else None,
+            s_active_decode=128,
+            s_active_prefill=128,
+            max_decode_tokens=8,
+        )
+        rt = SimpleNamespace(
+            stream_handle=0,
+            is_trellis_p8=True,
+            layout=SimpleNamespace(atoms_per_expert=3, atom_bytes=0, sfb_aligned_bytes=0, i_atom=0, n64_repack=False),
+            config=cfg,
+            layer_scales=(lay,),
+            horizons_for_layer=lambda _l: (-1, -1),
+            router_weights=(),
+            router_biases=(),
+            layer_pred_weights={},
+            layer_pred_meta={},
+            shadow_shared_weights=[],
+            layer_inv_h_scale={},
+            trellis_layer_experts=(object(),),
+        )
+        src = torch.zeros((tokens, H), dtype=torch.bfloat16)
+        ids = torch.zeros((tokens, top_k), dtype=torch.int32)
+        wts = torch.full((tokens, top_k), 1.0 / top_k, dtype=torch.float32)
+        out = torch.zeros((tokens, H), dtype=torch.bfloat16)
+        return PreparedTieredRoutedExperts(src, rt, 0, ids, wts, out, session=None, name="l0.experts")
+
+    # Demand-only TrellisMX P8 handles up to 128 // 6 = 21 tokens in a single pass.
+    assert _build("none", 16).is_tiled_prefill is False
+    assert _build("none", 21).is_tiled_prefill is False
+    assert _build("none", 22).is_tiled_prefill is True
+
+    # Learned predictor preserves max_decode_tokens=8 bound because predictor scratch is MAX_T=8.
+    assert _build("learned", 8).is_tiled_prefill is False
+    assert _build("learned", 9).is_tiled_prefill is True
+
+
+def test_qwen38_identity_handles_devices_none_with_offload_enabled(tmp_path):
+    """qwen38._identity uses world_size rather than len(config.devices) when devices is None."""
+    from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig as Qwen38PrepConfig, _identity
+    from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Parameters
+
+    manifest = SimpleNamespace(
+        headers_sha256="h0",
+        metadata_sha256={"config.json": "c0"},
+    )
+    cfg = Qwen38PrepConfig(
+        devices=None,
+        parameters=Qwen38Parameters(
+            tiered_moe_offload=TieredMoeOffloadParameters(enabled=True, default_predictor_model="qwen38"),
+        ),
+    )
+    digest_tp1 = _identity(manifest, 1, config=cfg)
+    digest_tp2 = _identity(manifest, 2, config=cfg)
+    assert isinstance(digest_tp1, str) and len(digest_tp1) == 64
+    assert digest_tp1 != digest_tp2

@@ -24,6 +24,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
 )
 from hyperflare_recipes.components.tiered_moe.packer import (
     ALIGN_4K,
+    DEFAULT_PREDICTOR_MODELS,
     DEFAULT_PREDICTOR_REPOSITORY,
     EMBED_RESHAPER_KEYS,
     ExpertSlabLayout,
@@ -49,6 +50,12 @@ from ignition.preparation.execution import AsyncTransferChannel, TunedBinding, T
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
 from ignition.preparation.runtime_core import record_export_graph
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+
+# Cap persistent multi-atom TrellisMX unpack scratch to 16 concurrent slots (~141 MiB/GPU
+# at 8.85 MiB/slab vs ~1.13 GiB at s_active_max=128); 192-CTA phase1+phase2 unpack the first
+# min(K, 16) slabs at full GDDR7 bandwidth, and overflow handles any K > 16 tail.
+TRELLIS_UNPACK_SCRATCH_SLOTS = 16
 
 
 def direct_pool_nvfp4_w13_layout(layout: ExpertSlabLayout) -> str:
@@ -372,8 +379,9 @@ class TieredMoeRuntime:
             for t in (self.expert_rate_all, self.rate_bytes, self.vram_slot_byte_off, self.ram_slot_byte_off):
                 record_numeric_tensor(t)
             if self.atoms_per_expert > 1:
+                unpack_slots = min(config.s_active_max, TRELLIS_UNPACK_SCRATCH_SLOTS)
                 self.trellis_unpack_scratch: torch.Tensor | None = persistent_empty(
-                    (config.s_active_max, self.layout.max_slab_bytes),
+                    (unpack_slots, self.layout.max_slab_bytes),
                     dtype=torch.uint8,
                     device=self.device,
                 )
@@ -1281,17 +1289,27 @@ class TieredMoeAttachment:
         *,
         model_tag: str,
         hub_cache: Path | str | None = None,
+        world_size: int | None = None,
     ) -> Any:
         """Resolve predictor mode and download pinned Hugging Face weights once before rank launch."""
         if params is None or not params.enabled:
             return params
-        mode = params.resolved_predictor_mode() if hasattr(params, "resolved_predictor_mode") else params.predictor_mode
+        mode = (
+            params.resolved_predictor_mode(world_size=world_size)
+            if hasattr(params, "resolved_predictor_mode")
+            else params.predictor_mode
+        )
         effective_tag = model_tag or getattr(params, "default_predictor_model", None)
+        fetch_knapsack = bool(
+            hasattr(params, "uses_default_knapsack")
+            and params.uses_default_knapsack(world_size=world_size)
+        )
         weights_path = resolve_predictor_weights(
             mode,
             params.predictor_weights,
             model_tag=effective_tag,
             hub_cache=hub_cache,
+            include_default_knapsack=fetch_knapsack,
         )
         updates: dict[str, Any] = {
             "predictor_mode": mode,
@@ -1483,13 +1501,22 @@ class TieredMoeAttachment:
                 slab_packer=TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards),
                 kernel_cache=kernel_cache,
             )
-        mode = params.resolved_predictor_mode() if hasattr(params, "resolved_predictor_mode") else params.predictor_mode
+        mode = (
+            params.resolved_predictor_mode(world_size=world_size)
+            if hasattr(params, "resolved_predictor_mode")
+            else params.predictor_mode
+        )
         effective_tag = model_tag or getattr(params, "default_predictor_model", None) or ""
+        fetch_knapsack = bool(
+            hasattr(params, "uses_default_knapsack")
+            and params.uses_default_knapsack(world_size=world_size)
+        )
         weights_path = resolve_predictor_weights(
             mode,
             params.predictor_weights,
             model_tag=effective_tag or None,
             hub_cache=hub_cache,
+            include_default_knapsack=fetch_knapsack,
         )
         safe_key = checkpoint_key.replace(":", "-") if checkpoint_key else None
         default_subdir = f"{effective_tag}-{safe_key}" if safe_key else effective_tag
@@ -1530,15 +1557,24 @@ class TieredMoeAttachment:
         *,
         lcm_shards: int | None = None,
         model_tag: str | None = None,
+        world_size: int | None = None,
     ) -> dict[str, str]:
         """Return deterministic forward-cache identity fields when offloading is enabled."""
         if params is None or not params.enabled:
             return {}
-        mode = params.resolved_predictor_mode() if hasattr(params, "resolved_predictor_mode") else params.predictor_mode
+        mode = (
+            params.resolved_predictor_mode(world_size=world_size)
+            if hasattr(params, "resolved_predictor_mode")
+            else params.predictor_mode
+        )
         weights_id = str(params.predictor_weights) if params.predictor_weights is not None else ""
-        if not weights_id and mode == "learned":
+        fetch_knapsack = bool(
+            hasattr(params, "uses_default_knapsack")
+            and params.uses_default_knapsack(world_size=world_size)
+        )
+        if not weights_id and (mode == "learned" or fetch_knapsack):
             default_tag = model_tag or getattr(params, "default_predictor_model", None)
-            if default_tag:
+            if default_tag and (mode == "learned" or default_tag in DEFAULT_PREDICTOR_MODELS):
                 weights_id = (
                     f"{DEFAULT_PREDICTOR_REPOSITORY}@{default_predictor_revision(default_tag)}:"
                     f"{default_tag}/model.safetensors"
@@ -1554,7 +1590,10 @@ class TieredMoeAttachment:
     def identity_fields(self) -> dict[str, str]:
         lcm_shards = None if self.config is None else self.config.lcm_shards
         model_tag = None if self.config is None else (self.config.model_tag or None)
-        fields = self.identity_fields_for(self.params, lcm_shards=lcm_shards, model_tag=model_tag)
+        world_size = None if self.config is None else self.config.world_size
+        fields = self.identity_fields_for(
+            self.params, lcm_shards=lcm_shards, model_tag=model_tag, world_size=world_size,
+        )
         if not fields:
             return fields
         layout = self.canonical_w4a8_layout

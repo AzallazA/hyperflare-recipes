@@ -697,6 +697,7 @@ def resolve_predictor_weights(
     *,
     model_tag: str | None = None,
     hub_cache: Path | str | None = None,
+    include_default_knapsack: bool = False,
 ) -> Path | None:
     """Resolve local or Hugging Face predictor weights into a local safetensors path.
 
@@ -706,8 +707,12 @@ def resolve_predictor_weights(
     - When ``predictor_weights`` is omitted and ``predictor_mode == "learned"``, fetches
       ``{model_tag}/model.safetensors`` from :data:`DEFAULT_PREDICTOR_REPOSITORY` at
       :data:`DEFAULT_PREDICTOR_REVISION`.
-    - When ``predictor_weights`` is omitted and ``predictor_mode`` is ``"direct"`` or
-      ``"none"``, returns ``None`` without network access.
+    - When ``predictor_weights`` is omitted and ``include_default_knapsack`` is true for a
+      model in :data:`DEFAULT_PREDICTOR_MODELS`, fetches the same pinned checkpoint so
+      demand-only (``none``) multi-GPU runs retain knapsack hot-expert placement without
+      loading ShadowRecur predictor tensors onto the GPU.
+    - When ``predictor_weights`` is omitted, ``include_default_knapsack`` is false, and
+      ``predictor_mode`` is ``"direct"`` or ``"none"``, returns ``None`` without network access.
     """
     if predictor_weights is not None:
         spec_str = str(predictor_weights)
@@ -724,12 +729,15 @@ def resolve_predictor_weights(
             cache_dir=None if hub_cache is None else str(hub_cache),
         )
         return Path(downloaded)
-    if predictor_mode == "learned":
-        if model_tag is None or model_tag not in DEFAULT_PREDICTOR_MODELS:
-            raise ValueError(
-                f"no published offload predictor for model {model_tag!r}; "
-                "pass --offload-predictor-weights PATH"
-            )
+    if predictor_mode == "learned" and (model_tag is None or model_tag not in DEFAULT_PREDICTOR_MODELS):
+        raise ValueError(
+            f"no published offload predictor for model {model_tag!r}; "
+            "pass --offload-predictor-weights PATH"
+        )
+    if (
+        predictor_mode == "learned"
+        or (include_default_knapsack and model_tag is not None and model_tag in DEFAULT_PREDICTOR_MODELS)
+    ):
         from huggingface_hub import hf_hub_download
 
         downloaded = hf_hub_download(

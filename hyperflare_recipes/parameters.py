@@ -581,9 +581,11 @@ class TieredMoeOffloadParameters(ParameterGroup):
         dict_key="offload_predictor",
         scope=ParameterScope.DEPLOYMENT,
         default_label="auto",
-        help="lookahead predictor for tiered MoE offload: auto (use published or provided learned predictor, "
-             "else demand-only), learned (ShadowRecurDepthAttn + Embed-Reshaper), direct (zero-parameter router "
-             "projection), or none (demand-only)",
+        help="lookahead predictor for tiered MoE offload: auto (use recipe default — learned predictor on TP=1 "
+             "when published or provided, or demand-only with published knapsack placement on multi-GPU TrellisMX "
+             "recipes that opt in via default_multi_gpu_predictor='none'), learned (ShadowRecurDepthAttn + "
+             "Embed-Reshaper), direct (zero-parameter router projection), or none (demand-only, no network fetch "
+             "unless --offload-predictor-weights is passed)",
     )
     predictor_weights: str | None = param(
         None,
@@ -609,9 +611,17 @@ class TieredMoeOffloadParameters(ParameterGroup):
     )
     offloaded_expert_bytes: int = 0
     default_predictor_model: str | None = None
+    default_multi_gpu_predictor: str | None = None
     default_max_concurrency: int = 4
     default_draft_tokens: int = 5
     default_speculative_token_capacity: int = 8
+
+    def __post_init__(self) -> None:
+        if self.default_multi_gpu_predictor not in (None, "learned", "direct", "none"):
+            raise ValueError(
+                "default_multi_gpu_predictor must be one of None, 'learned', 'direct', or 'none', "
+                f"got {self.default_multi_gpu_predictor!r}"
+            )
 
     @property
     def uses_shared_extents(self) -> bool:
@@ -653,13 +663,31 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 updates["speculation"] = replace(spec, **spec_updates)
         return replace(root, **updates) if updates else root
 
-    def resolved_predictor_mode(self) -> str:
-        """Resolve ``auto`` to ``learned`` when weights or a published predictor exist, else ``none``."""
+    def resolved_predictor_mode(self, *, world_size: int | None = None) -> str:
+        """Resolve ``auto`` predictor mode for the target tensor-parallel world size.
+
+        When ``world_size > 1`` and the recipe sets ``default_multi_gpu_predictor`` (e.g. ``"none"``
+        for high-residency DeepSeek-V4.1 TrellisMX TP>=2 offload), ``auto`` resolves to that mode
+        while still allowing knapsack priorities from the pinned predictor checkpoint. Otherwise
+        ``auto`` resolves to ``learned`` when weights or a published predictor exist, else ``none``.
+        Explicit ``--offload-predictor`` overrides are always honored.
+        """
         if self.predictor_mode != "auto":
             return self.predictor_mode
+        if world_size is not None and world_size > 1 and self.default_multi_gpu_predictor is not None:
+            return self.default_multi_gpu_predictor
         if self.predictor_weights is not None or self.default_predictor_model is not None:
             return "learned"
         return "none"
+
+    def uses_default_knapsack(self, *, world_size: int | None = None) -> bool:
+        """True when ``auto`` resolved to multi-GPU ``none`` and should still fetch pinned knapsack priorities."""
+        return (
+            self.predictor_mode == "auto"
+            and world_size is not None
+            and world_size > 1
+            and self.default_multi_gpu_predictor == "none"
+        )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -792,7 +820,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
     def status_parts(self, context: ParameterContext) -> list[str]:
         if not self.enabled:
             return ["shared slab extents"] if self.extents_dir is not None else []
-        mode = self.resolved_predictor_mode()
+        mode = self.resolved_predictor_mode(world_size=getattr(context, "world_size", None))
         if not self.offload_only and getattr(context, "command", None) == "export":
             return [f"unified resident + tiered MoE offload ({mode})"]
         return [f"tiered MoE offload ({mode})"]

@@ -5351,3 +5351,138 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_swigluoai_and_relu2_parity(
                 worker.stop()
     finally:
         rt.close()
+
+
+@pytest.mark.parametrize("enable_ram_writeback", [0, 1])
+def test_trellis_p8_multi_cta_unpack_no_flag_race_cuda(kernel_mod, enable_ram_writeback):
+    """Multi-CTA TrellisMX active unpack (scratch_slots=4, K=6) unpacks bit-exact without inter-CTA races.
+
+    Regression test for clearing vram_slot_needs_unpack inside the multi-CTA unpack kernel when
+    enable_ram_writeback=0: keeping vram_slot_needs_unpack read-only during unpack and clearing in
+    the grid-barriered epilogue guarantees every CTA sees identical flags across K > scratch_slots.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+
+    L, E, C, H = 1, 8, 3, 64
+    s_active = 8
+    k_tiles = H // 16
+    atom_r0 = 4096 * 3 * k_tiles
+    atom_r1 = 8192 * 3 * k_tiles
+    rate_list = [C * atom_r0, C * atom_r1]
+    expert_rates = [i % 2 for i in range(E)]
+    num_rates = len(rate_list)
+    max_slab = max(rate_list)
+    gen = torch.Generator().manual_seed(1234 + enable_ram_writeback)
+
+    raw_slabs: list[torch.Tensor] = []
+    canonical_expected: list[torch.Tensor] = []
+    disk_extents: list[torch.Tensor] = []
+    for e in range(E):
+        ab = rate_list[expert_rates[e]] // C
+        atoms = [torch.randint(1, 255, (ab,), dtype=torch.uint8, generator=gen) for _ in range(C)]
+        disk_extents.extend(atoms)
+        raw_cat = torch.cat(atoms, dim=0)
+        raw_slabs.append(raw_cat)
+        canonical_expected.append(_ref_unpack_trellismx_atoms(raw_cat, atoms_per_expert=C, hidden_size=H))
+
+    total_model_bytes = sum(rate_list[r] for r in expert_rates)
+    dev_pool_bytes = total_model_bytes + 2 * max_slab
+    (
+        control,
+        device_pool,
+        status_out,
+        layer_weights,
+        priority_order,
+        vram_slot_byte_off,
+        ram_slot_byte_off,
+        state,
+        canon_meta,
+        active,
+    ) = _alloc_varrate_harness(
+        device=device,
+        L=L,
+        E=E,
+        num_rates=num_rates,
+        device_pool_bytes=dev_pool_bytes,
+        s_active=s_active,
+    )
+    expert_rate_all = torch.tensor(expert_rates, dtype=torch.int32, device=device)
+    rate_bytes_t = torch.tensor(rate_list, dtype=torch.int64, device=device)
+    # 4 scratch slots with K=6 raw experts exercises multi-CTA concurrency AND K > scratch_slots striding.
+    unpack_scratch = torch.zeros((4, max_slab), dtype=torch.uint8, device=device)
+    layer_w13_base = torch.zeros((2 * E,), dtype=torch.int64, device=device)
+    layer_w2_base = torch.zeros((E,), dtype=torch.int64, device=device)
+
+    worker = _VarRateHostTransferWorker(
+        control=control,
+        device_pool=device_pool,
+        device_completions=state[1],
+        disk_extents=disk_extents,
+        host_pool_bytes=total_model_bytes,
+    )
+    worker.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init_varrate(
+                state[0], state[1], state[2],
+                layer_weights, priority_order,
+                expert_rate_all, rate_bytes_t,
+                vram_slot_byte_off, ram_slot_byte_off,
+                *state[3:],
+                status_out,
+                L, E, num_rates, L * E, L * E, 2, s_active,
+                *canon_meta,
+                device_pool, unpack_scratch, C, H, 0,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+        assert status_out.item() == 0
+        state[2][12] = 0
+
+        # Repeat 8 times to stress CTA scheduling order under both enable_ram_writeback=0 and 1.
+        target_experts = [0, 1, 2, 3, 4, 5]
+        for _ in range(8):
+            slots = [int(state[3][e].item()) for e in target_experts]
+            assert all(s >= 0 for s in slots)
+            for e, s in zip(target_experts, slots, strict=True):
+                off = int(vram_slot_byte_off[s].item())
+                nb = rate_list[expert_rates[e]]
+                device_pool[off : off + nb].copy_(raw_slabs[e].to(device))
+                canon_meta[5][s] = 1
+
+            active[0].fill_(len(target_experts))
+            active[1][: len(target_experts)] = torch.tensor(target_experts, dtype=torch.int32, device=device)
+            active[2][: len(target_experts)] = torch.tensor(slots, dtype=torch.int32, device=device)
+            active[3][: len(target_experts)] = -1
+            active[4][: len(target_experts)] = 0
+            active[5][: len(target_experts)] = 1
+
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_wait_and_bind_p8(
+                    state[0], state[1], state[2],
+                    state[3], state[4], state[5], state[6], state[9], state[10],
+                    state[13], state[16], state[18], state[20],
+                    active[0], active[1], active[2], active[3], active[4],
+                    vram_slot_byte_off, expert_rate_all, rate_bytes_t,
+                    layer_w13_base, layer_w2_base,
+                    0, E,
+                    canon_meta[0], canon_meta[1], canon_meta[2], canon_meta[3],
+                    canon_meta[4], canon_meta[5], active[5],
+                    device_pool, unpack_scratch, state[17], ram_slot_byte_off, state[21],
+                    C, H, enable_ram_writeback,
+                )
+            compute_stream.synchronize()
+
+            for e, s in zip(target_experts, slots, strict=True):
+                off = int(vram_slot_byte_off[s].item())
+                nb = rate_list[expert_rates[e]]
+                assert int(canon_meta[5][s].item()) == 0, f"slot {s} flag not cleared (wb={enable_ram_writeback})"
+                assert torch.equal(device_pool[off : off + nb].cpu(), canonical_expected[e]), (
+                    f"expert {e} corrupted/skipped under multi-CTA unpack (wb={enable_ram_writeback})"
+                )
+    finally:
+        worker.stop()

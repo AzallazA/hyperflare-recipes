@@ -396,7 +396,11 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
         if config.tiered_moe_offload.enabled:
             from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
-            value.update(TieredMoeAttachment.identity_fields_for(config.tiered_moe_offload))
+            value.update(
+                TieredMoeAttachment.identity_fields_for(
+                    config.tiered_moe_offload, world_size=world_size,
+                )
+            )
         value["draft"] = None
         if config.mtp:
             value["draft"] = dict(method=config.speculative_method,

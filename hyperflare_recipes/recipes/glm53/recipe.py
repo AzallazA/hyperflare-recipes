@@ -235,7 +235,10 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
         resolved_offload = TieredMoeAttachment.resolve_parameters(
-            plan.parameters.tiered_moe_offload, model_tag="glm53", hub_cache=plan.hub_cache,
+            plan.parameters.tiered_moe_offload,
+            model_tag="glm53",
+            hub_cache=plan.hub_cache,
+            world_size=plan.world_size,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(

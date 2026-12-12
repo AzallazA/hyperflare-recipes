@@ -89,13 +89,25 @@ def _resolve_dfly2_checkpoint(snapshot, plan) -> tuple[str, bool]:
 
 
 @dataclass(frozen=True)
+class _DeepSeek41OffloadParameters(TieredMoeOffloadParameters):
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        if (
+            self.enabled
+            and self.default_multi_gpu_predictor is None
+            and _trellismx_sidecar_bytes(context.checkpoint) is not None
+        ):
+            return replace(self, default_multi_gpu_predictor="none").status_parts(context)
+        return super().status_parts(context)
+
+
+@dataclass(frozen=True)
 class DeepSeek41Parameters(RecipeParameters):
     """Preparation parameters for DeepSeek V4.1 Flash."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(encoding="csf")
-    tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
+    tiered_moe_offload: TieredMoeOffloadParameters = _DeepSeek41OffloadParameters(
         offloaded_expert_bytes=288_777_830_400,
         default_predictor_model="deepseek41",
     )
@@ -412,11 +424,16 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         model_tag = trellismx_predictor_model_tag(tmx_source)
         offload_params = plan.parameters.tiered_moe_offload
         if tmx_source is not None:
-            offload_params = replace(offload_params, default_predictor_model=model_tag)
+            offload_params = replace(
+                offload_params,
+                default_predictor_model=model_tag,
+                default_multi_gpu_predictor="none",
+            )
         resolved_offload = TieredMoeAttachment.resolve_parameters(
             offload_params,
             model_tag=model_tag,
             hub_cache=plan.hub_cache,
+            world_size=plan.world_size,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     extra_config = (

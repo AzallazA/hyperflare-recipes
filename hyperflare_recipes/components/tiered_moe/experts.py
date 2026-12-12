@@ -176,6 +176,11 @@ class PreparedTieredRoutedExperts:
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
         max_dec_toks = getattr(runtime.config, "max_decode_tokens", 8)
+        if runtime.config.predictor_mode == "none" and self._is_trellis_p8:
+            # Demand-only TrellisMX P8 never runs the MAX_T=8 lookahead predictor scratch, so any
+            # batch whose worst-case active experts fit within s_active_decode runs in a single pass
+            # instead of falling into multi-wave tiled prefill.
+            max_dec_toks = max(max_dec_toks, runtime.config.s_active_decode // max(1, self.top_k))
         self.is_tiled_prefill = (self.tokens * self.top_k > runtime.config.s_active_decode) or (self.tokens > max_dec_toks)
         self.s_active = runtime.config.s_active_prefill if self.is_tiled_prefill else runtime.config.s_active_decode
         self.reduces_into_shared = False

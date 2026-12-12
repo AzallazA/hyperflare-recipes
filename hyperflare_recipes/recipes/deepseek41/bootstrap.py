@@ -1594,7 +1594,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     model_tag = trellismx_predictor_model_tag(tmx_source)
     offload_params = config.tiered_moe_offload
     if tmx_source is not None and offload_params.enabled:
-        offload_params = replace(offload_params, default_predictor_model=model_tag)
+        offload_params = replace(
+            offload_params,
+            default_predictor_model=model_tag,
+            default_multi_gpu_predictor="none",
+        )
     tiered = TieredMoeAttachment.configure(
         offload_params,
         model_tag=model_tag,
@@ -1607,7 +1611,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         manifest=manifest,
         group=group,
         checkpoint_key_salt=tmx_source.manifest_sha256 if tmx_source is not None else None,
-        s_active_decode=96,
+        s_active_decode=128,
         s_active_prefill=128,
         router_score_mode="sqrtsoftplus",
         k_dma=1,
