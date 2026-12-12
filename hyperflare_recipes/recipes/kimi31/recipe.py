@@ -78,12 +78,12 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     if eff_cp not in (4, 8, 16) or eff_cp > plan.world_size:
         raise ValueError("Kimi K3.1 supports DCP4, DCP8 or DCP16 within its tensor-parallel size")
     if plan.speculation is not None and plan.speculation.method == "dflash2":
-        from .dflash_config import REPOSITORY, REVISION
+        from .dflash_config import DRAFT_DIRECTORY as DFLASH_DRAFT_DIRECTORY, REPOSITORY, REVISION
 
         return prepare_kimi(
             snapshot, plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache,
             progress=progress, retain_graphs=retain_graphs, core_storage=core_storage, ranks=ranks,
-            recipe=RECIPE, draft_source=(REPOSITORY, REVISION), draft_directory="dflash2",
+            recipe=RECIPE, draft_source=(REPOSITORY, REVISION), draft_directory=DFLASH_DRAFT_DIRECTORY,
         )
     if plan.speculation is not None and plan.speculation.method == "dspark":
         return prepare_kimi(

@@ -102,7 +102,9 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     minimum_pages: int = 8
     hub_cache: Path | None = None
-    draft_checkpoint: Path | None = None
+    draft_checkpoint: Path | str | None = None
+    draft_is_embedded: bool = False
+    draft_source: tuple[str, str] | None = None
 
     @property
     def native_dense_activations(self) -> bool:
@@ -338,18 +340,29 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
-    draft_checkpoint = config.draft_checkpoint
-    if draft_checkpoint is not None and not (Path(draft_checkpoint) / "config.json").is_file():
-        from huggingface_hub import snapshot_download
-        from .config import ASSISTANT_REPOSITORIES, ModelConfig
-
-        repo, rev = ASSISTANT_REPOSITORIES[ModelConfig.load(snapshot).hidden]
-        draft_checkpoint = snapshot_download(
-            repo,
-            revision=rev,
-            cache_dir=config.hub_cache,
-            allow_patterns=("config.json", "model.safetensors"),
+    draft_checkpoint = None
+    if config.draft_checkpoint is not None:
+        from hyperflare_recipes.components.draft_snapshot import (
+            SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+            resolve_draft_snapshot,
         )
+        from .config import ASSISTANT_REPOSITORIES, DRAFT_DIRECTORY, ModelConfig
+
+        if config.draft_source is not None:
+            repo, rev = config.draft_source
+        else:
+            repo, rev = ASSISTANT_REPOSITORIES[ModelConfig.load(snapshot).hidden]
+        draft_checkpoint = resolve_draft_snapshot(
+            config.draft_checkpoint,
+            repository=repo,
+            revision=rev,
+            rank=rank,
+            hosts=config.hosts,
+            allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+            allow_sharded=True,
+            local_subdir=snapshot / DRAFT_DIRECTORY,
+            expect_local_subdir=config.draft_is_embedded,
+        ).resolve()
     transient_weights = transient_storage_context(core_storage)
     with transient_weights:
         weights = ModelWeights.load(

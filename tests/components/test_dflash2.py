@@ -1969,3 +1969,88 @@ def test_dflash2_geometry_import_stays_lightweight():
         "assert 'hyperflare_recipes.components.weights' not in sys.modules"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_resolve_draft_snapshot_repo_subdir(tmp_path, monkeypatch):
+    from hyperflare_recipes.components.draft_snapshot import (
+        SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+        prefix_draft_allow_patterns,
+        resolve_draft_snapshot,
+    )
+
+    assert prefix_draft_allow_patterns(SINGLE_FILE_DRAFT_ALLOW_PATTERNS, None) == SINGLE_FILE_DRAFT_ALLOW_PATTERNS
+    assert prefix_draft_allow_patterns(SINGLE_FILE_DRAFT_ALLOW_PATTERNS, "") == SINGLE_FILE_DRAFT_ALLOW_PATTERNS
+    assert prefix_draft_allow_patterns(SINGLE_FILE_DRAFT_ALLOW_PATTERNS, "sub") == (
+        "sub/config.json",
+        "sub/model.safetensors",
+    )
+    assert prefix_draft_allow_patterns(("sub/config.json", "model.safetensors"), "/sub/") == (
+        "sub/config.json",
+        "sub/model.safetensors",
+    )
+
+    peer_cache = str(tmp_path / "peer_cache")
+    monkeypatch.setenv("HF_HUB_CACHE", peer_cache)
+
+    rank0_subdir = tmp_path / "rank0_only" / "sub"
+    peer_repo_root = tmp_path / "peer_hub_root"
+    (peer_repo_root / "sub").mkdir(parents=True)
+
+    calls = []
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: calls.append((repo, kw)) or str(peer_repo_root),
+    )
+
+    # Passing repo_subdir automatically prefixes default allow_patterns and joins the subdirectory.
+    resolved_peer = resolve_draft_snapshot(
+        rank0_subdir,
+        repository="org/draft",
+        revision="rev1",
+        rank=1,
+        hosts=("spark-0", "spark-1"),
+        repo_subdir="sub",
+    )
+    assert resolved_peer == peer_repo_root / "sub"
+    assert calls == [
+        (
+            "org/draft",
+            {
+                "revision": "rev1",
+                "cache_dir": peer_cache,
+                "allow_patterns": ("sub/config.json", "sub/model.safetensors"),
+            },
+        )
+    ]
+
+    # Pre-prefixed allow_patterns are not double-prefixed.
+    resolved_prefixed = resolve_draft_snapshot(
+        rank0_subdir,
+        repository="org/draft",
+        revision="rev1",
+        rank=1,
+        hosts=("spark-0", "spark-1"),
+        allow_patterns=("sub/config.json", "sub/model.safetensors"),
+        repo_subdir="/sub/",
+    )
+    assert resolved_prefixed == peer_repo_root / "sub"
+    assert len(calls) == 2
+    assert calls[1][1]["allow_patterns"] == ("sub/config.json", "sub/model.safetensors")
+
+    # Rank 0 and shared mounts already point at the subdirectory and must not append repo_subdir twice.
+    shared_subdir = tmp_path / "shared_mount" / "sub"
+    shared_subdir.mkdir(parents=True)
+    (shared_subdir / "config.json").write_text("{}")
+    (shared_subdir / "model.safetensors").write_text("")
+    assert (
+        resolve_draft_snapshot(
+            shared_subdir,
+            repository="org/draft",
+            revision="rev1",
+            rank=1,
+            hosts=("spark-0", "spark-1"),
+            repo_subdir="sub",
+        )
+        == shared_subdir
+    )
+    assert len(calls) == 2

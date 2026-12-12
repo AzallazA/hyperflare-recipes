@@ -82,10 +82,10 @@ class PreparationConfig(BasePreparationConfig):
     devices: tuple[int, ...] | None = None
     # Each rank's host when ranks run on separate hosts; devices are then host-local ordinals.
     hosts: tuple[str, ...] | None = None
-    hub_cache: Path | None = None
-    draft_checkpoint: Path | None = None
+    draft_checkpoint: Path | str | None = None
     benchmark_selection: BenchmarkSelection | None = None
     nrv2_mock_mode: str | None = None
+    draft_source: tuple[str, str, str | None] | None = None
 
     @property
     def native_dense_activations(self) -> bool:
@@ -359,11 +359,24 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         raise ValueError("Nemotron-H --kv-cache-dtype nvfp4 requires SM120 or SM121 GPUs")
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_nemotron_checkpoint(snapshot)
-    draft_checkpoint = config.draft_checkpoint
-    if draft_checkpoint is not None and not (Path(draft_checkpoint) / "config.json").is_file():
-        from .draft_config import download_draft_checkpoint
+    draft_checkpoint = None
+    if config.draft_checkpoint is not None:
+        from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
+        from .draft_config import draft_source
 
-        draft_checkpoint = download_draft_checkpoint("", snapshot=snapshot, cache_dir=config.hub_cache)
+        repo, rev, subdir = (
+            config.draft_source
+            if config.draft_source is not None
+            else draft_source("", snapshot=snapshot)
+        )
+        draft_checkpoint = resolve_draft_snapshot(
+            config.draft_checkpoint,
+            repository=repo,
+            revision=rev,
+            rank=rank,
+            hosts=config.hosts,
+            repo_subdir=subdir,
+        ).resolve()
     with core_storage.transient():
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
                                     draft_checkpoint=draft_checkpoint, nrv2_mock_mode=config.nrv2_mock_mode,

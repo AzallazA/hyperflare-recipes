@@ -83,18 +83,27 @@ def prepare(
     from .config import DRAFT_DIRECTORY
 
     draft_checkpoint = None
+    draft_is_embedded = False
+    draft_source = None
     if plan.speculation is not None:
-        assistant = _assistant_for(snapshot, plan.checkpoint)
-        if (Path(snapshot) / DRAFT_DIRECTORY).is_dir():
-            draft_checkpoint = str(Path(snapshot) / DRAFT_DIRECTORY)
+        from hyperflare_recipes.components.draft_snapshot import (
+            SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+            has_draft_checkpoint_files,
+        )
+
+        draft_source = _assistant_for(snapshot, plan.checkpoint)
+        local_draft = Path(snapshot) / DRAFT_DIRECTORY
+        if has_draft_checkpoint_files(local_draft, allow_sharded=True):
+            draft_checkpoint = str(local_draft)
+            draft_is_embedded = True
         else:
             from huggingface_hub import snapshot_download
 
             draft_checkpoint = snapshot_download(
-                assistant[0],
-                revision=assistant[1],
+                draft_source[0],
+                revision=draft_source[1],
                 cache_dir=plan.hub_cache,
-                allow_patterns=("config.json", "model.safetensors"),
+                allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
             )
     config = PreparationConfig(
         **common_preparation_kwargs(
@@ -108,6 +117,8 @@ def prepare(
         minimum_pages=plan.minimum_pages,
         hub_cache=plan.hub_cache,
         draft_checkpoint=draft_checkpoint,
+        draft_is_embedded=draft_is_embedded,
+        draft_source=draft_source,
     )
     if plan.world_size == 1:
         return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)

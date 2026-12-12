@@ -241,16 +241,22 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         raise ValueError("Kimi K3 preparation requires GPUs on one host")
     draft_checkpoint = None
     if plan.speculation is not None:
+        from hyperflare_recipes.components.draft_snapshot import (
+            SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+            has_draft_checkpoint_files,
+        )
+
         directory = DRAFT_DIRECTORY if draft_directory is None else draft_directory
-        if (Path(snapshot) / directory).is_dir():
-            draft_checkpoint = str(Path(snapshot) / directory)
+        local_draft = Path(snapshot) / directory
+        if has_draft_checkpoint_files(local_draft, allow_sharded=True):
+            draft_checkpoint = str(local_draft)
         else:
             from huggingface_hub import snapshot_download
 
             repository, revision = (DSPARK_REPOSITORY, DSPARK_REVISION) if draft_source is None else draft_source
             draft_checkpoint = snapshot_download(
                 repository, revision=revision, cache_dir=plan.hub_cache,
-                allow_patterns=("config.json", "model.safetensors"),
+                allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
             )
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,

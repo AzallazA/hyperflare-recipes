@@ -353,3 +353,154 @@ def test_expert_scale_compression_parameter_and_config_contracts(tmp_path):
             stub_manifest, "cuda:0", shard=TensorParallelShard(0, 1),
             nrv2_mock_mode="hybrid", expert_scale_compression="csf",
         )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "peer_download",
+        "peer_download_repo_subdir",
+        "peer_config_only_downloads",
+        "peer_inferred_fallback",
+        "rank0_no_download",
+    ],
+)
+def test_nemotron_h_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch, case):
+    import contextlib
+    from types import SimpleNamespace
+    import torch
+
+    from hyperflare_recipes.components.draft_snapshot import SINGLE_FILE_DRAFT_ALLOW_PATTERNS
+    from hyperflare_recipes.recipes.nemotron_h import bootstrap
+    from hyperflare_recipes.recipes.nemotron_h.draft_config import SUPER_REPOSITORY, SUPER_REVISION
+    from hyperflare_recipes.recipes.nemotron_h.recipe import RECIPE
+
+    class _StopAfterLoad(RuntimeError):
+        pass
+
+    model_snapshot = tmp_path / "nemotron_model"
+    model_snapshot.mkdir()
+    if case == "peer_inferred_fallback":
+        (model_snapshot / "config.json").write_text(json.dumps({"llm_config": {"model_type": "nemotron_h"}}))
+
+    rank0_real = tmp_path / "rank0_mount" / "lilicorr_cache"
+    if case == "peer_config_only_downloads":
+        rank0_real.mkdir(parents=True)
+        (rank0_real / "config.json").write_text("{}")
+    rank0_link = tmp_path / "rank0_lilicorr_link"
+    rank0_link.symlink_to(rank0_real)
+
+    peer_hub_root = tmp_path / "peer_hub_lilicorr"
+    (peer_hub_root / "sub").mkdir(parents=True)
+    peer_hub_link = tmp_path / "peer_hub_lilicorr_link"
+    peer_hub_link.symlink_to(peer_hub_root)
+    peer_hub_cache = str(tmp_path / "peer_hf_cache")
+    monkeypatch.setenv("HF_HUB_CACHE", peer_hub_cache)
+
+    downloads = []
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: downloads.append((repo, kw)) or str(peer_hub_link),
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(
+        bootstrap,
+        "inspect_nemotron_checkpoint",
+        lambda _p: SimpleNamespace(shards=(), shard_paths=()),
+    )
+
+    seen_draft = []
+
+    def fake_load(*a, draft_checkpoint=None, **kw):
+        seen_draft.append(draft_checkpoint)
+        raise _StopAfterLoad()
+
+    monkeypatch.setattr(bootstrap.ModelWeights, "load", staticmethod(fake_load))
+
+    if case == "peer_download_repo_subdir":
+        source = ("custom/lilicorr-draft", "1" * 40, "sub")
+    elif case == "peer_inferred_fallback":
+        source = None
+    else:
+        source = (SUPER_REPOSITORY, SUPER_REVISION, None)
+
+    config = bootstrap.PreparationConfig(
+        parameters=RECIPE.parameters,
+        devices=(0, 0),
+        hosts=("spark-0", "spark-1"),
+        draft_checkpoint=str(rank0_link),
+        draft_source=source,
+    )
+    storage = SimpleNamespace(transient=lambda: contextlib.nullcontext())
+
+    with pytest.raises(_StopAfterLoad):
+        bootstrap.prepare_rank(
+            model_snapshot,
+            config,
+            rank=0 if case == "rank0_no_download" else 1,
+            group=object(),
+            core_storage=storage,
+        )
+
+    assert len(seen_draft) == 1
+    if case == "rank0_no_download":
+        assert seen_draft[0] == rank0_real.resolve()
+        assert downloads == []
+    elif case == "peer_download_repo_subdir":
+        assert seen_draft[0] == (peer_hub_root / "sub").resolve()
+        assert downloads == [
+            (
+                "custom/lilicorr-draft",
+                {
+                    "revision": "1" * 40,
+                    "cache_dir": peer_hub_cache,
+                    "allow_patterns": ("sub/config.json", "sub/model.safetensors"),
+                },
+            )
+        ]
+    else:
+        assert seen_draft[0] == peer_hub_root.resolve()
+        assert downloads == [
+            (
+                SUPER_REPOSITORY,
+                {
+                    "revision": SUPER_REVISION,
+                    "cache_dir": peer_hub_cache,
+                    "allow_patterns": SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+                },
+            )
+        ]
+
+
+def test_nemotron_h_recipe_resolves_draft_source_once_and_propagates(monkeypatch, tmp_path):
+    from ignition import planning
+    from hyperflare_recipes.recipes.nemotron_h import draft_config
+    from hyperflare_recipes.recipes.nemotron_h.recipe import RECIPE
+
+    checkpoint = RECIPE.checkpoints[1]
+    gpus = tuple(planning.Gpu(i, "Blackwell", f"GPU-{i}", 96 << 30, 90 << 30, (12, 0)) for i in range(2))
+    plan = planning.fit(RECIPE, checkpoint, gpus, parameters=RECIPE.parameters, reserve_bytes=0)
+
+    source_calls = []
+    real_draft_source = draft_config.draft_source
+
+    def counting_draft_source(repository, snapshot=None):
+        source_calls.append((repository, snapshot))
+        return real_draft_source(repository, snapshot)
+
+    monkeypatch.setattr(draft_config, "draft_source", counting_draft_source)
+    downloads = []
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: downloads.append((repo, kw)) or str(tmp_path / "hub_lilicorr"),
+    )
+    monkeypatch.setattr(
+        "ignition.preparation.rank_group.prepare_group",
+        lambda snapshot, config, prepare, **kwargs: config,
+    )
+
+    config = RECIPE.prepare(tmp_path, plan, compile_forwards=True, kernel_cache=None, progress=None)
+    assert len(source_calls) == 1
+    assert config.draft_source == (draft_config.SUPER_REPOSITORY, draft_config.SUPER_REVISION, None)
+    assert config.draft_checkpoint == str(tmp_path / "hub_lilicorr")
+    assert len(downloads) == 1 and downloads[0][0] == draft_config.SUPER_REPOSITORY

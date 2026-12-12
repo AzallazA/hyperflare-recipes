@@ -35,10 +35,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     draft_snapshot = None
     if plan.speculation is not None:
         from huggingface_hub import snapshot_download
+        from hyperflare_recipes.components.draft_snapshot import SINGLE_FILE_DRAFT_ALLOW_PATTERNS
         from .draft_config import REPOSITORY, REVISION
 
         draft_snapshot = Path(snapshot_download(REPOSITORY, revision=REVISION,
-            cache_dir=plan.hub_cache, allow_patterns=("config.json", "model.safetensors")))
+            cache_dir=plan.hub_cache, allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS))
     config = PreparationConfig(
         **common_preparation_kwargs(plan, compile_forwards=compile_forwards,
                                     kernel_cache=kernel_cache, retain_graphs=retain_graphs),

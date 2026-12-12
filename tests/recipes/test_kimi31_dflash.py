@@ -82,9 +82,15 @@ def test_preparation_selects_dflash_without_loading_inferact(monkeypatch, tmp_pa
     )
     plan = planning.fit(model.recipe, model.checkpoint, devices, parameters=params, reserve_bytes=0)
     # An available DSpark must not shadow the explicitly selected DFlash checkpoint.
-    (tmp_path / "dspark").mkdir()
+    decoy = tmp_path / "dspark"
+    decoy.mkdir()
+    (decoy / "config.json").write_text("{}")
+    (decoy / "model.safetensors").write_text("")
     if embedded:
-        (tmp_path / "dflash2").mkdir()
+        embedded_dir = tmp_path / "dflash2"
+        embedded_dir.mkdir()
+        (embedded_dir / "config.json").write_text("{}")
+        (embedded_dir / "model.safetensors").write_text("")
     downloaded = []
 
     def download(repository, *, revision, cache_dir, allow_patterns):
@@ -126,7 +132,10 @@ def test_dflash_body_and_head_precision_reach_config_and_rebuild_metadata(
         ),
     )
     plan = planning.fit(model.recipe, model.checkpoint, devices, parameters=params, reserve_bytes=0)
-    (tmp_path / "dflash2").mkdir()
+    embedded_dir = tmp_path / "dflash2"
+    embedded_dir.mkdir()
+    (embedded_dir / "config.json").write_text("{}")
+    (embedded_dir / "model.safetensors").write_text("")
     monkeypatch.setattr("ignition.preparation.rank_group.prepare_group",
                         lambda snapshot, config, prepare, **kwargs: config)
     prepared = model.recipe.prepare(tmp_path, plan, compile_forwards=True, kernel_cache=None, progress=None)

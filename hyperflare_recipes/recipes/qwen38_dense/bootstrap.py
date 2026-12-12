@@ -312,17 +312,18 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     snapshot = Path(snapshot).resolve()
     device = torch.device("cuda", config.device)
     torch.cuda.set_device(device)
+    draft_snapshot = Path(config.draft_snapshot).resolve() if config.mtp else None
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
         if config.mtp:
             from hyperflare_recipes.components.model import validate_max_position_embeddings
 
-            validate_max_position_embeddings(config.draft_snapshot, config.context, recipe="Qwen3.8 Dense DFlash2")
-        draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(config.draft_snapshot).shards]
+            validate_max_position_embeddings(draft_snapshot, config.context, recipe="Qwen3.8 Dense DFlash2")
+        draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(draft_snapshot).shards]
                          if config.mtp else [])
     with core_storage.transient():
         weights = ModelWeights.load(manifest, device, progress=progress, mtp=config.mtp,
-            draft_snapshot=config.draft_snapshot, online_mxfp8=config.online_mxfp8,
+            draft_snapshot=draft_snapshot, online_mxfp8=config.online_mxfp8,
             draft_head_quantization=config.draft_head_quantization,
             vision=config.image_concurrency > 0)
     release_unused()

@@ -70,6 +70,8 @@ def test_draft_preparation_selects_local_or_hub_snapshot(monkeypatch, tmp_path, 
     if embedded:
         snapshot = target / "dspark"
         snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text("{}")
+        (snapshot / "model.safetensors").touch()
     config = recipe.prepare(target, plan, compile_forwards=True, kernel_cache=None, progress=None)
     assert (config.parameters.speculation is not None) is drafting
     if name in ("muse_spark", "qwen38_dense"):
