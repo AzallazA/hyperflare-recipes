@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import contextlib
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
 import json
@@ -1430,6 +1430,7 @@ class TieredExpertExtentPacker:
         *,
         a4_prefill_scales: bool | None = None,
         csf_resident_scales: bool | None = None,
+        w13_normalized: bool | None = None,
     ) -> None:
         if self._cached_scales_cpu is not None or not self._scales_path.exists():
             return
@@ -1442,6 +1443,10 @@ class TieredExpertExtentPacker:
                 and (
                     csf_resident_scales is None
                     or bool(loaded.get("csf_resident_scales", False)) is bool(csf_resident_scales)
+                )
+                and (
+                    w13_normalized is None
+                    or bool(loaded.get("w13_normalized", False)) is bool(w13_normalized)
                 )
                 and loaded.get("num_experts") == self.config.num_experts
                 and isinstance(loaded.get("layers"), list)
@@ -1471,6 +1476,7 @@ class TieredExpertExtentPacker:
             or meta.get("b_w1s") != layout.b_w1s
             or meta.get("b_w2s") != layout.b_w2s
             or bool(meta.get("csf_resident_scales", False)) != bool(layout.csf_resident_scales)
+            or bool(meta.get("w13_normalized", False)) != bool(layout.template_w13_normalized)
         ):
             return False
         segs = [self.extents_dir / name for name in meta.get("segments", ())]
@@ -1484,10 +1490,12 @@ class TieredExpertExtentPacker:
             and meta.get("scales_version") == SCALES_CACHE_VERSION
             and meta.get("a4_prefill_scales") is layout.template_a4_prefill_scales
             and bool(meta.get("csf_resident_scales", False)) == bool(layout.csf_resident_scales)
+            and bool(meta.get("w13_normalized", False)) == bool(layout.template_w13_normalized)
         ):
             self._load_cached_scales_if_present(
                 a4_prefill_scales=layout.template_a4_prefill_scales,
                 csf_resident_scales=layout.csf_resident_scales,
+                w13_normalized=layout.template_w13_normalized,
             )
         self._seg_paths = segs
         raw_dir = self._dir_path.read_bytes()
@@ -1681,6 +1689,7 @@ class TieredExpertExtentPacker:
             or meta.get("b_w1s") != layout.b_w1s
             or meta.get("b_w2s") != layout.b_w2s
             or meta.get("a4_prefill_scales") is not layout.template_a4_prefill_scales
+            or bool(meta.get("w13_normalized", False)) != bool(layout.template_w13_normalized)
             or meta.get("scales_version") != SCALES_CACHE_VERSION
         ):
             return False
@@ -1734,6 +1743,7 @@ class TieredExpertExtentPacker:
                 and loaded.get("generation") == generation
                 and loaded.get("checkpoint_key") == self.config.checkpoint_key
                 and loaded.get("a4_prefill_scales") is layout.template_a4_prefill_scales
+                and bool(loaded.get("w13_normalized", False)) is bool(layout.template_w13_normalized)
                 and loaded.get("num_experts") == self.config.num_experts
                 and isinstance(loaded.get("layers"), list)
                 and len(loaded["layers"]) == self.config.num_layers
@@ -3659,6 +3669,7 @@ class TieredExpertExtentPacker:
                         "generation": self._gen_id,
                         "checkpoint_key": self.config.checkpoint_key,
                         "a4_prefill_scales": layout.template_a4_prefill_scales,
+                        "w13_normalized": bool(layout.template_w13_normalized),
                         "num_experts": self.config.num_experts,
                         "layers": scales_layers,
                     },
@@ -3775,6 +3786,7 @@ class TieredExpertExtentPacker:
                     "b_w2s": layout.b_w2s,
                     "scales_version": SCALES_CACHE_VERSION,
                     "a4_prefill_scales": layout.template_a4_prefill_scales,
+                    "w13_normalized": bool(layout.template_w13_normalized),
                     "dir_sha256": dir_sha,
                     "scales_sha256": scales_sha,
                     "atom_generations": {str(c): self._atom_generations[c] for c in my_atoms},
@@ -4000,6 +4012,7 @@ class TieredExpertExtentPacker:
             "scales_version": SCALES_CACHE_VERSION,
             "a4_prefill_scales": self.layout.template_a4_prefill_scales,
             "csf_resident_scales": bool(self.layout.csf_resident_scales),
+            "w13_normalized": bool(self.layout.template_w13_normalized),
             "segments": [p.name for p in self._seg_paths],
         }
         if not self._reuse_existing:
@@ -4017,6 +4030,7 @@ class TieredExpertExtentPacker:
                     "version": SCALES_CACHE_VERSION,
                     "a4_prefill_scales": self.layout.template_a4_prefill_scales,
                     "csf_resident_scales": bool(self.layout.csf_resident_scales),
+                    "w13_normalized": bool(self.layout.template_w13_normalized),
                     "num_experts": self.config.num_experts,
                     "layers": self._scales_to_save,
                 },

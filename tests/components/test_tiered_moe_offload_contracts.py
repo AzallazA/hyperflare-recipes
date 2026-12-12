@@ -3777,3 +3777,212 @@ def test_direct_pool_nvfp4_non_silu_activations_and_ungated_csf_contracts(monkey
         )
 
 
+def test_tiered_packer_w13_normalized_manifest_reuse_and_mixed_layer_rejection(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+    import json
+
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+
+    @dataclass(frozen=True)
+    class _FakeGeom:
+        num_experts: int
+
+    @dataclass(frozen=True)
+    class _FakeImplPlan:
+        num_experts: int
+        activation: str = "swigluoai_uninterleave"
+        w13_layout: str = "w31"
+
+    @dataclass(frozen=True)
+    class _FakeOuterPlan:
+        geometry: _FakeGeom
+        _impl: _FakeImplPlan
+
+    @dataclass(frozen=True)
+    class _FakeImpl:
+        plan: _FakeImplPlan
+        a1_gscale: torch.Tensor
+        w1_fp4: torch.Tensor
+        w1_blockscale: torch.Tensor | None
+        w1_alphas: torch.Tensor
+        a2_gscale: torch.Tensor
+        w2_fp4: torch.Tensor
+        w2_blockscale: torch.Tensor | None
+        w2_alphas: torch.Tensor
+        representation: object = None
+        nvfp4_csf: object = None
+        a4_prefill_scales: bool = False
+        w13_normalized: bool = False
+
+    monkeypatch.setattr(packer_mod, "persistent_copy", lambda t: t.clone())
+    monkeypatch.setattr(packer_mod, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    impl_plan = _FakeImplPlan(num_experts=2)
+    outer_plan = _FakeOuterPlan(geometry=_FakeGeom(num_experts=2), _impl=impl_plan)
+
+    def _make_csf_prepared(*, w13_normalized: bool, w1_fill: int, csf_fill: int):
+        w1_csf_storage = torch.full((2, 32), csf_fill, dtype=torch.uint8)
+        w2_csf_storage = torch.full((2, 16), csf_fill + 1, dtype=torch.uint8)
+        nvfp4_csf = SimpleNamespace(
+            first=SimpleNamespace(scales=SimpleNamespace(storage=w1_csf_storage)),
+            second=SimpleNamespace(scales=SimpleNamespace(storage=w2_csf_storage)),
+        )
+        impl = _FakeImpl(
+            plan=impl_plan,
+            a1_gscale=torch.ones(2),
+            w1_fp4=torch.full((2, 64, 32), w1_fill, dtype=torch.uint8),
+            w1_blockscale=None,
+            w1_alphas=torch.ones(2),
+            a2_gscale=torch.ones(2),
+            w2_fp4=torch.full((2, 64, 16), w1_fill + 1, dtype=torch.uint8),
+            w2_blockscale=None,
+            w2_alphas=torch.ones(2),
+            nvfp4_csf=nvfp4_csf,
+            w13_normalized=w13_normalized,
+        )
+        return SimpleNamespace(
+            plan=outer_plan,
+            _impl=impl,
+            num_experts=2,
+            hidden_size=64,
+            intermediate_size=32,
+        )
+
+    def _cfg(extents_dir) -> TieredMoeConfig:
+        return TieredMoeConfig(
+            num_layers=2,
+            num_experts=2,
+            hidden_size=64,
+            intermediate_size=32,
+            top_k=1,
+            extents_dir=extents_dir,
+            predictor_mode="none",
+            s_active_decode=2,
+            s_active_prefill=2,
+        )
+
+    # 1. Mixed-layer w13_normalized must be rejected in both ingest_layer and attach_resident_layer.
+    mixed_ingest = packer_mod.TieredExpertExtentPacker(_cfg(tmp_path / "mixed_ingest"))
+    mixed_ingest.ingest_layer(0, _make_csf_prepared(w13_normalized=False, w1_fill=0x11, csf_fill=1), device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="layer 1.*w13_normalized"):
+        mixed_ingest.ingest_layer(1, _make_csf_prepared(w13_normalized=True, w1_fill=0x22, csf_fill=2), device=torch.device("cpu"))
+    mixed_ingest.close()
+
+    mixed_attach = packer_mod.TieredExpertExtentPacker(_cfg(tmp_path / "mixed_attach"))
+    mixed_attach.attach_resident_layer(0, _make_csf_prepared(w13_normalized=True, w1_fill=0x33, csf_fill=3))
+    with pytest.raises(ValueError, match="layer 1.*w13_normalized"):
+        mixed_attach.attach_resident_layer(1, _make_csf_prepared(w13_normalized=False, w1_fill=0x44, csf_fill=4))
+    mixed_attach.close()
+
+    # 2. Pack unnormalized slabs + resident CSF to disk and verify manifest + scale cache persistence.
+    extents_dir = tmp_path / "extents"
+    raw_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    for layer, (wf, cf) in enumerate(((0x11, 10), (0x12, 11))):
+        raw_packer.load_or_ingest(
+            layer,
+            lambda wf=wf, cf=cf: _make_csf_prepared(w13_normalized=False, w1_fill=wf, csf_fill=cf),
+            device=torch.device("cpu"),
+        )
+    _, raw_segs, raw_layout = raw_packer.finalize()
+    manifest_path = extents_dir / "extents_manifest.json"
+    scales_path = extents_dir / "layer_scales.pt"
+    assert json.loads(manifest_path.read_text())["w13_normalized"] is False
+    assert torch.load(scales_path, map_location="cpu", weights_only=True)["w13_normalized"] is False
+    assert raw_segs[0].read_bytes()[: raw_layout.b_w1] == bytes([0x11]) * raw_layout.b_w1
+
+    # 3. Flipping w13_normalized False -> True into the same dir must invalidate segments and cached scales.
+    norm_loads: list[int] = []
+    norm_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    norm_packer.load_or_ingest(
+        0,
+        lambda: norm_loads.append(0) or _make_csf_prepared(w13_normalized=True, w1_fill=0x31, csf_fill=30),
+        device=torch.device("cpu"),
+    )
+    assert norm_packer._reuse_existing is False
+    assert norm_packer.can_reuse_cached_scales(1) is False
+    norm_l1 = norm_packer.load_or_ingest(
+        1,
+        lambda: norm_loads.append(1) or _make_csf_prepared(w13_normalized=True, w1_fill=0x32, csf_fill=31),
+        device=torch.device("cpu"),
+    )
+    _, norm_segs, norm_layout = norm_packer.finalize()
+    assert norm_loads == [0, 1]
+    assert json.loads(manifest_path.read_text())["w13_normalized"] is True
+    assert torch.load(scales_path, map_location="cpu", weights_only=True)["w13_normalized"] is True
+    assert norm_segs[0].read_bytes()[: norm_layout.b_w1] == bytes([0x31]) * norm_layout.b_w1
+    assert torch.equal(norm_l1.w1_csf, torch.full((2, 32), 31, dtype=torch.uint8))
+
+    # 4. Subsequent w13_normalized=True run reuses both segments and cached CSF scales.
+    reuse_loads: list[int] = []
+    reuse_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    reuse_packer.load_or_ingest(
+        0,
+        lambda: reuse_loads.append(0) or _make_csf_prepared(w13_normalized=True, w1_fill=0x31, csf_fill=30),
+        device=torch.device("cpu"),
+    )
+    assert reuse_packer._reuse_existing is True
+    assert reuse_packer.can_reuse_cached_scales(1) is True
+    reuse_l1 = reuse_packer.load_or_ingest(
+        1,
+        lambda: reuse_loads.append(1) or _make_csf_prepared(w13_normalized=True, w1_fill=0x32, csf_fill=31),
+        device=torch.device("cpu"),
+    )
+    reuse_packer.finalize()
+    assert reuse_loads == [0]
+    assert torch.equal(reuse_l1.w1_csf, norm_l1.w1_csf)
+
+    # 5. Mismatched layer_scales.pt w13_normalized is rejected even if extents_manifest.json matches.
+    stale_scales = torch.load(scales_path, map_location="cpu", weights_only=True)
+    stale_scales["w13_normalized"] = False
+    torch.save(stale_scales, scales_path)
+    bad_scales_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    bad_scales_packer.load_or_ingest(
+        0,
+        lambda: _make_csf_prepared(w13_normalized=True, w1_fill=0x31, csf_fill=30),
+        device=torch.device("cpu"),
+    )
+    assert bad_scales_packer._reuse_existing is True
+    assert bad_scales_packer.can_reuse_cached_scales(1) is False
+    bad_scales_packer.close()
+
+    # 6. Flipping True -> False via attach_resident_layer rebuilds cleanly instead of failing byte verification.
+    attach_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    attach_packer.attach_resident_layer(0, _make_csf_prepared(w13_normalized=False, w1_fill=0x51, csf_fill=50))
+    assert attach_packer._reuse_existing is False
+    attach_packer.attach_resident_layer(1, _make_csf_prepared(w13_normalized=False, w1_fill=0x52, csf_fill=51))
+    _, rebuilt_segs, rebuilt_layout = attach_packer.finalize()
+    assert json.loads(manifest_path.read_text())["w13_normalized"] is False
+    assert rebuilt_segs[0].read_bytes()[: rebuilt_layout.b_w1] == bytes([0x51]) * rebuilt_layout.b_w1
+
+    # 7. Legacy manifest + scale cache without "w13_normalized" default to False:
+    #    w13_normalized=False reuses seamlessly, while w13_normalized=True rejects and rebuilds.
+    legacy_meta = json.loads(manifest_path.read_text())
+    legacy_meta.pop("w13_normalized", None)
+    manifest_path.write_text(json.dumps(legacy_meta))
+    legacy_scales = torch.load(scales_path, map_location="cpu", weights_only=True)
+    legacy_scales.pop("w13_normalized", None)
+    torch.save(legacy_scales, scales_path)
+
+    legacy_false = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    legacy_false.load_or_ingest(
+        0,
+        lambda: _make_csf_prepared(w13_normalized=False, w1_fill=0x51, csf_fill=50),
+        device=torch.device("cpu"),
+    )
+    assert legacy_false._reuse_existing is True
+    assert legacy_false.can_reuse_cached_scales(1) is True
+    legacy_false.close()
+
+    legacy_true = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    legacy_true.load_or_ingest(
+        0,
+        lambda: _make_csf_prepared(w13_normalized=True, w1_fill=0x61, csf_fill=60),
+        device=torch.device("cpu"),
+    )
+    assert legacy_true._reuse_existing is False
+    assert legacy_true.can_reuse_cached_scales(1) is False
+    legacy_true.close()
+
+
+
