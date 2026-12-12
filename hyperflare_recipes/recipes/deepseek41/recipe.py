@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
+import json
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -58,13 +59,18 @@ def _rank_costs_table(
 
 @dataclass(frozen=True)
 class DeepSeek41Checkpoint(Checkpoint):
-    """DeepSeek V4.1 checkpoint carrying authoritative TrellisMX sidecar metadata."""
+    """DeepSeek V4.1 checkpoint carrying authoritative TrellisMX / pre-encoded MXFP4 CSF metadata."""
 
     trellismx_sidecar_bytes: int | None = None
+    preencoded_mxfp4_csf: bool = False
 
 
 def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
     return getattr(checkpoint, "trellismx_sidecar_bytes", None)
+
+
+def _preencoded_mxfp4_csf(checkpoint: Checkpoint | None) -> bool:
+    return bool(getattr(checkpoint, "preencoded_mxfp4_csf", False))
 
 
 def _resolve_dfly2_checkpoint(snapshot, plan) -> tuple[str, bool]:
@@ -290,15 +296,29 @@ class DeepSeek41Parameters(RecipeParameters):
                     )
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
+        if _preencoded_mxfp4_csf(context.checkpoint):
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--enable-offload is not supported for pre-encoded MXFP4 CSF checkpoints")
+            lcm_shards = getattr(context, "lcm_shards", None)
+            if self.tiered_moe_offload._has_user_extents_dir and (lcm_shards is None or int(lcm_shards) <= 1):
+                raise UsageError("--offload-extents-dir is not supported for pre-encoded MXFP4 CSF checkpoints")
+
+    def _supports_shared_extents_gpus(self, context: ParameterContext) -> bool:
+        """True when context GPUs are unspecified or all support SM120/SM121 shared extents."""
+        gpus = tuple(getattr(context, "gpus", None) or ())
+        return not gpus or self.tiered_moe_offload.supports_gpus(gpus)
 
     def _uses_canonical_resident_csf(self, context: ParameterContext) -> bool:
         """True when resident canonical LCM shared-extent MXFP4 keeps per-TP CSF scales."""
         lcm_shards = getattr(context, "lcm_shards", None)
-        gpus = tuple(getattr(context, "gpus", None) or ())
-        return (
+        is_resident_budget = (
             not self.tiered_moe_offload.enabled
+            or self._is_unified_offload_export(context)
+        )
+        return (
+            is_resident_budget
             and self.tiered_moe_offload.uses_shared_extents
-            and (not gpus or self.tiered_moe_offload.supports_gpus(gpus))
+            and self._supports_shared_extents_gpus(context)
             and lcm_shards is not None
             and int(lcm_shards) > 1
             and self.expert_scale_compression.encoding == "csf"
@@ -311,40 +331,7 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = super().unified_export_entries(
             context, kernel_cache=kernel_cache, staging_dir=staging_dir,
         )
-        if entries is None:
-            lcm_shards = getattr(context, "lcm_shards", None)
-            world = getattr(context, "world_size", None)
-            gpus = tuple(getattr(context, "gpus", None) or ())
-            if (
-                not self.tiered_moe_offload.enabled
-                and lcm_shards is not None
-                and world is not None
-                and int(lcm_shards) > 1
-                and _trellismx_sidecar_bytes(getattr(context, "checkpoint", None)) is None
-                and (not gpus or self.tiered_moe_offload.supports_gpus(gpus))
-            ):
-                from ignition.parameters import UnifiedExportPlanEntry
-
-                extents_dir = self.tiered_moe_offload.resolve_extents_dir(
-                    context, kernel_cache=kernel_cache, staging_dir=staging_dir,
-                )
-                child_offload = replace(
-                    self.tiered_moe_offload,
-                    extents_dir=extents_dir,
-                    auto_extents_dir=self.tiered_moe_offload.extents_dir is None,
-                )
-                child_params = replace(self, tiered_moe_offload=child_offload)
-                return (
-                    UnifiedExportPlanEntry(
-                        label=f"tp{int(world)}",
-                        parameters=child_params,
-                        strip_flags=("--offload-extents-dir",),
-                        extra_args=("--offload-extents-dir", extents_dir),
-                        optional_on_capacity_error=False,
-                    ),
-                )
-            return None
-        if not self.row_shard_prefill:
+        if entries is None or not self.row_shard_prefill:
             return entries
         adjusted = []
         for entry in entries:
@@ -379,6 +366,7 @@ class DeepSeek41Parameters(RecipeParameters):
             and context.world_size == 4
             and self.tiered_moe_offload.uses_shared_extents
             and not self._uses_canonical_resident_csf(context)
+            and not _preencoded_mxfp4_csf(context.checkpoint)
             and context.gpus
             and all(
                 gpu.capability == (12, 0) and not getattr(gpu, "integrated", False)
@@ -394,13 +382,14 @@ class DeepSeek41Parameters(RecipeParameters):
         return headroom_bytes
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
-        gpus = tuple(getattr(context, "gpus", None) or ())
-        shared_extents_active = self.tiered_moe_offload.uses_shared_extents and (
-            not gpus or self.tiered_moe_offload.supports_gpus(gpus)
+        shared_extents_active = (
+            self.tiered_moe_offload.uses_shared_extents
+            and self._supports_shared_extents_gpus(context)
         )
         if (
             shared_extents_active
             and not self._uses_canonical_resident_csf(context)
+            and not _preencoded_mxfp4_csf(context.checkpoint)
             and context.recipe is not None
             and context.checkpoint is not None
             and context.world_size is not None
@@ -501,14 +490,23 @@ def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> C
     from .trellismx import resolve_trellismx_source
 
     source = resolve_trellismx_source(metadata)
+    base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
     if source is None:
+        config_path = Path(metadata) / "config.json"
+        if config_path.is_file():
+            try:
+                raw = json.loads(config_path.read_text())
+            except Exception:
+                raw = None
+            quant = raw.get("quantization_config") if isinstance(raw, dict) else None
+            if isinstance(quant, dict) and str(quant.get("quant_method", "")).lower() == "mxfp4_csf":
+                return DeepSeek41Checkpoint(**base_fields, preencoded_mxfp4_csf=True)
         return None
     non_moe_bytes = max(
         0,
         replacement.device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes,
     )
     device_bytes = source.total_sidecar_bytes + non_moe_bytes
-    base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
     base_fields.update(
         device_bytes=device_bytes,
         draft_bytes=replacement.draft_bytes,

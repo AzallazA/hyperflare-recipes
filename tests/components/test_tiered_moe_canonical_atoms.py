@@ -77,8 +77,6 @@ class _FakeW4A8Impl:
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.nvfp4_csf = None
-        self.mxfp4_csf = None
-        self.mxfp4_csf_inline = None
         self.plan = SimpleNamespace(
             num_experts=num_experts,
             quant_modes=("w4a8_mx",),
@@ -1856,11 +1854,13 @@ def test_canonical_lcm12_mxfp4_csf_resident_packing_across_tp3_and_tp4(tmp_path:
             repack_flag = torch.zeros((1,), dtype=torch.int32)
             specs = packer.build_strided_initializers(repack_flag=repack_flag)
             dir_path, seg_paths, layout = packer.finalize()
+            assert dir_path is None
+            assert packer.finalize()[0] is None
             assert layout.csf_resident_scales is True
             # No SFB segments, no ABI-invalid directory.bin, no incomplete layer_scales.pt, and no rank manifest.
             assert not packer.sfb_dir.exists()
             assert not packer._manifest_path.exists()
-            assert not dir_path.exists()
+            assert not (rank_extents_dir / "directory.bin").exists()
             assert list(rank_extents_dir.iterdir()) == []
             assert len(seg_paths) == C
             assert all("sfb" not in name for name in packer.segment_names)
@@ -2026,10 +2026,12 @@ def test_canonical_resident_csf_offload_coexistence_preserves_rank_dir_and_cache
     for l_idx, prep in enumerate(csf_layers):
         p_res1.attach_resident_layer(l_idx, prep)
     res1_dir, res1_segs, res1_layout = p_res1.finalize()
+    assert res1_dir is None
+    assert p_res1.finalize()[0] is None
     assert res1_layout.csf_resident_scales is True
     assert not p_res1.sfb_dir.exists()
     assert not p_res1._manifest_path.exists()
-    assert not res1_dir.exists()
+    assert not (rank_dir / "directory.bin").exists()
     assert list(rank_dir.iterdir()) == []
     assert len(res1_segs) == C
     p_res1.close()
@@ -2067,7 +2069,8 @@ def test_canonical_resident_csf_offload_coexistence_preserves_rank_dir_and_cache
     assert p_res2._reuse_existing is True
     assert p_res2._rank_old_gen_dir is None
     p_res2.build_strided_initializers()
-    p_res2.finalize()
+    res2_dir, _, _ = p_res2.finalize()
+    assert res2_dir is None
     p_res2.close()
 
     assert off1_gen_dir.is_dir()

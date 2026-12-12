@@ -35,6 +35,39 @@ from ignition.preparation.rebuild_manifest import (
 _UNSET = object()
 
 
+def bypasses_backbone_scale_compression(
+    *,
+    offload_enabled: bool = False,
+    share_expert_slabs: bool = False,
+    lcm_shards: int | None = None,
+    trellismx: bool = False,
+) -> bool:
+    """True when backbone routed experts bypass CSF scale compression and load native scales."""
+    if trellismx or offload_enabled:
+        return True
+    is_canonical_lcm = lcm_shards is not None and int(lcm_shards) > 1
+    return bool(share_expert_slabs and not is_canonical_lcm)
+
+
+def effective_backbone_scale_compression(
+    expert_scale_compression: str | None,
+    *,
+    offload_enabled: bool = False,
+    share_expert_slabs: bool = False,
+    lcm_shards: int | None = None,
+    trellismx: bool = False,
+) -> str | None:
+    """Return the effective backbone routed-expert scale compression encoding."""
+    if bypasses_backbone_scale_compression(
+        offload_enabled=offload_enabled,
+        share_expert_slabs=share_expert_slabs,
+        lcm_shards=lcm_shards,
+        trellismx=trellismx,
+    ):
+        return None
+    return expert_scale_compression
+
+
 @weight_container(('router', 'correction', 'experts', 'shared', 'vision_correction'))
 @dataclass(frozen=True)
 class ExpertWeights:
@@ -319,8 +352,11 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             # Single-slab (non-canonical) shared extents pack uncompressed 4-tensor slabs
             # and therefore bypass CSF scale compression; canonical LCM resident sharing
             # (lcm_shards > 1) packs 2-tensor FP4 atoms and keeps per-TP CSF scales.
-            is_canonical_lcm = self.lcm_shards is not None and self.lcm_shards > 1
-            bypass_scale_compression = not draft and self.share_expert_slabs and not is_canonical_lcm
+            bypass_scale_compression = not draft and bypasses_backbone_scale_compression(
+                share_expert_slabs=self.share_expert_slabs,
+                lcm_shards=self.lcm_shards,
+                trellismx=self.trellismx_source is not None,
+            )
             experts = self.load_experts(
                 [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
                 interval,

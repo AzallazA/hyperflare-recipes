@@ -4,6 +4,7 @@
 
 """Prepare DeepSeek text weights, file-backed Engram tables, and native graph catalogs."""
 
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import ctypes
 import hashlib
@@ -42,7 +43,10 @@ from ignition.preparation.rebuild_manifest import declare_weights
 from .contract import prepare as prepare_contract, PATCH_CAPACITIES, INPUT_VOCABULARY
 from hyperflare_recipes.components.deepseek_vision import (PreparedVision, VisionInputs, VisionScratch,
     PrefillVisionInputs, PreparedVisionGeneration, VisionState)
-from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
+from hyperflare_recipes.parameters import (
+    ExpertScaleCompressionParameters,
+    TieredMoeOffloadParameters,
+)
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_result_broadcast_runtime
@@ -82,7 +86,11 @@ from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
 from hyperflare_recipes.components.paged_resume import PreparedResume
-from .weights import ModelWeights, annotate_deepseek41_weights
+from .weights import (
+    ModelWeights,
+    annotate_deepseek41_weights,
+    effective_backbone_scale_compression,
+)
 from .sm103 import SM103Config, packed_speculative_depth_shapes as _packed_speculative_depth_shapes
 from ignition.preparation.bootstrap import BasePreparationConfig
 
@@ -1407,6 +1415,68 @@ def _w4a8_resident_repack_chunk_experts(world_size: int) -> int:
     return 2 if world_size == 3 else 16
 
 
+def _resolve_resident_canonical_offload_params(
+    offload_params: TieredMoeOffloadParameters,
+    *,
+    lcm_shards: int | None,
+    lcm_atom_dir: Path | None,
+    tmx_source: object | None,
+    device_capability: tuple[int, int] | Callable[[], tuple[int, int]] | None,
+) -> TieredMoeOffloadParameters:
+    """Enable canonical LCM MXFP4 atom sharing under ignition's ``lcm_atom_dir`` for pure-resident multi-TP exports.
+
+    Pure-resident multi-TP exports (e.g. ``ignition export deepseek41 --tp 3,4``) do not route
+    through ``--offload-extents-dir`` or override ``unified_export_entries()``; instead they share
+    2-tensor logical FP4 atoms under ignition's internal ``--_lcm-atom-dir`` staging directory on
+    SM120/SM121 without mutating ``config.parameters`` or leaking into ``reproduction_args()``.
+    """
+    if (
+        offload_params.enabled
+        or offload_params.extents_dir is not None
+        or tmx_source is not None
+        or lcm_shards is None
+        or int(lcm_shards) <= 1
+        or lcm_atom_dir is None
+    ):
+        return offload_params
+    capability = device_capability() if callable(device_capability) else device_capability
+    if capability not in TieredMoeOffloadParameters.SUPPORTED_GPU_CAPABILITIES:
+        return offload_params
+    return replace(
+        offload_params,
+        extents_dir=str(Path(lcm_atom_dir) / "canonical-mxfp4-extents"),
+        auto_extents_dir=True,
+    )
+
+
+def _preparation_identity_payload(
+    config_json: Mapping[str, object],
+    headers: Sequence[str],
+    *,
+    world_size: int,
+    expert_scale_compression: str | None = None,
+    trellismx_manifest_sha256: str | None = None,
+    dfly_identity: Mapping[str, object] | None = None,
+    steering_sidecar_sha256: str | None = None,
+) -> dict[str, object]:
+    """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
+    payload: dict[str, object] = {
+        "config": config_json,
+        "headers": list(headers),
+        "world_size": world_size,
+        "contract": "deepseek41.graph-inputs.v1",
+        "expert_scale_compression": expert_scale_compression,
+    }
+    if trellismx_manifest_sha256 is not None:
+        payload["trellismx_manifest_sha256"] = trellismx_manifest_sha256
+    if dfly_identity is not None:
+        payload["speculative_method"] = "dfly2"
+        payload["dfly2"] = dfly_identity
+    if steering_sidecar_sha256 is not None:
+        payload["steering_sidecar_sha256"] = steering_sidecar_sha256
+    return payload
+
+
 def _capture_w4a8_resident_repack(
     layers,
     *,
@@ -1600,6 +1670,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     offload_params = config.tiered_moe_offload
     if tmx_source is not None and offload_params.enabled:
         offload_params = replace(offload_params, default_predictor_model=model_tag)
+    export_opts = core_snapshot._OPTIONS.get()
+    offload_params = _resolve_resident_canonical_offload_params(
+        offload_params,
+        lcm_shards=lcm_shards,
+        lcm_atom_dir=None if export_opts is None else export_opts.lcm_atom_dir,
+        tmx_source=tmx_source,
+        device_capability=lambda: torch.cuda.get_device_capability(device),
+    )
     tiered = TieredMoeAttachment.configure(
         offload_params,
         model_tag=model_tag,
@@ -1612,6 +1690,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         manifest=manifest,
         group=group,
         checkpoint_key_salt=tmx_source.manifest_sha256 if tmx_source is not None else None,
+        external_experts=tmx_source is not None,
         s_active_decode=96,
         s_active_prefill=128,
         router_score_mode="sqrtsoftplus",
@@ -1744,16 +1823,22 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 group, device, max_rows=verification_samples, columns=512 * shard.world_size,
                 ipc=core_storage.peer_storage))
         tables = replace(tables, readiness_runtime=collective)
-        tuning_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
-            "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
-            "contract": "deepseek41.graph-inputs.v1"}
-        if tmx_source is not None:
-            tuning_payload["trellismx_manifest_sha256"] = tmx_source.manifest_sha256
-        if dfly_identity is not None:
-            tuning_payload["speculative_method"] = "dfly2"
-            tuning_payload["dfly2"] = dfly_identity
-        if getattr(weights, "steering", None) is not None:
-            tuning_payload["steering_sidecar_sha256"] = weights.steering.sha256.hex()
+        effective_scale_compression = effective_backbone_scale_compression(
+            config.expert_scale_compression,
+            offload_enabled=tiered.enabled,
+            share_expert_slabs=tiered.shares_resident_slabs,
+            lcm_shards=lcm_shards,
+            trellismx=tmx_source is not None,
+        )
+        tuning_payload = _preparation_identity_payload(
+            json.loads((metadata_path / "config.json").read_text()),
+            [s.header_sha256 for s in manifest.shards],
+            world_size=shard.world_size,
+            expert_scale_compression=effective_scale_compression,
+            trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
+            dfly_identity=dfly_identity,
+            steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+        )
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()

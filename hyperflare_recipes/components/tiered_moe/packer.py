@@ -1964,9 +1964,11 @@ class TieredExpertExtentPacker:
                 del raw_logical
             else:
                 with temporary_expert_loading():
-                    # Unrepack on CPU in 32-expert chunks to eliminate the ~2.16 GiB temporary CUDA
-                    # VRAM allocation on discrete SM120 and shrink per-chunk temporary unrepack
-                    # buffers (~12x at E=384; w3_out/w1_out/w2_out still hold one logical layer).
+                    # Unrepack on CPU in 32-expert chunks so discrete SM120 incurs 0 B of temporary
+                    # CUDA VRAM and D2H / per-chunk unrepack temporaries stay ~12x smaller at E=384.
+                    # Host RAM still holds one full logical layer in w3_out/w1_out/w2_out (~2.11 GiB
+                    # at TP=3, ~1.58 GiB at TP=4) plus atom_packed (~0.53 GiB/atom at LCM=12, ~2.7 GiB
+                    # peak per layer at TP=3) before releasing them at the end of the layer.
                     w3_out = torch.empty((E, I_local, H // 2), dtype=torch.uint8)
                     w1_out = torch.empty((E, I_local, H // 2), dtype=torch.uint8)
                     w2_out = torch.empty((E, H, I_local // 2), dtype=torch.uint8)
@@ -3647,7 +3649,8 @@ class TieredExpertExtentPacker:
             )
         return tuple(specs)
 
-    def _finalize_canonical(self) -> tuple[Path, tuple[Path, ...], ExpertSlabLayout]:
+    def _finalize_canonical(self) -> tuple[Path | None, tuple[Path, ...], ExpertSlabLayout]:
+        """Publish canonical atom/SFB segments and rank directory (returning ``None`` dir when CSF-resident)."""
         assert self.layout is not None
         layout = self.layout
         L, E = self.config.num_layers, self.config.num_experts
@@ -3897,7 +3900,7 @@ class TieredExpertExtentPacker:
         self._scales_to_save.clear()
         self._cached_scales_cpu = None
         self._finalized = True
-        return self._dir_path, tuple(self._seg_paths), layout
+        return (self._dir_path if has_sfb else None), tuple(self._seg_paths), layout
 
     def _finalize_canonical_trellis(self) -> tuple[Path, tuple[Path, ...], TrellisSlabLayout]:
         assert (
@@ -4031,12 +4034,23 @@ class TieredExpertExtentPacker:
         self._finalized = True
         return self._dir_path, tuple(self._seg_paths), self.trellis_layout
 
-    def finalize(self) -> tuple[Path, tuple[Path, ...], ExpertSlabLayout | TrellisSlabLayout]:
-        """Flush segment files and write the packed 24-byte little-endian directory."""
+    def finalize(self) -> tuple[Path | None, tuple[Path, ...], ExpertSlabLayout | TrellisSlabLayout]:
+        """Flush segment files and write the packed 24-byte little-endian directory.
+
+        Returns ``(dir_path, seg_paths, layout)``. For canonical resident MXFP4 CSF
+        (``_canonical_mode`` with ``layout.csf_resident_scales=True``), only
+        ``canonical_mxfp4_atoms/`` is published and ``directory.bin`` is intentionally
+        omitted, so ``dir_path`` is ``None``.
+        """
         if self._finalized:
             layout = self.trellis_layout if self.trellis_layout is not None else self.layout
             assert layout is not None
-            return self._dir_path, tuple(self._seg_paths), layout
+            dir_path = (
+                None
+                if (self._canonical_mode and self.layout is not None and self.layout.csf_resident_scales)
+                else self._dir_path
+            )
+            return dir_path, tuple(self._seg_paths), layout
         trellis_attached = max(len(self.trellis_layers), len(self._resident_trellis_layers))
         if trellis_attached > 0:
             if trellis_attached != self.config.num_layers:

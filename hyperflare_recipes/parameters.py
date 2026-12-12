@@ -616,18 +616,33 @@ class TieredMoeOffloadParameters(ParameterGroup):
     SUPPORTED_GPU_CAPABILITIES: ClassVar[tuple[tuple[int, int], ...]] = ((12, 0), (12, 1))
 
     @staticmethod
-    def _is_ephemeral_staging_extents_dir(extents_dir: str | None) -> bool:
-        """True when ``extents_dir`` is an auto-generated unified-export staging path."""
+    def _is_ignition_auto_extents_dir(extents_dir: str | None) -> bool:
+        """True when ``extents_dir`` matches an active ignition unified-export auto-staged path.
+
+        Uses ignition's explicit ``ExportOptions`` provenance (``lcm_atom_dir`` / ``kernel_cache``)
+        rather than path-name heuristics, covering both the ``staging_dir`` path
+        (``<work_dir>/shared/tiered-moe-extents``) and the ``staging_dir=None`` fallback
+        (``<kernel_cache>/tiered-moe-extents/<key>``).
+        """
         if not extents_dir:
             return False
+        import os
         from pathlib import Path
+        from ignition.preparation import core_snapshot
 
-        parts = Path(extents_dir).parts
-        return (
-            len(parts) >= 2
-            and parts[-1] == "tiered-moe-extents"
-            and any(part.startswith(".unified-export-") for part in parts[:-1])
-        )
+        opts = core_snapshot._OPTIONS.get()
+        if opts is None or (opts.lcm_atom_dir is None and opts.lcm_shards is None):
+            return False
+        ext_path = Path(os.path.normpath(str(extents_dir)))
+        if opts.lcm_atom_dir is not None:
+            staged = Path(os.path.normpath(str(Path(opts.lcm_atom_dir).parent / "shared" / "tiered-moe-extents")))
+            if ext_path == staged:
+                return True
+        if opts.kernel_cache is not None:
+            fallback_parent = Path(os.path.normpath(str(Path(opts.kernel_cache) / "tiered-moe-extents")))
+            if ext_path.parent == fallback_parent:
+                return True
+        return False
 
     @property
     def _has_user_extents_dir(self) -> bool:
@@ -635,7 +650,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
         return (
             self.extents_dir is not None
             and not self.auto_extents_dir
-            and not self._is_ephemeral_staging_extents_dir(self.extents_dir)
+            and not self._is_ignition_auto_extents_dir(self.extents_dir)
         )
 
     @classmethod

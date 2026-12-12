@@ -93,15 +93,19 @@ def test_bootstrap_w4a8_repack_chunk_experts_tp3_vs_tp4():
     assert 2 * w13_bytes_per_expert_tp3 == (15 << 19)
 
 
-def test_unified_export_entries_canonical_resident_mxfp4_and_guards(tmp_path: Path, monkeypatch):
+def test_pure_resident_multi_tp_uses_lcm_atom_dir_and_auto_extents_provenance(tmp_path: Path, monkeypatch):
     from ignition.cli import preparation as cli_prep
     from ignition.errors import UsageError
     from ignition.parameters import ParameterContext
+    from ignition.preparation import core_snapshot
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap
 
     params = RECIPE.parameters
     ckpt = RECIPE.checkpoints[0]
     kcache = tmp_path / "kcache"
-    staging = tmp_path / ".unified-export-test123" / "shared"
+    work_dir = tmp_path / "export-work"
+    atom_dir = work_dir / "atoms"
+    staging = work_dir / "shared"
 
     # Planning must NEVER invoke live NVML Host.discover().
     def _forbid_discover(cls):
@@ -109,53 +113,96 @@ def test_unified_export_entries_canonical_resident_mxfp4_and_guards(tmp_path: Pa
 
     monkeypatch.setattr(cli_prep.Host, "discover", classmethod(_forbid_discover))
 
-    # 1. Multi-TP resident MXFP4 (TP=3 and TP=4 with LCM=12) share one canonical extents dir
-    #    without leaking the auto-staged --offload-extents-dir into reproduction_args/status_parts.
-    for world in (3, 4):
+    # 1. Pure-resident multi-TP exports (--tp 3,4 / --tp 3,6 / empty gpus / SM103 / TrellisMX)
+    #    do NOT override unified_export_entries() and NEVER inject --offload-extents-dir.
+    for world, lcm, gpus in (
+        (3, 12, tuple(_gpu((12, 0)) for _ in range(3))),
+        (4, 12, tuple(_gpu((12, 0)) for _ in range(4))),
+        (3, 6, tuple(_gpu((12, 0)) for _ in range(3))),
+        (6, 6, tuple(_gpu((12, 0)) for _ in range(6))),
+        (4, 12, ()),
+        (4, 12, tuple(_gpu((10, 3)) for _ in range(4))),
+        (4, None, tuple(_gpu((12, 0)) for _ in range(4))),
+    ):
         ctx = ParameterContext(
             recipe=RECIPE,
             checkpoint=ckpt,
             world_size=world,
-            lcm_shards=12,
-            gpus=tuple(_gpu((12, 0)) for _ in range(world)),
+            lcm_shards=lcm,
+            gpus=gpus,
             command="export",
         )
-        entries = params.unified_export_entries(ctx, kernel_cache=kcache, staging_dir=staging)
-        assert entries is not None and len(entries) == 1
-        entry = entries[0]
-        assert entry.label == f"tp{world}"
-        assert entry.parameters.tiered_moe_offload.extents_dir == str(staging / "tiered-moe-extents")
-        assert entry.parameters.tiered_moe_offload.uses_shared_extents is True
-        assert entry.parameters.tiered_moe_offload.auto_extents_dir is True
-        assert entry.parameters.tiered_moe_offload.enabled is False
-        assert entry.strip_flags == ("--offload-extents-dir",)
-        assert entry.extra_args == ("--offload-extents-dir", str(staging / "tiered-moe-extents"))
-        assert entry.optional_on_capacity_error is False
-        # Ephemeral auto-staged extents_dir must NOT leak into reproduction_args or status_parts.
-        assert "--offload-extents-dir" not in entry.parameters.reproduction_args(ctx)
-        assert "shared slab extents" not in entry.parameters.status_parts(ctx)
-        # Child subprocess parsing the ephemeral .unified-export-.../shared/tiered-moe-extents path
-        # must also keep uses_shared_extents=True without leaking into reproduction_args/status_parts.
-        child_parsed = replace(
-            params,
-            tiered_moe_offload=replace(
-                params.tiered_moe_offload,
-                extents_dir=str(staging / "tiered-moe-extents"),
-            ),
+        assert params.unified_export_entries(ctx, kernel_cache=kcache, staging_dir=staging) is None
+        assert "--offload-extents-dir" not in params.reproduction_args(ctx)
+        assert "shared slab extents" not in params.status_parts(ctx)
+    params.validate(
+        ParameterContext(
+            recipe=RECIPE,
+            checkpoint=ckpt,
+            world_size=4,
+            lcm_shards=12,
+            gpus=tuple(_gpu((10, 3)) for _ in range(4)),
+            command="export",
         )
-        assert child_parsed.tiered_moe_offload.uses_shared_extents is True
-        assert "--offload-extents-dir" not in child_parsed.reproduction_args(ctx)
-        assert "shared slab extents" not in child_parsed.status_parts(ctx)
-        # Must not silently mutate unrelated user parameters.
-        assert entry.parameters.max_concurrency == params.max_concurrency
-        assert entry.parameters.prefill_chunk == params.prefill_chunk
-
-    # 2. Explicit --offload-extents-dir is preserved verbatim in extra_args, reproduction_args, and status_parts.
-    explicit_dir = str(tmp_path / "custom-extents")
-    explicit_params = replace(
-        params,
-        tiered_moe_offload=replace(params.tiered_moe_offload, extents_dir=explicit_dir),
     )
+
+    # 2. Pure-resident multi-TP canonical atom sharing uses ignition's internal lcm_atom_dir
+    #    in prepare_rank() without mutating config.parameters or leaking --offload-extents-dir.
+    resolved_sm120 = bootstrap._resolve_resident_canonical_offload_params(
+        params.tiered_moe_offload,
+        lcm_shards=12,
+        lcm_atom_dir=atom_dir,
+        tmx_source=None,
+        device_capability=(12, 0),
+    )
+    assert resolved_sm120.enabled is False
+    assert resolved_sm120.extents_dir == str(atom_dir / "canonical-mxfp4-extents")
+    assert resolved_sm120.auto_extents_dir is True
+    assert resolved_sm120.uses_shared_extents is True
+    assert resolved_sm120.reproduction_args(ParameterContext(recipe=RECIPE, checkpoint=ckpt, world_size=4)) == []
+    assert resolved_sm120.status_parts(ParameterContext(recipe=RECIPE, checkpoint=ckpt, world_size=4)) == []
+
+    # SM121 is supported; SM103, single-TP (lcm<=1/None), missing lcm_atom_dir, TrellisMX,
+    # explicit extents_dir, and offload-enabled all stay unchanged.
+    resolved_sm121 = bootstrap._resolve_resident_canonical_offload_params(
+        params.tiered_moe_offload,
+        lcm_shards=6,
+        lcm_atom_dir=atom_dir,
+        tmx_source=None,
+        device_capability=lambda: (12, 1),
+    )
+    assert resolved_sm121.extents_dir == str(atom_dir / "canonical-mxfp4-extents")
+
+    def _forbid_cap():
+        raise AssertionError("device_capability must not be queried when preconditions fail")
+
+    assert bootstrap._resolve_resident_canonical_offload_params(
+        params.tiered_moe_offload, lcm_shards=12, lcm_atom_dir=atom_dir, tmx_source=None, device_capability=(10, 3),
+    ) is params.tiered_moe_offload
+    assert bootstrap._resolve_resident_canonical_offload_params(
+        params.tiered_moe_offload, lcm_shards=None, lcm_atom_dir=atom_dir, tmx_source=None, device_capability=_forbid_cap,
+    ) is params.tiered_moe_offload
+    assert bootstrap._resolve_resident_canonical_offload_params(
+        params.tiered_moe_offload, lcm_shards=1, lcm_atom_dir=atom_dir, tmx_source=None, device_capability=_forbid_cap,
+    ) is params.tiered_moe_offload
+    assert bootstrap._resolve_resident_canonical_offload_params(
+        params.tiered_moe_offload, lcm_shards=12, lcm_atom_dir=None, tmx_source=None, device_capability=_forbid_cap,
+    ) is params.tiered_moe_offload
+    assert bootstrap._resolve_resident_canonical_offload_params(
+        params.tiered_moe_offload, lcm_shards=12, lcm_atom_dir=atom_dir, tmx_source=object(), device_capability=_forbid_cap,
+    ) is params.tiered_moe_offload
+    explicit_dir = str(tmp_path / "custom-extents")
+    explicit_offload = replace(params.tiered_moe_offload, extents_dir=explicit_dir)
+    assert bootstrap._resolve_resident_canonical_offload_params(
+        explicit_offload, lcm_shards=12, lcm_atom_dir=atom_dir, tmx_source=None, device_capability=_forbid_cap,
+    ) is explicit_offload
+    enabled_offload = replace(params.tiered_moe_offload, enabled=True)
+    assert bootstrap._resolve_resident_canonical_offload_params(
+        enabled_offload, lcm_shards=12, lcm_atom_dir=atom_dir, tmx_source=None, device_capability=_forbid_cap,
+    ) is enabled_offload
+
+    # 3. Explicit --offload-extents-dir is preserved verbatim in reproduction_args/status_parts and fails on SM103.
+    explicit_params = replace(params, tiered_moe_offload=explicit_offload)
     ctx_explicit = ParameterContext(
         recipe=RECIPE,
         checkpoint=ckpt,
@@ -164,20 +211,11 @@ def test_unified_export_entries_canonical_resident_mxfp4_and_guards(tmp_path: Pa
         gpus=tuple(_gpu((12, 1)) for _ in range(3)),
         command="export",
     )
-    entries_explicit = explicit_params.unified_export_entries(
-        ctx_explicit, kernel_cache=kcache, staging_dir=staging,
-    )
-    assert entries_explicit is not None and len(entries_explicit) == 1
-    assert entries_explicit[0].extra_args == ("--offload-extents-dir", explicit_dir)
-    assert entries_explicit[0].parameters.tiered_moe_offload.auto_extents_dir is False
-    assert entries_explicit[0].parameters.tiered_moe_offload.reproduction_args(ctx_explicit) == [
+    assert explicit_params.tiered_moe_offload.reproduction_args(ctx_explicit) == [
         "--offload-extents-dir",
         explicit_dir,
     ]
-    assert entries_explicit[0].parameters.tiered_moe_offload.status_parts(ctx_explicit) == [
-        "shared slab extents",
-    ]
-    # Explicit user --offload-extents-dir still fails closed on SM103 during validate().
+    assert explicit_params.tiered_moe_offload.status_parts(ctx_explicit) == ["shared slab extents"]
     with pytest.raises(UsageError, match="SM120/SM121"):
         explicit_params.validate(
             ParameterContext(
@@ -190,88 +228,9 @@ def test_unified_export_entries_canonical_resident_mxfp4_and_guards(tmp_path: Pa
             )
         )
 
-    # 3. Divisible multi-TP chains (e.g. --tp 3,6 with lcm_shards=6) share one extents dir
-    #    even on the widest deployment where lcm_shards == world_size; single-TP (None or 1) returns None.
-    for world in (3, 6):
-        ctx_36 = ParameterContext(
-            recipe=RECIPE,
-            checkpoint=ckpt,
-            world_size=world,
-            lcm_shards=6,
-            gpus=tuple(_gpu((12, 0)) for _ in range(world)),
-            command="export",
-        )
-        entries_36 = params.unified_export_entries(ctx_36, kernel_cache=kcache, staging_dir=staging)
-        assert entries_36 is not None and len(entries_36) == 1
-        assert entries_36[0].extra_args == ("--offload-extents-dir", str(staging / "tiered-moe-extents"))
-
-    for lcm in (None, 1):
-        ctx_single = ParameterContext(
-            recipe=RECIPE,
-            checkpoint=ckpt,
-            world_size=4,
-            lcm_shards=lcm,
-            gpus=tuple(_gpu((12, 0)) for _ in range(4)),
-            command="export",
-        )
-        assert params.unified_export_entries(ctx_single, kernel_cache=kcache, staging_dir=staging) is None
-
-    # 4. Non-SM120/SM121 (e.g. SM103) returns None when context.gpus is provided.
-    ctx_sm103 = ParameterContext(
-        recipe=RECIPE,
-        checkpoint=ckpt,
-        world_size=4,
-        lcm_shards=12,
-        gpus=tuple(_gpu((10, 3)) for _ in range(4)),
-        command="export",
-    )
-    assert params.unified_export_entries(ctx_sm103, kernel_cache=kcache, staging_dir=staging) is None
-
-    # 5. TrellisMX sidecar checkpoints bypass MXFP4 canonical extent injection.
-    tmx_ckpt = DeepSeek41Checkpoint(
-        alias=ckpt.alias,
-        repository=ckpt.repository,
-        revision=ckpt.revision,
-        architecture=ckpt.architecture,
-        stored_bytes=ckpt.stored_bytes,
-        device_bytes=ckpt.device_bytes,
-        draft_bytes=ckpt.draft_bytes,
-        scale_compressed_device_bytes=ckpt.scale_compressed_device_bytes,
-        trellismx_sidecar_bytes=123_456,
-    )
-    ctx_tmx = ParameterContext(
-        recipe=RECIPE,
-        checkpoint=tmx_ckpt,
-        world_size=3,
-        lcm_shards=12,
-        gpus=tuple(_gpu((12, 0)) for _ in range(3)),
-        command="export",
-    )
-    assert params.unified_export_entries(ctx_tmx, kernel_cache=kcache, staging_dir=staging) is None
-
-    # 6. Empty context.gpus (as passed by ignition's unified export loop) never calls Host.discover(),
-    #    returns an auto-staged entry that validates cleanly on both SM120 and SM103 without leaking
-    #    reproduction_args or distorting SM103 weight planning.
-    ctx_empty = ParameterContext(
-        recipe=RECIPE,
-        checkpoint=ckpt,
-        world_size=4,
-        lcm_shards=12,
-        gpus=(),
-        command="export",
-    )
-    entries_empty = params.unified_export_entries(ctx_empty, kernel_cache=kcache, staging_dir=staging)
-    assert entries_empty is not None and len(entries_empty) == 1
-    auto_params = entries_empty[0].parameters
-    assert auto_params.tiered_moe_offload.auto_extents_dir is True
-    assert "--offload-extents-dir" not in auto_params.reproduction_args(ctx_empty)
-    assert "shared slab extents" not in auto_params.status_parts(ctx_empty)
-    auto_params.validate(ctx_sm103)
-    auto_params.validate(replace(ctx_empty, gpus=tuple(_gpu((12, 0)) for _ in range(4))))
-    base_tp4 = RECIPE.base_weights_bytes(ckpt, 4, auto_params.speculation)
-    assert auto_params.adjust_weights_bytes(base_tp4, ctx_sm103) == params.adjust_weights_bytes(base_tp4, ctx_sm103)
-
-    # 7. --enable-offload unified_export_variants() also suppresses auto-staged extents_dir in reproduction_args/status_parts.
+    # 4. --enable-offload unified_export_variants() suppresses auto-staged extents_dir for BOTH
+    #    staging_dir and staging_dir=None (kernel_cache/tiered-moe-extents/...) via explicit
+    #    auto_extents_dir AND ignition ExportOptions provenance in child subprocesses.
     offload_params = replace(
         params,
         tiered_moe_offload=replace(params.tiered_moe_offload, enabled=True),
@@ -284,18 +243,111 @@ def test_unified_export_entries_canonical_resident_mxfp4_and_guards(tmp_path: Pa
         gpus=tuple(_gpu((12, 0)) for _ in range(4)),
         command="export",
     )
-    off_entries = offload_params.unified_export_entries(ctx_off, kernel_cache=kcache, staging_dir=staging)
-    assert off_entries is not None and len(off_entries) == 2
-    for off_entry in off_entries:
-        assert off_entry.parameters.tiered_moe_offload.auto_extents_dir is True
-        assert "--offload-extents-dir" not in off_entry.parameters.reproduction_args(ctx_off)
-    assert "shared slab extents" not in off_entries[0].parameters.status_parts(ctx_off)
+    for stage_arg in (staging, None):
+        off_entries = offload_params.unified_export_entries(ctx_off, kernel_cache=kcache, staging_dir=stage_arg)
+        assert off_entries is not None and len(off_entries) == 2
+        expected_dir = off_entries[0].parameters.tiered_moe_offload.extents_dir
+        assert expected_dir is not None
+        for off_entry in off_entries:
+            assert off_entry.parameters.tiered_moe_offload.auto_extents_dir is True
+            assert "--offload-extents-dir" not in off_entry.parameters.reproduction_args(ctx_off)
+        assert "shared slab extents" not in off_entries[0].parameters.status_parts(ctx_off)
+        # Simulate child subprocess re-parsing --offload-extents-dir inside ignition export_options().
+        child_parsed = replace(
+            params,
+            tiered_moe_offload=replace(params.tiered_moe_offload, extents_dir=expected_dir),
+        )
+        with core_snapshot.export_options(None, kernel_cache=kcache, lcm_atom_dir=atom_dir, lcm_shards=4):
+            assert child_parsed.tiered_moe_offload.uses_shared_extents is True
+            assert "--offload-extents-dir" not in child_parsed.reproduction_args(ctx_off)
+            assert "shared slab extents" not in child_parsed.status_parts(ctx_off)
+            # Explicit user --offload-extents-dir is STILL preserved inside export_options().
+            assert explicit_params.tiered_moe_offload.reproduction_args(ctx_off) == [
+                "--offload-extents-dir",
+                explicit_dir,
+            ]
+            assert explicit_params.tiered_moe_offload.status_parts(ctx_off) == ["shared slab extents"]
 
 
-def test_adjust_weights_bytes_preserves_csf_for_canonical_resident_shared_extents(tmp_path: Path):
+def test_adjust_weights_and_headroom_parent_child_agreement_across_offload_and_resident(tmp_path: Path):
+    from ignition import planning
     from ignition.parameters import ParameterContext
 
     ckpt = RECIPE.checkpoints[0]
+    gpus4 = tuple(_gpu((12, 0)) for _ in range(4))
+    kcache = tmp_path / "kcache"
+    staging = tmp_path / "shared"
+    base_weights_tp4 = RECIPE.base_weights_bytes(ckpt, 4, RECIPE.parameters.speculation)
+    plain_csf_ctx = ParameterContext(
+        recipe=RECIPE, checkpoint=ckpt, world_size=4, gpus=gpus4, command="export",
+    )
+    expected_csf_tp4 = RECIPE.parameters.adjust_weights_bytes(base_weights_tp4, plain_csf_ctx)
+    assert expected_csf_tp4 < base_weights_tp4
+    expected_offload_tp4 = (
+        base_weights_tp4 - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes // 4
+    )
+    base_headroom = 2 * planning.HEADROOM_BYTES
+
+    # 1. --tp 4 --enable-offload (lcm_shards=4) and --tp 2,4 --enable-offload (lcm_shards=4):
+    #    parent export and resident child BOTH plan CSF bytes and full headroom (matching
+    #    weights.py canonical CSF execution), while offload child plans native - offloaded/4.
+    offload_parent = replace(
+        RECIPE.parameters,
+        tiered_moe_offload=replace(RECIPE.parameters.tiered_moe_offload, enabled=True),
+    )
+    for lcm in (4, 12):
+        ctx_parent = ParameterContext(
+            recipe=RECIPE, checkpoint=ckpt, world_size=4, lcm_shards=lcm, gpus=gpus4, command="export",
+        )
+        entries = offload_parent.unified_export_entries(ctx_parent, kernel_cache=kcache, staging_dir=staging)
+        assert entries is not None and len(entries) == 2
+        res_params = entries[0].parameters
+        off_params = entries[1].parameters
+        assert offload_parent._uses_canonical_resident_csf(ctx_parent) is True
+        assert res_params._uses_canonical_resident_csf(ctx_parent) is True
+        assert off_params._uses_canonical_resident_csf(ctx_parent) is False
+        assert offload_parent.adjust_weights_bytes(base_weights_tp4, ctx_parent) == expected_csf_tp4
+        assert res_params.adjust_weights_bytes(base_weights_tp4, ctx_parent) == expected_csf_tp4
+        assert off_params.adjust_weights_bytes(base_weights_tp4, ctx_parent) == expected_offload_tp4
+        assert offload_parent.adjust_headroom_bytes(base_headroom, ctx_parent) == base_headroom
+        assert res_params.adjust_headroom_bytes(base_headroom, ctx_parent) == base_headroom
+        assert off_params.adjust_headroom_bytes(base_headroom, ctx_parent) == base_headroom
+
+    # 2. Single-slab --enable-offload (no --tp: lcm_shards=None on parent, lcm_shards=1 on children):
+    #    parent and resident child BOTH plan native bytes; resident child applies 96 GiB SM120
+    #    TP=4 base headroom discount; offload child plans native - offloaded/4.
+    ctx_single_parent = ParameterContext(
+        recipe=RECIPE, checkpoint=ckpt, world_size=4, lcm_shards=None, gpus=gpus4, command="export",
+    )
+    ctx_single_child = ParameterContext(
+        recipe=RECIPE, checkpoint=ckpt, world_size=4, lcm_shards=1, gpus=gpus4, command="export",
+    )
+    single_entries = offload_parent.unified_export_entries(
+        ctx_single_parent, kernel_cache=kcache, staging_dir=staging,
+    )
+    assert single_entries is not None and len(single_entries) == 2
+    res_single, off_single = single_entries[0].parameters, single_entries[1].parameters
+    assert offload_parent._uses_canonical_resident_csf(ctx_single_parent) is False
+    assert res_single._uses_canonical_resident_csf(ctx_single_child) is False
+    assert offload_parent.adjust_weights_bytes(base_weights_tp4, ctx_single_parent) == base_weights_tp4
+    assert res_single.adjust_weights_bytes(base_weights_tp4, ctx_single_child) == base_weights_tp4
+    assert off_single.adjust_weights_bytes(base_weights_tp4, ctx_single_child) == expected_offload_tp4
+    assert res_single.adjust_headroom_bytes(base_headroom, ctx_single_child) == base_headroom - planning.HEADROOM_BYTES
+
+    # 3. Serve/offload-only with lcm_shards=4 never claims canonical resident CSF.
+    ctx_serve = ParameterContext(
+        recipe=RECIPE, checkpoint=ckpt, world_size=4, lcm_shards=4, gpus=gpus4, command="serve",
+    )
+    assert offload_parent._uses_canonical_resident_csf(ctx_serve) is False
+    assert offload_parent.adjust_weights_bytes(base_weights_tp4, ctx_serve) == expected_offload_tp4
+
+    # 4. Plain multi-TP resident (--tp 3,4, lcm_shards=12) and explicit --offload-extents-dir:
+    ctx_plain_tp4 = ParameterContext(
+        recipe=RECIPE, checkpoint=ckpt, world_size=4, lcm_shards=12, gpus=gpus4, command="export",
+    )
+    assert RECIPE.parameters.adjust_weights_bytes(base_weights_tp4, ctx_plain_tp4) == expected_csf_tp4
+    assert RECIPE.parameters.adjust_headroom_bytes(base_headroom, ctx_plain_tp4) == base_headroom
+
     shared_params = replace(
         RECIPE.parameters,
         tiered_moe_offload=replace(
@@ -304,42 +356,12 @@ def test_adjust_weights_bytes_preserves_csf_for_canonical_resident_shared_extent
         ),
     )
     assert isinstance(shared_params, DeepSeek41Parameters)
-
-    base_weights_tp4 = RECIPE.base_weights_bytes(ckpt, 4, shared_params.speculation)
-    plain_csf_ctx = ParameterContext(
-        recipe=RECIPE,
-        checkpoint=ckpt,
-        world_size=4,
-        gpus=tuple(_gpu((12, 0)) for _ in range(4)),
-    )
-    expected_csf_tp4 = RECIPE.parameters.adjust_weights_bytes(base_weights_tp4, plain_csf_ctx)
-    assert expected_csf_tp4 < base_weights_tp4
-
-    # Canonical multi-TP resident shared-extents preserves CSF scale savings.
-    ctx_lcm12 = ParameterContext(
-        recipe=RECIPE,
-        checkpoint=ckpt,
-        world_size=4,
-        lcm_shards=12,
-        gpus=tuple(_gpu((12, 0)) for _ in range(4)),
-    )
-    assert shared_params._uses_canonical_resident_csf(ctx_lcm12) is True
-    assert shared_params.adjust_weights_bytes(base_weights_tp4, ctx_lcm12) == expected_csf_tp4
-    # Canonical resident CSF TP=4 keeps full base planning headroom (no non-CSF shared-slab discount).
-    from ignition import planning
-
-    base_headroom = 2 * planning.HEADROOM_BYTES
-    assert shared_params.adjust_headroom_bytes(base_headroom, ctx_lcm12) == base_headroom
-
-    # Single-slab shared-extents (lcm_shards=None or 1) still resets to uncompressed base bytes
-    # and applies the non-CSF 96 GiB SM120 TP=4 base headroom subtraction.
+    assert shared_params._uses_canonical_resident_csf(ctx_plain_tp4) is True
+    assert shared_params.adjust_weights_bytes(base_weights_tp4, ctx_plain_tp4) == expected_csf_tp4
+    assert shared_params.adjust_headroom_bytes(base_headroom, ctx_plain_tp4) == base_headroom
     for lcm in (None, 1):
         ctx_non_canonical = ParameterContext(
-            recipe=RECIPE,
-            checkpoint=ckpt,
-            world_size=4,
-            lcm_shards=lcm,
-            gpus=tuple(_gpu((12, 0)) for _ in range(4)),
+            recipe=RECIPE, checkpoint=ckpt, world_size=4, lcm_shards=lcm, gpus=gpus4, command="export",
         )
         assert shared_params._uses_canonical_resident_csf(ctx_non_canonical) is False
         assert shared_params.adjust_weights_bytes(base_weights_tp4, ctx_non_canonical) == base_weights_tp4
@@ -347,6 +369,173 @@ def test_adjust_weights_bytes_preserves_csf_for_canonical_resident_shared_extent
             shared_params.adjust_headroom_bytes(base_headroom, ctx_non_canonical)
             == base_headroom - planning.HEADROOM_BYTES
         )
+
+
+def test_configure_skips_shard_hashing_for_preencoded_w31_mxfp4_csf(tmp_path: Path, monkeypatch):
+    """Pre-encoded w31 MXFP4 CSF checkpoints must be detected from metadata BEFORE hashing ~510 GB of shards."""
+    import json
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeAttachment
+    from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+    from hyperflare_recipes.recipes.deepseek41.recipe import _inspect_trellismx_replacement
+
+    def _forbid_hashing(cls, manifest):
+        raise AssertionError("TieredMoeAttachment.configure() must not hash shards on pre-encoded w31 MXFP4 CSF")
+
+    monkeypatch.setattr(TieredMoeAttachment, "checkpoint_key_for", classmethod(_forbid_hashing))
+
+    # Build two pre-encoded w31 manifests: (a) DeepSeek41 config.json quant_method="mxfp4_csf",
+    # and (b) header-only .mxfp4_csf_fixed tensor names without config.json.
+    cfg_dir = tmp_path / "ds41_preencoded_cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text(
+        json.dumps({
+            "model_type": "deepseek_v41",
+            "quantization_config": {
+                "quant_method": "mxfp4_csf",
+                "format_version": 1,
+                "weight_scale_encoding": "csf",
+                "weight_block_size": [32, 32],
+                "scale_fmt": "ue8m0",
+                "expert_dtype": "fp4",
+            },
+        })
+    )
+    manifest_cfg = SimpleNamespace(
+        snapshot=cfg_dir,
+        metadata_path=cfg_dir,
+        tensors={},
+        shards=(SimpleNamespace(path="model-00001.safetensors", header_sha256="a" * 64),),
+    )
+    manifest_hdr = SimpleNamespace(
+        snapshot=tmp_path / "no_cfg",
+        metadata_path=tmp_path / "no_cfg",
+        tensors={"layers.0.ffn.experts.0.w1.scale.mxfp4_csf_fixed": object()},
+        shards=(SimpleNamespace(path="model-00001.safetensors", header_sha256="b" * 64),),
+    )
+
+    common_kwargs = dict(
+        model_tag="deepseek41",
+        num_layers=2,
+        num_experts=4,
+        hidden_size=256,
+        intermediate_size=128,
+        top_k=2,
+        kernel_cache=tmp_path / "kcache",
+        rank=0,
+        world_size=4,
+    )
+    for manifest in (manifest_cfg, manifest_hdr):
+        # Canonical resident (lcm_shards > 1): falls back to unshared resident weights with ZERO hashing.
+        res_params = TieredMoeOffloadParameters(enabled=False, extents_dir=str(tmp_path / "ext"))
+        att = TieredMoeAttachment.configure(res_params, manifest=manifest, lcm_shards=12, **common_kwargs)
+        assert att.slab_packer is None
+        assert att.packer is None
+        assert att.shares_resident_slabs is False
+
+        # Offload: fails fast BEFORE hashing shards.
+        off_params = TieredMoeOffloadParameters(enabled=True, predictor_mode="none")
+        with pytest.raises(ValueError, match="pre-encoded MXFP4 CSF"):
+            TieredMoeAttachment.configure(off_params, manifest=manifest, lcm_shards=12, **common_kwargs)
+
+        # Non-canonical explicit --offload-extents-dir: fails fast BEFORE hashing shards.
+        with pytest.raises(ValueError, match="pre-encoded MXFP4 CSF"):
+            TieredMoeAttachment.configure(res_params, manifest=manifest, lcm_shards=None, **common_kwargs)
+
+    # TrellisMX external experts bypass the pre-encoded MXFP4 CSF check cleanly.
+    tmx_att = TieredMoeAttachment.configure(
+        TieredMoeOffloadParameters(enabled=False, extents_dir=str(tmp_path / "tmx_ext")),
+        manifest=manifest_cfg,
+        checkpoint_key="sha256:" + "1" * 64,
+        external_experts=True,
+        lcm_shards=12,
+        **common_kwargs,
+    )
+    assert tmx_att.shares_resident_slabs is True
+
+    # NVFP4 CSF (Qwen3.8-style .csf32_bases + NVFP4 config.json) must NOT be misclassified as MXFP4 CSF.
+    nvfp4_dir = tmp_path / "qwen38_nvfp4_csf"
+    nvfp4_dir.mkdir()
+    (nvfp4_dir / "config.json").write_text(
+        json.dumps({
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "quantized_layers": {
+                    "model.language_model.layers.0.mlp.experts": {
+                        "quant_algo": "NVFP4",
+                        "group_size": 16,
+                        "weight_scale_encoding": "csf_32x2_v1",
+                    }
+                },
+            }
+        })
+    )
+    nvfp4_manifest = SimpleNamespace(
+        snapshot=nvfp4_dir,
+        metadata_path=nvfp4_dir,
+        tensors={"model.language_model.layers.0.mlp.experts.0.w1.weight_scale.csf32_bases": object()},
+        shards=(),
+    )
+    assert TieredMoeAttachment._manifest_has_preencoded_mxfp4_csf(nvfp4_manifest) is False
+
+    # Planning-time inspection + validate() rejects --enable-offload / non-canonical --offload-extents-dir early.
+    inspected = _inspect_trellismx_replacement(cfg_dir, RECIPE.checkpoints[0])
+    assert isinstance(inspected, DeepSeek41Checkpoint)
+    assert inspected.preencoded_mxfp4_csf is True
+    gpus4 = tuple(_gpu((12, 0)) for _ in range(4))
+    with pytest.raises(UsageError, match="pre-encoded MXFP4 CSF"):
+        replace(
+            RECIPE.parameters,
+            tiered_moe_offload=replace(RECIPE.parameters.tiered_moe_offload, enabled=True),
+        ).validate(ParameterContext(recipe=RECIPE, checkpoint=inspected, world_size=4, gpus=gpus4, command="export"))
+    with pytest.raises(UsageError, match="pre-encoded MXFP4 CSF"):
+        replace(
+            RECIPE.parameters,
+            tiered_moe_offload=replace(
+                RECIPE.parameters.tiered_moe_offload, extents_dir=str(tmp_path / "user_ext"),
+            ),
+        ).validate(ParameterContext(recipe=RECIPE, checkpoint=inspected, world_size=4, gpus=gpus4, command="export"))
+
+
+def test_deepseek41_identity_payload_separates_csf_and_native_codecs():
+    """tuning_payload / identity_payload must include effective expert_scale_compression so CSF and native never collide."""
+    import hashlib
+    import json
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap
+    from hyperflare_recipes.recipes.deepseek41.weights import effective_backbone_scale_compression
+
+    cfg = {"model_type": "deepseek_v41"}
+    headers = ["hdr0", "hdr1"]
+
+    eff_plain_csf = effective_backbone_scale_compression("csf", share_expert_slabs=False, lcm_shards=None)
+    eff_plain_native = effective_backbone_scale_compression(None, share_expert_slabs=False, lcm_shards=None)
+    eff_canon_csf = effective_backbone_scale_compression("csf", share_expert_slabs=True, lcm_shards=4)
+    eff_single_slab = effective_backbone_scale_compression("csf", share_expert_slabs=True, lcm_shards=1)
+    eff_offload = effective_backbone_scale_compression("csf", offload_enabled=True, lcm_shards=4)
+
+    assert eff_plain_csf == "csf"
+    assert eff_canon_csf == "csf"
+    assert eff_plain_native is None
+    assert eff_single_slab is None
+    assert eff_offload is None
+
+    p_csf = bootstrap._preparation_identity_payload(
+        cfg, headers, world_size=4, expert_scale_compression=eff_canon_csf,
+    )
+    p_plain_csf = bootstrap._preparation_identity_payload(
+        cfg, headers, world_size=4, expert_scale_compression=eff_plain_csf,
+    )
+    p_native = bootstrap._preparation_identity_payload(
+        cfg, headers, world_size=4, expert_scale_compression=eff_single_slab,
+    )
+    assert p_csf["expert_scale_compression"] == "csf"
+    assert p_native["expert_scale_compression"] is None
+    assert p_csf == p_plain_csf
+
+    id_csf = hashlib.sha256(json.dumps(p_csf, sort_keys=True).encode()).hexdigest()
+    id_native = hashlib.sha256(json.dumps(p_native, sort_keys=True).encode()).hexdigest()
+    assert id_csf != id_native
 
 
 def test_bind_weights_falls_back_cleanly_for_preencoded_w31_mxfp4_csf(tmp_path: Path):
