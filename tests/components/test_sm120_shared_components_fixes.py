@@ -2145,12 +2145,125 @@ def test_moe_trellismx_p8_supports_preinit_scatter_with_launch_plan_and_caps(mon
     op_p8_det._finalize_functional()
     assert op_p8_det.supports_preinit_scatter is True
 
-    # When P8 state does not support skip_zero_scatter and global P8 gate is False, stays False without raising.
+    # Explicit supports_skip_zero_scatter=False yields supports_preinit_scatter=False
+    # WITHOUT monkeypatching _b12x_p8_supports_skip_zero_scatter.
     monkeypatch.setattr(fm, "plan_uses_split_materialized_dynamic", None, raising=False)
-    monkeypatch.setattr(moe, "_b12x_p8_supports_skip_zero_scatter", lambda: False)
     op_p8_no = _make_p8_op(deterministic_output=False, p8_supported=False)
     op_p8_no._finalize_functional()
     assert op_p8_no.supports_preinit_scatter is False
+
+    # Even when the module-global P8 gate returns True, explicit False on variant/state/config is honored.
+    monkeypatch.setattr(moe, "_b12x_p8_supports_skip_zero_scatter", lambda: True)
+    op_p8_no_global_true = _make_p8_op(deterministic_output=False, p8_supported=False)
+    op_p8_no_global_true._finalize_functional()
+    assert op_p8_no_global_true.supports_preinit_scatter is False
+    assert moe._p8_state_supports_skip_zero_scatter(
+        SimpleNamespace(supports_skip_zero_scatter=False), SimpleNamespace(supports_skip_zero_scatter=True)
+    ) is False
+    assert moe._p8_state_supports_skip_zero_scatter(
+        SimpleNamespace(), SimpleNamespace(skip_zero_scatter=False)
+    ) is False
+    assert moe._p8_state_supports_skip_zero_scatter(
+        SimpleNamespace(), SimpleNamespace(config=SimpleNamespace(skip_zero_scatter=False))
+    ) is False
+    assert moe._p8_state_supports_skip_zero_scatter(SimpleNamespace(), SimpleNamespace()) is True
+
+
+def test_moe_bound_mode_rejects_skip_zero_scatter_plan(monkeypatch):
+    """Bound-mode PreparedRoutedExperts rejects plans prepared with skip_zero_scatter=True."""
+    from dataclasses import dataclass
+
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    from hyperflare_recipes.components import moe
+
+    # 1) Bound-mode __call__ fails closed before fused_moe.run when _capacity_skip_zero_scatter=True.
+    ran: list[object] = []
+    monkeypatch.setattr(moe.fused_moe, "run", lambda *, binding: ran.append(binding))
+    op_bound = moe.PreparedRoutedExperts.__new__(moe.PreparedRoutedExperts)
+    op_bound.output = torch.zeros((4, 8), dtype=torch.bfloat16)
+    op_bound.binding = "bound_skip_zero"
+    op_bound._capacity_skip_zero_scatter = True
+    with pytest.raises(ValueError, match="bound PreparedRoutedExperts does not support skip_zero_scatter=True"):
+        op_bound()
+    assert ran == []
+
+    # 2) RecordedPreparationSession finalization fails closed if skip_zero_scatter=True stays in bound mode,
+    #    and succeeds when .functional(session=...) is called before finalizing.
+    @dataclass(frozen=True, kw_only=True)
+    class _FakeExecutionCapacity:
+        max_tokens: int
+        top_k: int
+        route_num_experts: int = 0
+        output_layout: str = "token"
+        input_format: str = "bf16"
+        skip_zero_scatter: bool = False
+
+    bind_calls: list[dict[str, object]] = []
+
+    class _FakePlan:
+        def scratch_specs(self):
+            return (SimpleNamespace(dtype=torch.uint8, nbytes=64),)
+
+        def request(self, **_kw):
+            return SimpleNamespace(name="req")
+
+    class _FakeRecordedSession(RecordedPreparationSession):
+        def __init__(self):
+            self.finalizers = []
+
+        def register_finalizer(self, callback):
+            self.finalizers.append(callback)
+
+    monkeypatch.setattr(moe.fused_moe, "ExecutionCapacity", _FakeExecutionCapacity)
+    monkeypatch.setattr(moe.fused_moe, "materialize_scale_templates", lambda _e: None)
+    monkeypatch.setattr(moe.fused_moe, "plan_execution", lambda **_kw: _FakePlan())
+    monkeypatch.setattr(moe.fused_moe, "bind", lambda plan, **kw: bind_calls.append(kw) or SimpleNamespace())
+    monkeypatch.setattr(moe.fused_moe, "scale_buffers", lambda _b: ((), ()))
+    monkeypatch.setattr(moe.fused_moe, "supports_prequant_mxfp8", lambda _p, _t: False)
+    monkeypatch.setattr(moe.fused_moe, "supports_prequant_a4", lambda _p, _t: False)
+    monkeypatch.setattr(moe, "record_routed_expert_tensors", lambda _e: None)
+    monkeypatch.setattr(moe, "_b12x_moe_op_supports_preinit", lambda _op: True)
+    monkeypatch.setattr(moe, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(moe, "planned_scratch", lambda _specs, _ws: torch.zeros((64,), dtype=torch.uint8))
+
+    fake_experts = SimpleNamespace(
+        has_csf_blocks=False,
+        num_experts=8,
+        plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="token")),
+        release_weight_views=lambda: None,
+    )
+    sess_bound = _FakeRecordedSession()
+    moe.PreparedRoutedExperts(
+        torch.zeros((4, 8), dtype=torch.bfloat16),
+        fake_experts,
+        torch.zeros((4, 2), dtype=torch.int32),
+        torch.zeros((4, 2), dtype=torch.float32),
+        torch.zeros((4, 8), dtype=torch.bfloat16),
+        session=sess_bound,
+        name="moe.skip_zero.bound_fail",
+        skip_zero_scatter=True,
+    )
+    assert len(sess_bound.finalizers) == 1
+    with pytest.raises(ValueError, match="requires functional mode"):
+        sess_bound.finalizers[0]()
+    assert bind_calls == []
+
+    sess_func = _FakeRecordedSession()
+    op_func = moe.PreparedRoutedExperts(
+        torch.zeros((4, 8), dtype=torch.bfloat16),
+        fake_experts,
+        torch.zeros((4, 2), dtype=torch.int32),
+        torch.zeros((4, 2), dtype=torch.float32),
+        torch.zeros((4, 8), dtype=torch.bfloat16),
+        session=sess_func,
+        name="moe.skip_zero.func_ok",
+        skip_zero_scatter=True,
+    ).functional(session=sess_func)
+    for fn in sess_func.finalizers:
+        fn()
+    assert len(bind_calls) == 1
+    assert op_func.output is None
 
 
 def test_moe_functional_passes_preinit_args_by_keyword(monkeypatch):
@@ -2280,6 +2393,263 @@ def test_unquantized_projection_finalize_persistent_flags_validates_4byte_alignm
     assert allocs[0][1] == torch.uint32
     assert proj_ok.persistent_flags is not None
     assert tuple(proj_ok.persistent_flags.shape) == (4,)
+
+
+def test_split_draft_confidence_active_steps_and_missing_markov_staged(monkeypatch):
+    """PreparedDraftConfidence disables use_staged when active_steps < width - 1 and raises ValueError if missing."""
+    from hyperflare_recipes.components import embedding as emb_mod
+    from hyperflare_recipes.components import split_draft
+
+    embed_inits: list[str] = []
+
+    class _FakeEmbedding:
+        def __init__(self, table, tokens, output, *, session, name):
+            self.table = table
+            embed_inits.append(name)
+
+        def functional(self, *, session, dynamic_inputs=False):
+            def _run(*, token_ids):
+                return self.table[token_ids]
+
+            return _run
+
+    class _FakeLinear:
+        def __init__(self, features, weight, logits, *, session, name, bias=None):
+            self.weight = weight
+
+        def functional(self, *, session):
+            return lambda x: (x.float() @ self.weight.float().T)
+
+    monkeypatch.setattr(emb_mod, "PreparedEmbedding", _FakeEmbedding)
+    monkeypatch.setattr(split_draft, "UnquantizedProjection", _FakeLinear)
+
+    batch, width, hidden, rank, vocab = 1, 8, 6, 4, 16
+    depth = width - 1
+    embed_weight = torch.randn((vocab, rank), dtype=torch.bfloat16)
+    conf_weight = torch.randn((1, hidden + rank), dtype=torch.bfloat16)
+    owner = SimpleNamespace(logit_offset=0, session=SimpleNamespace())
+
+    def _make_source(active_steps: int):
+        return SimpleNamespace(
+            owner=owner,
+            batch=batch,
+            width=width,
+            full_proposal=SimpleNamespace(stage_rows=True, batched_finish=True, active_steps=active_steps),
+            draft=SimpleNamespace(head_hidden_shape=(batch * width, hidden), head_hidden_pre_sliced=False),
+            markov=SimpleNamespace(embed=SimpleNamespace(weight=embed_weight)),
+        )
+
+    # (a) active_steps < width - 1 sets use_staged=False, allocates embedding, and avoids torch.cat shape mismatch
+    #     even when proposal.features["markov_staged"] has shorter depth == active_steps.
+    conf_short = split_draft.PreparedDraftConfidence(
+        _make_source(active_steps=3), conf_weight, torch.empty((batch, depth)), name="conf.short"
+    )
+    assert conf_short.use_staged is False
+    assert conf_short.embedding is not None
+    assert embed_inits == ["conf.short.canonical_predecessors"]
+
+    proposal_short = SimpleNamespace(
+        active=torch.ones((batch,), dtype=torch.bool),
+        candidates=torch.zeros((batch, width), dtype=torch.int64),
+        drafts=torch.ones((batch, depth), dtype=torch.int64),
+        features={
+            "head_hidden": torch.zeros((batch, width, hidden), dtype=torch.bfloat16),
+            "markov_staged": torch.zeros((3, batch, rank), dtype=torch.bfloat16),
+        },
+    )
+    out_short = conf_short(proposal_short)
+    assert tuple(out_short.shape) == (batch, depth)
+
+    # (b) active_steps == width - 1 sets use_staged=True (embedding=None), validates staged depth,
+    #     and raises ValueError (not TypeError) when markov_staged is absent or mismatched.
+    conf_full = split_draft.PreparedDraftConfidence(
+        _make_source(active_steps=depth), conf_weight, torch.empty((batch, depth)), name="conf.full"
+    )
+    assert conf_full.use_staged is True
+    assert conf_full.embedding is None
+
+    proposal_missing = SimpleNamespace(
+        active=torch.ones((batch,), dtype=torch.bool),
+        candidates=torch.zeros((batch, width), dtype=torch.int64),
+        drafts=torch.ones((batch, depth), dtype=torch.int64),
+        features={"head_hidden": torch.zeros((batch, width, hidden), dtype=torch.bfloat16)},
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"PreparedDraftConfidence requires proposal features\['markov_staged'\] when use_staged=True",
+    ):
+        conf_full(proposal_missing)
+
+    proposal_bad_depth = SimpleNamespace(
+        active=torch.ones((batch,), dtype=torch.bool),
+        candidates=torch.zeros((batch, width), dtype=torch.int64),
+        drafts=torch.ones((batch, depth), dtype=torch.int64),
+        features={
+            "head_hidden": torch.zeros((batch, width, hidden), dtype=torch.bfloat16),
+            "markov_staged": torch.zeros((3, batch, rank), dtype=torch.bfloat16),
+        },
+    )
+    with pytest.raises(ValueError, match=f"expected markov_staged depth {depth}, got 3"):
+        conf_full(proposal_bad_depth)
+
+    proposal_ok = SimpleNamespace(
+        active=torch.ones((batch,), dtype=torch.bool),
+        candidates=torch.zeros((batch, width), dtype=torch.int64),
+        drafts=torch.ones((batch, depth), dtype=torch.int64),
+        features={
+            "head_hidden": torch.zeros((batch, width, hidden), dtype=torch.bfloat16),
+            "markov_staged": torch.zeros((depth, batch, rank), dtype=torch.bfloat16),
+        },
+    )
+    out_full = conf_full(proposal_ok)
+    assert tuple(out_full.shape) == (batch, depth)
+
+
+def test_packed_speculation_roce_fused_gather_checks_padded_row_bytes(monkeypatch):
+    """RoCE fused_gather checks padded rows * row_bytes <= max_gather_bytes and falls back cleanly."""
+    from hyperflare_recipes.components import collectives, packed_speculation
+
+    fake_cuda = SimpleNamespace(type="cuda")
+
+    class _FakeCudaTensor:
+        def __init__(self, real: torch.Tensor, ptr: int):
+            self._real = real
+            self._ptr = ptr
+            self.device = fake_cuda
+
+        @property
+        def ndim(self):
+            return self._real.ndim
+
+        @property
+        def shape(self):
+            return self._real.shape
+
+        @property
+        def dtype(self):
+            return self._real.dtype
+
+        def is_contiguous(self):
+            return self._real.is_contiguous()
+
+        def data_ptr(self):
+            return self._ptr
+
+        def numel(self):
+            return self._real.numel()
+
+        def element_size(self):
+            return self._real.element_size()
+
+        def __getitem__(self, item):
+            return _FakeCudaTensor(self._real[item], self._ptr)
+
+    class _TorchProxy:
+        def __getattr__(self, item):
+            return getattr(torch, item)
+
+        def empty(self, *args, device=None, **kwargs):
+            return torch.empty(*args, device="cpu" if device is fake_cuda else device, **kwargs)
+
+        def zeros(self, *args, device=None, **kwargs):
+            return torch.zeros(*args, device="cpu" if device is fake_cuda else device, **kwargs)
+
+        def empty_like(self, tensor, **kwargs):
+            return torch.empty_like(tensor, **kwargs)
+
+    b, depth = 4, 8
+    _, size = collectives.packed_broadcast_layout(
+        (
+            ((b, depth), torch.float32),
+            ((b,), torch.int64),
+            ((b,), torch.int32),
+            ((b,), torch.bool),
+            ((b,), torch.bool),
+        )
+    )
+    row_bytes = ((size + 15) // 16) * 16
+    assert size < row_bytes  # 188 < 192: unpadded size fits while padded row_bytes does not
+
+    gather_calls: list[int] = []
+    broadcast_calls: list[str] = []
+    reduce_calls: list[str] = []
+
+    class _CheckingAllGather:
+        def __init__(self, source, output, *, runtime, session, coordinator, name):
+            # Enforce the same RoCE byte-capacity invariant as collectives.PreparedAllGather.__init__.
+            nbytes = source.numel() * source.element_size()
+            if nbytes > runtime.max_gather_bytes:
+                raise ValueError("RoCE gathers require BF16 or FP32 column partitions within the byte capacity")
+            gather_calls.append(nbytes)
+
+        def functional(self, *, session):
+            return SimpleNamespace(kind="gather")
+
+    class _FakeAllReduce:
+        def __init__(self, *_a, name, **_kw):
+            reduce_calls.append(name)
+
+        def functional(self, *, session):
+            return SimpleNamespace(kind="allreduce")
+
+    class _FakeBroadcast:
+        def __init__(self, *_a, name, **_kw):
+            broadcast_calls.append(name)
+
+        def functional(self, *, session):
+            return SimpleNamespace(kind="broadcast")
+
+    monkeypatch.setattr(packed_speculation, "torch", _TorchProxy())
+    monkeypatch.setattr(packed_speculation, "_roce", lambda _rt: True)
+    monkeypatch.setattr(packed_speculation, "PreparedDraftConfidence", lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(
+        packed_speculation,
+        "PreparedCausalPrefixAllocation",
+        lambda *_a, **_kw: SimpleNamespace(functional=lambda: SimpleNamespace()),
+    )
+    monkeypatch.setattr(packed_speculation, "PreparedAllGather", _CheckingAllGather)
+    monkeypatch.setattr(packed_speculation, "PreparedAllReduce", _FakeAllReduce)
+    monkeypatch.setattr(packed_speculation, "PreparedBroadcast", _FakeBroadcast)
+
+    def _build_round(max_gather_bytes: int):
+        runtime = SimpleNamespace(world_size=2, max_gather_bytes=max_gather_bytes)
+        owner = SimpleNamespace(
+            inputs=SimpleNamespace(query_lengths=_FakeCudaTensor(torch.zeros(b, dtype=torch.int32), ptr=0x10000)),
+            requests=SimpleNamespace(capacity=b),
+            pool=SimpleNamespace(backing=SimpleNamespace(device=fake_cuda)),
+            weights=SimpleNamespace(
+                draft=SimpleNamespace(confidence_head=torch.zeros((1, 8))),
+                shard=SimpleNamespace(world_size=2),
+            ),
+            result_runtime=runtime,
+            collectives={"runtime": runtime, "vocabulary_runtime": runtime, "coordinator": None},
+            session=None,
+        )
+        source = SimpleNamespace(owner=owner, batch=b, width=depth + 1, distribution_confidence=False)
+        target = SimpleNamespace(owner=owner, batch=b, width=depth + 1, target_token_capacity=b * (depth + 1))
+        prefix_limits = _FakeCudaTensor(torch.zeros(b, dtype=torch.int32), ptr=0x20000)
+        confidence_out = _FakeCudaTensor(torch.zeros((2, b, depth), dtype=torch.float32), ptr=0x30000)
+        return packed_speculation.PreparedPackedSpeculativeRound(
+            source, target, prefix_limits, confidence_out, name=f"packed.roce.{max_gather_bytes}"
+        )
+
+    # size <= max_gather_bytes < rows * row_bytes: cleanly takes broadcast+validation fallback (no ValueError).
+    round_fallback = _build_round(size)
+    assert round_fallback.fused_gather is False
+    assert round_fallback.gather is None
+    assert round_fallback.broadcast is not None
+    assert round_fallback.validation is not None
+    assert gather_calls == []
+    assert broadcast_calls == [f"packed.roce.{size}.confidence"]
+    assert reduce_calls == [f"packed.roce.{size}.allocation_validation"]
+
+    # rows * row_bytes <= max_gather_bytes: cleanly uses fused_gather and passes RoCE capacity check.
+    round_fused = _build_round(row_bytes)
+    assert round_fused.fused_gather is True
+    assert round_fused.gather is not None
+    assert round_fused.broadcast is None
+    assert round_fused.validation is None
+    assert gather_calls == [row_bytes]
 
 
 

@@ -385,7 +385,7 @@ class PreparedPackedSpeculativeRound:
             )
             row_bytes = columns * 2
             rows = (size + row_bytes - 1) // row_bytes
-            fits = (size <= runtime.max_gather_bytes) if _roce(runtime) else (rows <= runtime.max_batch_size)
+            fits = (rows * row_bytes <= runtime.max_gather_bytes) if _roce(runtime) else (rows <= runtime.max_batch_size)
             if fits and row_bytes % 8 == 0:
                 self.fused_gather = True
                 self.send_shape = (rows, row_bytes)

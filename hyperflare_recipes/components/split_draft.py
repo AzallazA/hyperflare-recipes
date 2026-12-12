@@ -106,6 +106,7 @@ class PreparedDraftConfidence:
             and getattr(full_proposal, "stage_rows", False)
             and getattr(full_proposal, "batched_finish", False)
             and offset == 0
+            and getattr(full_proposal, "active_steps", width - 1) == width - 1
         )
         self.embedding = None if self.use_staged else PreparedEmbedding(
             embedding, tokens, markov, session=owner.session,
@@ -118,9 +119,17 @@ class PreparedDraftConfidence:
     def __call__(self, proposal):
         hidden = proposal.features["head_hidden"][:, self.offset:self.offset + self.depth]
         staged = None if proposal.features is None else proposal.features.get("markov_staged")
-        if staged is not None and self.offset == 0:
+        if staged is not None and self.offset == 0 and staged.shape[0] == self.depth:
             embedded = staged.transpose(0, 1)
         else:
+            if self.embedding is None:
+                if staged is not None and self.offset == 0:
+                    raise ValueError(
+                        f"PreparedDraftConfidence expected markov_staged depth {self.depth}, got {staged.shape[0]}"
+                    )
+                raise ValueError(
+                    "PreparedDraftConfidence requires proposal features['markov_staged'] when use_staged=True"
+                )
             preceding = torch.cat((torch.where(proposal.active[:, None], proposal.candidates[:, :1], 0),
                                    proposal.drafts[:, :self.depth - 1]), dim=1)
             embedded = self.embedding(token_ids=preceding.reshape(-1)).view(self.batch, self.depth, -1)

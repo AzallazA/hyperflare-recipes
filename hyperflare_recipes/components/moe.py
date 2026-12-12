@@ -18,7 +18,7 @@ from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 from hyperflare_recipes.fixtures import fused_moe as moe_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
-from ignition.preparation.tuning import declare, register_finalizer
+from ignition.preparation.tuning import RecordedPreparationSession, declare, register_finalizer
 
 
 def _b12x_moe_op_supports_skip_w1_csf(op) -> bool:
@@ -80,13 +80,16 @@ def _p8_state_supports_skip_zero_scatter(variant, state) -> bool:
     for obj in (variant, state):
         if obj is None:
             continue
-        if bool(getattr(obj, "supports_skip_zero_scatter", False)):
-            return True
-        if bool(getattr(obj, "skip_zero_scatter", False)):
-            return True
+        for attr in ("supports_skip_zero_scatter", "skip_zero_scatter"):
+            val = getattr(obj, attr, None)
+            if val is not None:
+                return bool(val)
         cfg = getattr(obj, "config", None)
-        if cfg is not None and bool(getattr(cfg, "skip_zero_scatter", False)):
-            return True
+        if cfg is not None:
+            for attr in ("supports_skip_zero_scatter", "skip_zero_scatter"):
+                val = getattr(cfg, attr, None)
+                if val is not None:
+                    return bool(val)
     return _b12x_p8_supports_skip_zero_scatter()
 
 
@@ -524,6 +527,11 @@ class PreparedRoutedExperts:
                 integrated_query=integrated_query, output_template=output, a_scales=a_scales)),))
 
         def finalize():
+            if self.output is not None and self._capacity_skip_zero_scatter and isinstance(session, RecordedPreparationSession):
+                raise ValueError(
+                    "PreparedRoutedExperts(skip_zero_scatter=True) requires functional mode "
+                    "(call .functional(session=...) before finalizing)"
+                )
             self.scratch = planned_scratch(self.plan.scratch_specs(), workspace)
             self.binding = fused_moe.bind(self.plan, a=source, topk_ids=ids, topk_weights=weights,
                 output=output, scratch=self.scratch, input_scales_static=True, **precision,
@@ -832,6 +840,11 @@ class PreparedRoutedExperts:
 
                 result = WeightedGroupSource(output, weights, ids, self.num_experts)
             return (result, call_scale_storage or call_scale_inputs) if return_scale_storage else result
+        if getattr(self, "_capacity_skip_zero_scatter", False):
+            raise ValueError(
+                "bound PreparedRoutedExperts does not support skip_zero_scatter=True; "
+                "call .functional(session=...) and supply a pre-initialized output tensor"
+            )
         if (
             output is not None
             or skip_zero_scatter
