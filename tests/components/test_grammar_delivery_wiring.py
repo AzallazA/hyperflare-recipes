@@ -12,7 +12,249 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
+from hyperflare_recipes.components import grammar_delivery as grammar_delivery_mod
+from hyperflare_recipes.components.grammar_delivery import (
+    attach_recipe_grammar_delivery,
+    recipe_max_packed_rows,
+    resolve_grammar_delivery,
+)
+
+
+def test_resolve_grammar_delivery_tristate():
+    default_gd = SimpleNamespace(tag="requests")
+    explicit_gd = SimpleNamespace(tag="explicit")
+    requests = SimpleNamespace(grammar_delivery=default_gd)
+    bare_requests = SimpleNamespace()
+
+    assert resolve_grammar_delivery(requests, None) is default_gd
+    assert resolve_grammar_delivery(bare_requests, None) is None
+    assert resolve_grammar_delivery(requests, False) is None
+    assert resolve_grammar_delivery(requests, explicit_gd) is explicit_gd
+    assert resolve_grammar_delivery(requests, None, enabled=False) is None
+    assert resolve_grammar_delivery(requests, explicit_gd, enabled=False) is None
+
+
+def test_recipe_max_packed_rows_covers_all_shape_catalogs():
+    # Packed round catalog (batch, width, packed_tokens) takes packed_tokens and does not
+    # inflate from derived dense speculative_shapes.
+    cfg_round = SimpleNamespace(
+        speculative_round_shapes=((4, 6, 16), (8, 4, 24)),
+        speculative_shapes=((4, 6), (8, 4)),
+    )
+    assert recipe_max_packed_rows(8, cfg_round) == 24
+
+    # Dense speculative_shapes catalog (batch, width) multiplies batch * width.
+    cfg_dense = SimpleNamespace(speculative_shapes=((2, 4), (4, 3)))
+    assert recipe_max_packed_rows(4, cfg_dense) == 12
+
+    # DeepSeek4.1 / MiniMax M3 packed_speculative_shapes (batch, packed_tokens) alongside
+    # width-1 speculative_shapes must size from packed_tokens rather than collapsing to capacity.
+    cfg_packed = SimpleNamespace(
+        speculative_shapes=((1, 1), (4, 1), (8, 1)),
+        packed_speculative_shapes=((4, 16), (8, 64)),
+    )
+    assert recipe_max_packed_rows(8, cfg_packed) == 64
+
+    # SM103 packed_speculative_depth_shapes (batch, width, packed_tokens).
+    cfg_depth = SimpleNamespace(
+        speculative_shapes=((8, 1),),
+        packed_speculative_shapes=((8, 32),),
+        packed_speculative_depth_shapes=((8, 4, 96),),
+    )
+    assert recipe_max_packed_rows(8, cfg_depth) == 96
+
+    # Parallax packed_speculative_round_shapes (batch, width, drafts, packed_tokens).
+    cfg_parallax = SimpleNamespace(
+        speculative_round_shapes=((8, 1, 8),),
+        packed_speculative_round_shapes=((4, 4, 3, 20),),
+    )
+    assert recipe_max_packed_rows(8, cfg_parallax) == 20
+
+    # Request capacity and min_packed_rows act as lower bounds.
+    assert recipe_max_packed_rows(16, SimpleNamespace()) == 16
+    assert recipe_max_packed_rows(8, cfg_round, min_packed_rows=33) == 33
+
+
+def test_recipe_max_packed_rows_real_deepseek41_and_minimax_m3_configs():
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        PreparationConfig as DeepSeek41Config,
+    )
+    from hyperflare_recipes.recipes.minimax_m3.bootstrap import (
+        PreparationConfig as MiniMaxM3Config,
+    )
+
+    ds_cfg = DeepSeek41Config()
+    assert ds_cfg.packed_speculative_shapes
+    expected_ds = max(tokens for _, tokens in ds_cfg.packed_speculative_shapes)
+    assert expected_ds > ds_cfg.request_capacity
+    assert recipe_max_packed_rows(ds_cfg.request_capacity, ds_cfg) == expected_ds
+
+    from ignition.components.capacity import request_capacity
+
+    mm_cfg = MiniMaxM3Config()
+    assert mm_cfg.packed_speculative_shapes
+    mm_capacity = request_capacity(mm_cfg.max_active)
+    expected_mm = max(tokens for _, tokens in mm_cfg.packed_speculative_shapes)
+    assert expected_mm > mm_capacity
+    assert recipe_max_packed_rows(mm_capacity, mm_cfg) == expected_mm
+
+
+def test_attach_recipe_grammar_delivery_forwards_sizing_and_readiness_interval(monkeypatch):
+    calls: list[tuple[object, dict[str, object]]] = []
+    sentinel = object()
+
+    def fake_attach(requests, **kwargs):
+        calls.append((requests, kwargs))
+        return sentinel
+
+    monkeypatch.setattr(grammar_delivery_mod.GrammarDeliveryState, "attach", staticmethod(fake_attach))
+
+    requests = SimpleNamespace(capacity=8)
+    completion = SimpleNamespace(token_capacity=6)
+    cfg = SimpleNamespace(
+        speculative_shapes=((8, 1),),
+        packed_speculative_shapes=((8, 64),),
+    )
+    timings = SimpleNamespace(frame=torch.zeros((1,), dtype=torch.int32), timestamps=torch.zeros((2, 9), dtype=torch.int64))
+
+    result = attach_recipe_grammar_delivery(
+        requests,
+        cfg,
+        completion,
+        timings=timings,
+        readiness_interval=2,
+    )
+    assert result is sentinel
+    assert len(calls) == 1
+    attached_requests, kwargs = calls[0]
+    assert attached_requests is requests
+    assert kwargs == {
+        "max_packed_rows": 64,
+        "commit_token_capacity": 6,
+        "frame": None,
+        "timings": timings,
+        "readiness_interval": 2,
+    }
+
+
+def test_non_default_readiness_interval_wait_bounds():
+    from ignition.components.grammar_delivery import PreparedGrammarWait
+
+    # Qwen3.8 allocates 2 intervals (0 = PLE, 1 = grammar_ready); DeepSeek4.1 allocates
+    # len(layer_ids) + 1 intervals (0..N-1 = Engram, N = grammar_ready).
+    frame = torch.zeros((1,), dtype=torch.int32)
+    timings = SimpleNamespace(frame=frame, timestamps=torch.zeros((2, 3 * 3), dtype=torch.int64))
+    gd = SimpleNamespace(
+        ready=SimpleNamespace(cuda_event=1234),
+        row_mask_index=torch.full((8,), -1, dtype=torch.int32),
+        timings=timings,
+        readiness_interval=2,
+    )
+    wait = PreparedGrammarWait(gd)
+    assert wait.wait is not None
+    assert wait.wait.interval == 2
+
+    gd_oob = SimpleNamespace(
+        ready=SimpleNamespace(cuda_event=1234),
+        row_mask_index=torch.full((8,), -1, dtype=torch.int32),
+        timings=timings,
+        readiness_interval=3,
+    )
+    with pytest.raises(ValueError, match="outside its timestamp buffer"):
+        PreparedGrammarWait(gd_oob)
+
+
+def test_qwen38_device_request_state_allocates_with_inherited_grammar_delivery():
+    from hyperflare_recipes.recipes.qwen38.sampling import DeviceRequestState as QwenDeviceRequestState
+
+    state = QwenDeviceRequestState.allocate("cpu", capacity=2)
+    assert state.grammar_delivery is None
+    assert state.ple_history.shape == (2, 2)
+
+
+def test_prepared_speculative_distributions_row_offsets_and_mask_words_contract():
+    from hyperflare_recipes.components.speculation import PreparedSpeculativeDistributions
+    from ignition.components.sampling import DeviceRequestState
+
+    vocab, batch, width = 64, 2, 3
+    requests = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=4)
+    logits = torch.zeros((batch, width, vocab), dtype=torch.float32)
+    slots = torch.tensor([0, 1], dtype=torch.int32)
+    generations = torch.tensor([1, 2], dtype=torch.int64)
+    live_rows = torch.tensor([2], dtype=torch.int32)
+    drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+    row_offsets = torch.tensor([0, 3], dtype=torch.int32)
+
+    # Without grammar delivery attached, row_offsets are cleared and unexpected run-time offsets fail.
+    no_gd = PreparedSpeculativeDistributions(
+        logits, requests, slots, generations, live_rows, drafts, row_offsets=row_offsets, grammar_delivery=False
+    )
+    assert no_gd.grammar_delivery is None
+    assert no_gd.row_offsets is None
+    assert not no_gd._has_row_offsets
+    scratch = {name: getattr(no_gd, name) for name in no_gd.layout}
+    no_gd._prepare_scores(scratch, logits)
+    with pytest.raises(ValueError, match="row_offsets must match the prepared contract"):
+        no_gd._prepare_scores(scratch, logits, row_offsets=row_offsets)
+
+    # Under-sized mask_words are rejected; padded mask_words >= ceil(vocab/32) are accepted.
+    timings = SimpleNamespace(
+        frame=torch.zeros((1,), dtype=torch.int32),
+        timestamps=torch.zeros((2, 6), dtype=torch.int64),
+    )
+    bad_gd = SimpleNamespace(
+        mask_words=1,
+        max_packed_rows=6,
+        ready=SimpleNamespace(cuda_event=7),
+        row_mask_index=torch.full((6,), -1, dtype=torch.int32),
+        masks=torch.full((6, 1), -1, dtype=torch.int32),
+        timings=timings,
+        readiness_interval=1,
+    )
+    with pytest.raises(ValueError, match="mask_words"):
+        PreparedSpeculativeDistributions(
+            logits, requests, slots, generations, live_rows, drafts, row_offsets=row_offsets, grammar_delivery=bad_gd
+        )
+
+    good_gd = SimpleNamespace(
+        mask_words=4,
+        max_packed_rows=6,
+        ready=SimpleNamespace(cuda_event=7),
+        row_mask_index=torch.full((6,), -1, dtype=torch.int32),
+        masks=torch.full((6, 4), -1, dtype=torch.int32),
+        timings=timings,
+        readiness_interval=1,
+    )
+    with_gd = PreparedSpeculativeDistributions(
+        logits, requests, slots, generations, live_rows, drafts, row_offsets=row_offsets, grammar_delivery=good_gd
+    )
+    assert with_gd.grammar_delivery is good_gd
+    assert with_gd.row_offsets is row_offsets
+    assert with_gd._has_row_offsets
+    assert with_gd._grammar_wait is not None
+    with_gd.prepare_scores()
+    saved_scratch = {name: getattr(with_gd, name) for name in with_gd.layout}
+    with_gd.functional()
+    assert with_gd.row_offsets is None
+    with pytest.raises(ValueError, match="row_offsets must match the prepared contract"):
+        with_gd._prepare_scores(saved_scratch, logits, candidates=drafts, row_offsets=None)
+    with_gd._prepare_scores(saved_scratch, logits, candidates=drafts, row_offsets=row_offsets)
+
+
+def test_parallel_draft_private_round_predicate():
+    from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+
+    round_normal = PreparedParallelDraftRound.__new__(PreparedParallelDraftRound)
+    round_normal.owner = SimpleNamespace(study_width=None, completion=object())
+    assert not round_normal._is_private_round()
+
+    round_study = PreparedParallelDraftRound.__new__(PreparedParallelDraftRound)
+    round_study.owner = SimpleNamespace(study_width=4, completion=object())
+    assert round_study._is_private_round()
+
+    round_no_completion = PreparedParallelDraftRound.__new__(PreparedParallelDraftRound)
+    round_no_completion.owner = SimpleNamespace(study_width=None, completion=None)
+    assert round_no_completion._is_private_round()
 
 
 @pytest.mark.skipif(
@@ -93,6 +335,41 @@ def test_cuda_vocabulary_topk_and_softmax_async_grammar_masks():
         logits[0, 1, 67] = 2.0
         logits[0, 2, 100] = 2.0
         logits[1, :, 42] = 10.0
+
+        # 0. PreparedSpeculativeDistributions warms HAS_ROW_OFFSETS=True in prepare() and enforces async masks.
+        from hyperflare_recipes.components.speculation import PreparedSpeculativeDistributions
+
+        spec_dist = PreparedSpeculativeDistributions(
+            logits,
+            requests,
+            slots,
+            generations,
+            live_rows,
+            drafts,
+            token_limits=limits,
+            row_offsets=row_offsets,
+        )
+        assert spec_dist.grammar_delivery is gd
+        assert spec_dist._has_row_offsets
+        spec_dist.prepare()
+        spec_dist.functional()
+        assert spec_dist.row_offsets is None
+        spec_scratch = {
+            name: torch.empty(shape, dtype=dtype, device=device)
+            for name, (shape, dtype) in spec_dist.layout.items()
+        }
+        with pytest.raises(ValueError, match="row_offsets must match the prepared contract"):
+            spec_dist.run(spec_scratch, logits, candidates=drafts, token_limits=limits, row_offsets=None)
+        with track_capture_grammar_delivery() as trace_spec:
+            spec_probs = spec_dist.run(
+                spec_scratch, logits, candidates=drafts, token_limits=limits, row_offsets=row_offsets
+            )
+        assert gd.ready.cuda_event in trace_spec.freeze().waited_events
+        assert spec_scratch["valid"].all().item()
+        assert spec_probs[0, 0].argmax().item() == 5 and spec_probs[0, 0, 0].item() == 0.0
+        assert spec_probs[0, 1].argmax().item() == 67 and spec_probs[0, 1, 0].item() == 0.0
+        assert spec_probs[0, 2].argmax().item() == 100 and spec_probs[0, 2, 0].item() == 0.0
+        assert spec_probs[1, 0].argmax().item() == 42
 
         # 1. PreparedVocabularyTopKDistributions auto-inherits requests.grammar_delivery and waits on grammar_ready.
         topk = PreparedVocabularyTopKDistributions(

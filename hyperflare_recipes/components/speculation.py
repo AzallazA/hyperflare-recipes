@@ -690,7 +690,7 @@ class PreparedSpeculativeDistributions:
 
     def __init__(self, logits, requests, slots, generations, live_rows, candidate_prefix_ids,
                  *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, token_limits=None,
-                 workspace=None, chunk_width=None, sample_indices=None, batch=None, width=None,
+                 row_offsets=None, workspace=None, chunk_width=None, sample_indices=None, batch=None, width=None,
                  grammar_delivery=None):
         device = logits.device
         if sample_indices is not None:
@@ -733,13 +733,16 @@ class PreparedSpeculativeDistributions:
             if width + prefix_offset > grammar_masks.shape[1]:
                 raise ValueError("conditional grammar prefix exceeds prepared mask rows")
         self.grammar_masks, self.grammar_mask_count = grammar_masks, grammar_mask_count
-        if grammar_delivery is False:
-            grammar_delivery = None
-        elif grammar_delivery is None:
-            grammar_delivery = getattr(requests, "grammar_delivery", None)
-        if grammar_delivery is not None and grammar_delivery.mask_words != (vocab + 31) // 32:
+        from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
+
+        grammar_delivery = resolve_grammar_delivery(requests, grammar_delivery)
+        if grammar_delivery is not None and grammar_delivery.mask_words < (vocab + 31) // 32:
             raise ValueError("grammar_delivery.mask_words must cover verification vocabulary")
+        if row_offsets is not None:
+            _tensor(row_offsets, (batch,), torch.int32, device, "row_offsets")
         self.grammar_delivery = grammar_delivery
+        self.row_offsets = row_offsets if grammar_delivery is not None else None
+        self._has_row_offsets = self.row_offsets is not None
         self._grammar_wait = None
         if grammar_delivery is not None:
             from ignition.components.grammar_delivery import PreparedGrammarWait
@@ -769,7 +772,9 @@ class PreparedSpeculativeDistributions:
         """Prepare scores directly into bound scratch; scores are defined only where valid is True."""
         if self.chunk_width < self.width:
             raise ValueError("prepare_scores() is not supported when chunk_width < width; use run()")
-        return self._prepare_scores({name: getattr(self, name) for name in self.layout}, self.logits)
+        return self._prepare_scores(
+            {name: getattr(self, name) for name in self.layout}, self.logits, row_offsets=self.row_offsets
+        )
 
     def _validate_runtime_inputs(self, logits, *, candidates, slots, generations, live_rows, token_limits,
                                  sample_indices, cur_width=None, col_offset=0):
@@ -830,6 +835,9 @@ class PreparedSpeculativeDistributions:
         live_rows = self.live_rows if live_rows is None else live_rows
         token_limits = self.token_limits if token_limits is None else token_limits
         sample_indices = self.sample_indices if sample_indices is None else sample_indices
+        row_offsets = self.row_offsets if row_offsets is None else row_offsets
+        if (row_offsets is not None) != self._has_row_offsets:
+            raise ValueError("distribution row_offsets must match the prepared contract")
         eff_prefix_offset = self.prefix_offset + col_offset
         if _validated_packed_rows is None:
             batch, width, vocab, packed_rows = self._validate_runtime_inputs(
@@ -965,7 +973,7 @@ class PreparedSpeculativeDistributions:
 
     def __call__(self):
         scratch = {name: getattr(self, name) for name in self.layout}
-        return self.run(scratch, self.logits)
+        return self.run(scratch, self.logits, row_offsets=self.row_offsets)
 
     def release_scratch(self):
         for name in self.layout:
@@ -980,7 +988,7 @@ class PreparedSpeculativeDistributions:
         if dynamic_inputs:
             self.slots = self.generations = self.live_rows = self.token_limits = None
         self.normalization.functional()
-        self.candidates = self.sample_indices = self.rows = self.columns = None
+        self.candidates = self.sample_indices = self.rows = self.columns = self.row_offsets = None
         return self
 
     def run(self, scratch, logits, *, candidates=None, slots=None, generations=None, live_rows=None,
@@ -1445,11 +1453,9 @@ class PreparedSpeculativeStateCommit:
                         if logprobs is None else logprobs)
         self.state, self.acceptance, self.inputs, self.slots = requests, acceptance, input_ids, slots
         self.generations, self.live, self.records, self.frame, self.sequence = generations, live_rows, records, frame_index, submission_sequence
-        if grammar_delivery is False or completion is None:
-            grammar_delivery = None
-        elif grammar_delivery is None:
-            grammar_delivery = getattr(requests, "grammar_delivery", None)
-        self.grammar_delivery = grammar_delivery
+        from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
+
+        self.grammar_delivery = resolve_grammar_delivery(requests, grammar_delivery, enabled=completion is not None)
         self.rng = rng
         self.rows, self.columns = torch.arange(batch, device=device), torch.arange(width, device=device)
         self.eos_columns = torch.arange(requests.eos_token_ids.shape[1], device=device)

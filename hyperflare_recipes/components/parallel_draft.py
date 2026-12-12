@@ -384,6 +384,9 @@ class PreparedParallelDraftRound:
         self.proposal_block = None
         self.full_proposal = None
 
+    def _is_private_round(self) -> bool:
+        return getattr(self.owner, "study_width", None) is not None or self.owner.completion is None
+
     def prepare(self):
         if self.operations is not None:
             return
@@ -395,7 +398,7 @@ class PreparedParallelDraftRound:
         device = o.requests.histogram.device
         sparse_verification = self.sparse_verification
         compact_target = self.use_compact_target_logits
-        private = getattr(o, "study_width", None) is not None or o.completion is None
+        private = self._is_private_round()
         grammar_kw = {"grammar_delivery": False} if private else {}
         if self.proposal_only:
             target = None
@@ -429,6 +432,7 @@ class PreparedParallelDraftRound:
                 token_limits=o.inputs.query_lengths[:b],
                 sample_indices=self.metadata.sample_indices,
                 batch=b, width=w,
+                row_offsets=self.metadata.query_start_loc[:b],
                 workspace=None,
                 **grammar_kw,
             )
@@ -436,6 +440,7 @@ class PreparedParallelDraftRound:
             target = PreparedSpeculativeDistributions(
                 self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
                 token_limits=o.inputs.query_lengths[:b],
+                row_offsets=self.metadata.query_start_loc[:b],
                 workspace=None,
                 **grammar_kw,
             )
@@ -563,7 +568,6 @@ class PreparedParallelDraftRound:
             return
         from .speculation import PreparedSpeculativeStateCommit
 
-        private = getattr(o, "study_width", None) is not None
         commit_type = PreparedSpeculativeStateCommit if private else PreparedSpeculativeCommit
         if sparse_verification:
             from .vocabulary_logprobs import PreparedVocabularyParallelLogprobs
@@ -648,6 +652,7 @@ class PreparedParallelDraftRound:
             draft_context_lag=0,
             token_limits=o.inputs.query_lengths[:b],
             verification_width=None if private else self.reported_verification_width,
+            **grammar_kw,
         )
         commit.prepare()
         if not sparse_verification and commit.logprobs is not None:
@@ -735,11 +740,13 @@ class PreparedParallelDraftRound:
             dict(sample_indices=self.metadata.sample_indices, sample_limits=self.metadata.lengths)
             if compact_target else {}
         )
+        private = self._is_private_round()
+        grammar_kw = {"grammar_delivery": False} if private else {}
         target = PreparedVocabularySoftmax(logits, retained["probabilities"], retained["valid"], *args,
             self.drafts, **options, name=self.name + ".target", workspace=None,
             tile_masses=retained["tile_masses"], token_limits=o.inputs.query_lengths[:b],
             row_offsets=self.metadata.query_start_loc[:b],
-            grammar_delivery=False if (getattr(o, "study_width", None) is not None or o.completion is None) else None,
+            **grammar_kw,
             **index_kwargs)
         target.prepare()
         verify = PreparedVocabularyBlockVerification(self.probabilities, self.drafts, target.probabilities, *args,
@@ -761,7 +768,8 @@ class PreparedParallelDraftRound:
             o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows,
             o.completion, o.frame, o.sequence, rng=o.rng, draft_context_lag=0,
             token_limits=o.inputs.query_lengths[:b], logprobs=logprobs,
-            verification_width=self.reported_verification_width)
+            verification_width=self.reported_verification_width,
+            **grammar_kw)
         commit.prepare()
         self.operations = target, (), verify, commit
         self.decoder.release_outputs()

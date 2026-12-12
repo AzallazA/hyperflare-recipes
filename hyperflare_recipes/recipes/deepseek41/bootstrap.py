@@ -2076,7 +2076,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             tuned_bindings=repack_tuned_bindings,
             repack_flag=repack_needed,
         )
-    except Exception:
+    except BaseException:
+        grammar_delivery.close()
         tiered.close()
         raise
     finally:

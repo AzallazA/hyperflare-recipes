@@ -1155,7 +1155,7 @@ class _SpeculativeTailStage:
             live_rows=inputs.live_rows,
             token_limits=token_limits,
             sample_indices=sample_indices,
-            row_offsets=cu_i32,
+            **({"row_offsets": cu_i32} if self.grammar_delivery is not None else {}),
         )
         verify_scratch = bind_scratch(
             PreparedStochasticVerification.scratch_layout(b, ew, self.requests.vocab_size, consume_inputs=True),

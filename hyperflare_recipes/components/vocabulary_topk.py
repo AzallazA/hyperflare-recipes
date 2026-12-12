@@ -805,17 +805,16 @@ class PreparedVocabularyTopKDistributions:
         self.token_limits = token_limits
         self._has_token_limits = token_limits is not None
         self._has_3d_grammar = grammar_masks is not None
-        if grammar_delivery is False:
-            grammar_delivery = None
-        elif grammar_delivery is None:
-            grammar_delivery = getattr(requests, "grammar_delivery", None)
+        from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
+
+        grammar_delivery = resolve_grammar_delivery(requests, grammar_delivery)
         if grammar_delivery is not None and grammar_delivery.mask_words < (vocab + 31) // 32:
             raise ValueError("grammar_delivery.mask_words must cover vocabulary top-k vocabulary")
         if row_offsets is not None:
             _tensor(row_offsets, (batch,), torch.int32, device, "row_offsets")
         self.grammar_delivery = grammar_delivery
-        self.row_offsets = row_offsets
-        self._has_row_offsets = grammar_delivery is not None and row_offsets is not None
+        self.row_offsets = row_offsets if grammar_delivery is not None else None
+        self._has_row_offsets = self.row_offsets is not None
         self._grammar_wait = None
         if grammar_delivery is not None:
             from ignition.components.grammar_delivery import PreparedGrammarWait
@@ -1030,7 +1029,7 @@ class PreparedVocabularyTopKDistributions:
         limits = self.token_limits if token_limits is None else token_limits
         if (limits is not None) != self._has_token_limits:
             raise ValueError("vocabulary top-k token_limits must match the prepared contract")
-        if self._has_row_offsets and row_offsets is None:
+        if (row_offsets is not None) != self._has_row_offsets:
             raise ValueError("vocabulary top-k row_offsets must match the prepared contract")
         if logits.ndim not in (2, 3) or not logits.is_contiguous():
             raise ValueError("vocabulary top-k run() requires contiguous 2D or 3D logits")

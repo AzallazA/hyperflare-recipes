@@ -830,6 +830,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         gc.collect()
         torch.cuda.empty_cache()
     except BaseException as error:
+        grammar_delivery.close()
         try:
             deferred_pool.materialize()
         except BaseException as cleanup:
@@ -865,6 +866,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             serving_graph_names=tuple(graphs.keys()),
         )
     except BaseException:
+        grammar_delivery.close()
         tiered.close()
         raise
     finally:

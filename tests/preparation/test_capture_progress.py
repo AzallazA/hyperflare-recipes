@@ -18,7 +18,7 @@ def capture_options(monkeypatch):
     for name, value in {
         "current_stream": lambda device: stream,
         "stream": lambda stream: nullcontext(),
-        "CUDAGraph": lambda **options: object(),
+        "CUDAGraph": lambda **options: SimpleNamespace(),
         "graph": lambda *args, **options: nullcontext(),
         "synchronize": lambda device: None,
         "mem_get_info": lambda device: (1024, 2048),

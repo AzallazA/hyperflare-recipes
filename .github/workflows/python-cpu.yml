@@ -166,6 +166,7 @@ jobs:
             tests/components/test_sm103_decode_components_contracts.py \
             tests/components/test_cooperative_sm_contract.py \
             tests/components/test_functional_speculative_sampling.py \
+            tests/components/test_grammar_delivery_wiring.py \
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
             tests/components/test_paged_nvfp4_contracts.py \

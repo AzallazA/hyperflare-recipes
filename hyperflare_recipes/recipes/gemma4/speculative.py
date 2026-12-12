@@ -327,6 +327,7 @@ class PreparedRound:
             *args,
             self.drafts,
             token_limits=self.inputs.query_lengths[:b],
+            row_offsets=self.metadata.query_start_loc[:b],
         )
         proposals = (
             ()

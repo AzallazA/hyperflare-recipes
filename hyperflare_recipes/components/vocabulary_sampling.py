@@ -1014,10 +1014,9 @@ class PreparedVocabularySoftmax:
         self.tile_masses, self.has_masses = tile_masses, tile_masses is not None
         self.limits, self.has_token_limits = token_limits, token_limits is not None
         self.confidence, self.has_confidence = confidence, confidence is not None
-        if sample or grammar_delivery is False:
-            grammar_delivery = None
-        elif grammar_delivery is None:
-            grammar_delivery = getattr(requests, "grammar_delivery", None)
+        from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
+
+        grammar_delivery = resolve_grammar_delivery(requests, grammar_delivery, enabled=not sample)
         if grammar_delivery is not None and grammar_delivery.mask_words < (requests.vocab_size + 31) // 32:
             raise ValueError("grammar_delivery.mask_words must cover vocabulary softmax vocabulary")
         if row_offsets is not None:
@@ -1349,7 +1348,7 @@ class PreparedVocabularySoftmax:
             raise ValueError("vocabulary distribution requires caller-owned confidence when prepared with confidence")
         if (sample_indices is not None) != self.has_indices or (sample_limits is not None) != self.has_indices:
             raise ValueError("vocabulary distribution sample indices must match the prepared compact contract")
-        if self.has_row_offsets and row_offsets is None:
+        if (row_offsets is not None) != self.has_row_offsets:
             raise ValueError("vocabulary distribution row_offsets must match the prepared contract")
         if step_gates is not None and not self.step_gated:
             raise ValueError("proposal step gates require a step-gated proposal distribution")

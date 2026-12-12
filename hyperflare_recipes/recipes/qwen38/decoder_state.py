@@ -489,12 +489,9 @@ class PreparedResume:
             self.projection = PreparedVocabularyProjection(sample_hidden, lm_head_weight, local_logits, logits,
                 runtime=vocabulary_runtime, session=session, coordinator=coordinator, name=name,
                 activation_mode="auto", workspace=workspace)
-        if grammar_delivery is False:
-            resolved_gd = None
-        elif grammar_delivery is None:
-            resolved_gd = getattr(requests, "grammar_delivery", None)
-        else:
-            resolved_gd = grammar_delivery
+        from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
+
+        resolved_gd = resolve_grammar_delivery(requests, grammar_delivery)
         self.grammar_delivery = resolved_gd
         self._grammar_inputs = inputs
         self._grammar_requests = requests
@@ -523,6 +520,12 @@ class PreparedResume:
 
     def __call__(self):
         from ignition.preparation.triton import launch_triton
+        shape, stride, dtype = self.hidden_layout
+        hidden = torch.empty_strided(shape, stride, dtype=dtype, device=self.sampler.state.generation.device)
+        args = list(self._gather.args)
+        args[1] = hidden
+        launch_triton(self._gather.kernel, self._gather.compiled, tuple(args), self._gather.grid,
+                      **self._gather.options)
         if self.grammar_delivery is not None:
             from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
 
@@ -536,10 +539,4 @@ class PreparedResume:
                 self._grammar_sequence,
                 grammar_delivery=self.grammar_delivery,
             )
-        shape, stride, dtype = self.hidden_layout
-        hidden = torch.empty_strided(shape, stride, dtype=dtype, device=self.sampler.state.generation.device)
-        args = list(self._gather.args)
-        args[1] = hidden
-        launch_triton(self._gather.kernel, self._gather.compiled, tuple(args), self._gather.grid,
-                      **self._gather.options)
         self.sampler.run(self.projection(hidden))

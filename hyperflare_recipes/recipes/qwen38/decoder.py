@@ -579,14 +579,12 @@ class PreparedDecoder:
 
         if not sample and (state.mode != "prefill" or verification or scoring is not None):
             raise ValueError("non-sampling decoders require unverified, unscored prefill state")
+        from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
+
         self.sample = bool(sample)
-        if not self.sample or verification or grammar_delivery is False:
-            resolved_gd = None
-        elif grammar_delivery is None:
-            resolved_gd = getattr(state.requests, "grammar_delivery", None)
-        else:
-            resolved_gd = grammar_delivery
-        self.grammar_delivery = resolved_gd
+        self.grammar_delivery = resolve_grammar_delivery(
+            getattr(state, "requests", None), grammar_delivery, enabled=self.sample and not verification
+        )
         self._submission_sequence = submission_sequence
 
         if verification and scratch.sample_hidden.shape == scratch.hidden.shape:

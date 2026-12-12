@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 
 import torch
 
@@ -32,7 +32,7 @@ class RequestAdmission(SamplingAdmission):
 
 @dataclass
 class DeviceRequestState(SamplingState):
-    ple_history: torch.Tensor
+    ple_history: torch.Tensor = field(kw_only=True)
 
     @classmethod
     def allocate(cls, device, *, vocab_size: int = VOCAB_SIZE,

@@ -263,14 +263,9 @@ class PreparedSpeculativeRound:
         self.base_offset = torch.zeros(batch, dtype=torch.int64, device=device)
         self.sampled = torch.zeros(batch, dtype=torch.int64, device=device)
         self.name = name
-        owner_gd = getattr(owner, "grammar_delivery", None)
-        if owner_gd is False:
-            resolved_gd = None
-        elif owner_gd is None:
-            resolved_gd = getattr(owner.requests, "grammar_delivery", None)
-        else:
-            resolved_gd = owner_gd
-        self.grammar_delivery = resolved_gd
+        from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
+
+        self.grammar_delivery = resolve_grammar_delivery(owner.requests, getattr(owner, "grammar_delivery", None))
         self.operations = None
 
     def prepare(self):
@@ -290,7 +285,9 @@ class PreparedSpeculativeRound:
         gd_arg = self.grammar_delivery if self.grammar_delivery is not None else False
         target = PreparedSpeculativeDistributions(logits_example,
             o.requests, slots, epochs, o.inputs.live_rows, self.drafts, token_limits=self.token_limits,
-            **compact_kwargs, grammar_delivery=gd_arg)
+            **compact_kwargs,
+            row_offsets=self.state.gdn.query_start_loc[:b],
+            grammar_delivery=gd_arg)
         proposals = tuple(PreparedDraftDistribution(self.draft.scratch.logits.view(b, 1, -1),
             o.requests, slots, epochs, o.inputs.live_rows, self.drafts, prefix_offset=index,
             seed=self.seed, offset=self.offset, sampled=self.sampled) for index in range(ew - 1))
@@ -446,7 +443,8 @@ class PreparedSpeculativeRound:
         sample_indices = raw_idx.reshape(-1) if self.use_compact_logits else None
         target_probs = target.run(target_scratch, target_logits, candidates=drafts, slots=slots,
             generations=inputs.row_generations[:b], live_rows=inputs.live_rows,
-            token_limits=token_limits, sample_indices=sample_indices, row_offsets=cu_i32)
+            token_limits=token_limits, sample_indices=sample_indices,
+            **({"row_offsets": cu_i32} if gd is not None else {}))
         verify_scratch = bind_scratch(
             PreparedStochasticVerification.scratch_layout(b, ew, o.requests.vocab_size, consume_inputs=True),
             device=slots.device)

@@ -276,6 +276,7 @@ class PreparedRound:
         args = (o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows)
         target = PreparedSpeculativeDistributions(self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
                                                  token_limits=o.inputs.query_lengths[:b],
+                                                 row_offsets=self.metadata.recurrent.query_start_loc[:b],
                                                  workspace=self.sampling_scratch["target"])
         proposals = tuple(PreparedDraftDistribution(self.draft_logits.view(b, 1, -1), *args,
             self.drafts, prefix_offset=i, seed=self.seed, offset=self.offset, sampled=self.sampled,

@@ -36,7 +36,8 @@ def test_support_forward_is_neither_compiled_nor_captured(monkeypatch):
 
     monkeypatch.setattr(capture.torch.cuda, "stream", lambda stream: nullcontext())
     monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda device: None)
-    monkeypatch.setattr(capture.torch.cuda, "CUDAGraph", lambda: "graph")
+    captured_graph = SimpleNamespace(name="graph")
+    monkeypatch.setattr(capture.torch.cuda, "CUDAGraph", lambda: captured_graph)
     monkeypatch.setattr(capture.torch.cuda, "graph", lambda *args, **kwargs: nullcontext())
     graphs, compiled = capture.capture_forwards(
         {"speculative": selected, "support": support},
@@ -44,7 +45,7 @@ def test_support_forward_is_neither_compiled_nor_captured(monkeypatch):
         session=SimpleNamespace(namespace=SimpleNamespace(to_dict=lambda: {}), capture=nullcontext),
         device="cuda:0", stream=stream, pool=None, compile_kinds=("speculative", "prefill"),
         capture_names=("speculative",))
-    assert graphs == {"speculative": "graph"}
+    assert graphs == {"speculative": captured_graph}
     assert compiled == {"speculative": selected}
     assert calls == ["speculative"]
 
@@ -75,7 +76,7 @@ def test_trial_inputs_are_restored_before_warmup_and_outside_graph_capture(monke
 
     monkeypatch.setattr(capture.torch.cuda, "stream", lambda stream: nullcontext())
     monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda device: None)
-    monkeypatch.setattr(capture.torch.cuda, "CUDAGraph", lambda: "graph")
+    monkeypatch.setattr(capture.torch.cuda, "CUDAGraph", lambda: SimpleNamespace())
     monkeypatch.setattr(capture.torch.cuda, "graph", graph_scope)
     capture.capture_forwards(dict.fromkeys(("trial", "other"), forward),
         {name: SimpleNamespace(kind="speculative") for name in ("trial", "other")},
