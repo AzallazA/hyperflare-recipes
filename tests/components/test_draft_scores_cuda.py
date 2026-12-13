@@ -183,7 +183,11 @@ def test_draft_policy_branches_preserve_scores_draws_and_native_replay(batch, vo
                 operation.probabilities.fill_(float("nan"))
                 operation.block_max.fill_(float("nan"))
                 operation.sampled.fill_(-1)
-            before = {name: getattr(state, name).clone() for name in state.__dataclass_fields__}
+            before = {
+                name: getattr(state, name).clone()
+                for name in state.__dataclass_fields__
+                if isinstance(getattr(state, name), torch.Tensor)
+            }
             seed_before, offset_before = seed.clone(), offset.clone()
             torch.cuda.synchronize()
             allocations = torch.cuda.memory_stats()["allocation.all.allocated"]

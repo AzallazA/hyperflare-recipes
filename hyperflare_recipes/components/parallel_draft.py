@@ -659,6 +659,12 @@ class PreparedParallelDraftRound:
             commit.logprobs.release_logits()
         self.decoder.release_outputs()
         self.operations = target, proposals, verify, commit
+        self.compilation_variant = (
+            "grammar"
+            if (target is not None and getattr(target, "grammar_delivery", None) is not None)
+            or getattr(commit, "grammar_delivery", None) is not None
+            else "shared"
+        )
         self._release_examples()
 
     def _release_examples(self):
@@ -772,6 +778,12 @@ class PreparedParallelDraftRound:
             **grammar_kw)
         commit.prepare()
         self.operations = target, (), verify, commit
+        self.compilation_variant = (
+            "grammar"
+            if (target is not None and getattr(target, "grammar_delivery", None) is not None)
+            or getattr(commit, "grammar_delivery", None) is not None
+            else "shared"
+        )
         self.decoder.release_outputs()
         self._release_examples()
 
@@ -1290,7 +1302,7 @@ class PreparedParallelDraftRound:
             sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets,
             steering_scales=getattr(o.inputs, "steering_scales", None))
         gd = getattr(target, "grammar_delivery", None)
-        row_offsets = metadata.query_start_loc[:b]
+        row_offsets = metadata.query_start_loc[:b] if gd is not None else None
         if gd is not None:
             from ignition.components.grammar_delivery import publish_grammar_proposals
 

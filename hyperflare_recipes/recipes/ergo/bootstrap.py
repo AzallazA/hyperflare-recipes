@@ -256,7 +256,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion_width = max((w for _, w, _ in config.speculative_round_shapes), default=1)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + completion_width), device=device)
-        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
 
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage

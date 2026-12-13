@@ -76,7 +76,9 @@ class PreparedGeneration:
                 workspace=workspace,
             )
         self.compilation_variant = (
-            "sample" if self.sample else ("record_context" if self.context is not None else "record")
+            ("sample.g" if getattr(self.completion, "grammar_delivery", None) is not None else "sample")
+            if self.sample
+            else ("record_context" if self.context is not None else "record")
         )
         decoder.release_outputs()
         self.validation.functional(session=session)

@@ -220,7 +220,10 @@ def _score_tiles(
             other=-1,
         ).to(tl.int64)
         if row_mask_idx >= 0:
-            allowed = tl.load(CompactMasks + row_mask_idx * async_mask_stride + global_id // 32, present, other=0)
+            allowed = tl.load(
+                CompactMasks + row_mask_idx * async_mask_stride + global_id // 32,
+                present & (row_mask_idx < MAX_PACKED_ROWS), other=0,
+            )
             present &= ((allowed >> (global_id % 32)) & 1) != 0
         elif tl.load(GrammarEnabled + slot) != 0:
             allowed = tl.load(Grammar + slot * mask_stride + global_id // 32, present, other=0)

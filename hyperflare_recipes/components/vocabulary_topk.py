@@ -316,7 +316,7 @@ def _topk_target_stage1(
             if HAS_ASYNC_GRAMMAR and use_async_mask:
                 word = tl.load(
                     CompactMasks + row_mask_idx * ASYNC_MASK_WORDS + gid // 32,
-                    mask=inside, other=0,
+                    mask=inside & (row_mask_idx < MAX_PACKED_ROWS), other=0,
                 )
             elif HAS_3D_GRAMMAR:
                 word = tl.load(

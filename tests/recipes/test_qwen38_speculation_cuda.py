@@ -92,7 +92,11 @@ def tensors(batch, width):
 
 
 def snapshot(state):
-    saved = {name: getattr(state, name).clone() for name in state.__dataclass_fields__}
+    saved = {
+        name: getattr(state, name).clone()
+        for name in state.__dataclass_fields__
+        if isinstance(getattr(state, name), torch.Tensor)
+    }
     def restore():
         for name, value in saved.items():
             getattr(state, name).copy_(value)
@@ -520,7 +524,11 @@ def test_compiled_survival_feedback_censors_logical_tails_and_preserves_sampling
             before = snapshot(state)
             replay()
             actual_records = records.clone()
-            actual_state = {name: getattr(state, name).clone() for name in state.__dataclass_fields__}
+            actual_state = {
+                name: getattr(state, name).clone()
+                for name in state.__dataclass_fields__
+                if isinstance(getattr(state, name), torch.Tensor)
+            }
             actual_rng = rng.target_offset.clone()
             feedback = outputs.speculative_survival[0].clone()
             for row, slot in enumerate(slots.tolist()):

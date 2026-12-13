@@ -105,7 +105,19 @@ independently without a shared model framework:
   [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md))
   and shared `MIXED` prompt/decode batching. `steering.py` implements
   per-request subspace steering sidecars driven by
-  `core_parameters.steering_scale` in `[0, 1]`.
+  `core_parameters.steering_scale` in `[0, 1]`. `grammar_delivery.py`
+  (`attach_recipe_grammar_delivery`, `resolve_grammar_delivery`,
+  `grammar_delivery_enabled`, `grammar_delivery_readiness_enabled`) sizes
+  `max_packed_rows` across recipe speculative shape catalogs and attaches
+  asynchronous in-graph grammar delivery onto `DeviceRequestState`; single-rank
+  recipes that already allocate a `ReadinessTimings` table (such as `qwen38`
+  PLE and `deepseek41` Engram) reserve a disjoint `readiness_interval` for
+  grammar readiness, while multi-rank Engram recipes omit the extra interval so
+  all ranks share one `readiness_timestamps` schema. On multi-rank exports
+  (`shard.world_size > 1`), pass `shard=shard` (and `sharded_vocabulary=True`
+  when verification scores per-rank vocabulary shards) so only rank 0 declares
+  `Execution.grammar_delivery` for replicated sampling while multi-rank
+  sharded-vocabulary paths stay on synchronous delivery.
 - **Mixed rank catalogs during TP tuning:** When ranks hold unequal local
   catalogs on identical devices with matching scratch limits,
   `RecordedPreparationSession._mixed_tuning_batches` exchanges dependency-closed

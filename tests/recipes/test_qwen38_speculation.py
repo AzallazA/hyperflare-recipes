@@ -115,7 +115,11 @@ def test_clip_inside_drafts_keeps_final_draft_pending(eos, budget):
     assert state.ple_history[2].tolist() == [3, 4]
     assert state.status[2] == FINISHED
     assert records[1, 2, 10] == 2
-    frozen = {name: getattr(state, name).clone() for name in state.__dataclass_fields__}
+    frozen = {
+        name: getattr(state, name).clone()
+        for name in state.__dataclass_fields__
+        if isinstance(getattr(state, name), torch.Tensor)
+    }
     commit()
     for name, expected in frozen.items():
         assert torch.equal(getattr(state, name), expected), name

@@ -89,6 +89,18 @@ def test_recipe_max_packed_rows_real_deepseek41_and_minimax_m3_configs():
     assert expected_ds > ds_cfg.request_capacity
     assert recipe_max_packed_rows(ds_cfg.request_capacity, ds_cfg) == expected_ds
 
+    # SM120 DeepSeek4.1 configs have packed_speculative_depths=False and may use smaller graph budgets
+    # (e.g. 16); recipe_max_packed_rows must not touch packed_speculative_depth_shapes when disabled.
+    class _DisabledDepthConfig:
+        packed_speculative_depths = False
+        packed_speculative_shapes = ((4, 32),)
+
+        @property
+        def packed_speculative_depth_shapes(self):
+            raise AssertionError("packed_speculative_depth_shapes must not be read when disabled")
+
+    assert recipe_max_packed_rows(4, _DisabledDepthConfig()) == 32
+
     from ignition.components.capacity import request_capacity
 
     mm_cfg = MiniMaxM3Config()
@@ -135,6 +147,84 @@ def test_attach_recipe_grammar_delivery_forwards_sizing_and_readiness_interval(m
         "timings": timings,
         "readiness_interval": 2,
     }
+
+
+def test_attach_recipe_grammar_delivery_multi_rank_topology(monkeypatch):
+    calls: list[dict[str, object]] = []
+    sentinel = object()
+
+    def fake_attach(requests, **kwargs):
+        calls.append(kwargs)
+        return sentinel
+
+    monkeypatch.setattr(grammar_delivery_mod.GrammarDeliveryState, "attach", staticmethod(fake_attach))
+    requests = SimpleNamespace(capacity=4)
+    completion = SimpleNamespace(token_capacity=6)
+    cfg = SimpleNamespace(speculative_shapes=((4, 2),))
+
+    # Peer ranks and multi-rank sharded-vocabulary configs return None without attaching.
+    assert (
+        attach_recipe_grammar_delivery(
+            requests, cfg, completion, shard=SimpleNamespace(rank=1, world_size=2)
+        )
+        is None
+    )
+    assert (
+        attach_recipe_grammar_delivery(
+            requests,
+            cfg,
+            completion,
+            shard=SimpleNamespace(rank=0, world_size=2),
+            sharded_vocabulary=True,
+        )
+        is None
+    )
+    assert not calls
+
+    # Rank 0 replicated multi-rank and single-rank sharded-vocabulary attach normally.
+    assert (
+        attach_recipe_grammar_delivery(
+            requests, cfg, completion, shard=SimpleNamespace(rank=0, world_size=2)
+        )
+        is sentinel
+    )
+    assert (
+        attach_recipe_grammar_delivery(
+            requests,
+            cfg,
+            completion,
+            shard=SimpleNamespace(rank=0, world_size=1),
+            sharded_vocabulary=True,
+        )
+        is sentinel
+    )
+    assert len(calls) == 2
+
+
+def test_grammar_delivery_readiness_enabled_rules():
+    from hyperflare_recipes.components.grammar_delivery import (
+        grammar_delivery_enabled,
+        grammar_delivery_readiness_enabled,
+    )
+
+    tp1 = SimpleNamespace(rank=0, world_size=1)
+    tp2_r0 = SimpleNamespace(rank=0, world_size=2)
+    tp2_r1 = SimpleNamespace(rank=1, world_size=2)
+
+    assert grammar_delivery_enabled(shard=tp1, sharded_vocabulary=False) is True
+    assert grammar_delivery_enabled(shard=tp1, sharded_vocabulary=True) is True
+    assert grammar_delivery_enabled(shard=tp2_r0, sharded_vocabulary=False) is True
+    assert grammar_delivery_enabled(shard=tp2_r0, sharded_vocabulary=True) is False
+    assert grammar_delivery_enabled(shard=tp2_r1, sharded_vocabulary=False) is False
+
+    # Single-rank Engram reserves an extra readiness interval; multi-rank Engram omits it
+    # so rank 0 and peer ranks keep identical readiness_timestamps layouts.
+    assert grammar_delivery_readiness_enabled(shard=tp1, has_engram=True) is True
+    assert grammar_delivery_readiness_enabled(shard=tp2_r0, has_engram=True) is False
+    assert grammar_delivery_readiness_enabled(shard=tp2_r1, has_engram=True) is False
+    assert grammar_delivery_readiness_enabled(shard=tp2_r0, sharded_vocabulary=True, has_engram=True) is False
+    assert grammar_delivery_readiness_enabled(shard=tp2_r0, has_engram=False) is True
+    assert grammar_delivery_readiness_enabled(shard=tp2_r1, has_engram=False) is False
 
 
 def test_non_default_readiness_interval_wait_bounds():
@@ -370,6 +460,47 @@ def test_cuda_vocabulary_topk_and_softmax_async_grammar_masks():
         assert spec_probs[0, 1].argmax().item() == 67 and spec_probs[0, 1, 0].item() == 0.0
         assert spec_probs[0, 2].argmax().item() == 100 and spec_probs[0, 2, 0].item() == 0.0
         assert spec_probs[1, 0].argmax().item() == 42
+
+        # 0b. PreparedSpeculativeDistributions compact 2D [tokens, vocab] logits with sample_indices + row_offsets.
+        compact_logits = logits.reshape(batch * width, vocab).contiguous()
+        sample_indices = torch.arange(batch * width, dtype=torch.int64, device=device)
+        spec_compact = PreparedSpeculativeDistributions(
+            compact_logits,
+            requests,
+            slots,
+            generations,
+            live_rows,
+            drafts,
+            token_limits=limits,
+            sample_indices=sample_indices,
+            batch=batch,
+            width=width,
+            row_offsets=row_offsets,
+        )
+        assert spec_compact.grammar_delivery is gd
+        assert spec_compact._has_row_offsets
+        assert spec_compact._has_sample_indices
+        spec_compact.prepare()
+        spec_compact.functional()
+        compact_scratch = {
+            name: torch.empty(shape, dtype=dtype, device=device)
+            for name, (shape, dtype) in spec_compact.layout.items()
+        }
+        with track_capture_grammar_delivery() as trace_compact:
+            compact_probs = spec_compact.run(
+                compact_scratch,
+                compact_logits,
+                candidates=drafts,
+                token_limits=limits,
+                sample_indices=sample_indices,
+                row_offsets=row_offsets,
+            )
+        assert gd.ready.cuda_event in trace_compact.freeze().waited_events
+        assert compact_scratch["valid"].all().item()
+        assert compact_probs[0, 0].argmax().item() == 5 and compact_probs[0, 0, 0].item() == 0.0
+        assert compact_probs[0, 1].argmax().item() == 67 and compact_probs[0, 1, 0].item() == 0.0
+        assert compact_probs[0, 2].argmax().item() == 100 and compact_probs[0, 2, 0].item() == 0.0
+        assert compact_probs[1, 0].argmax().item() == 42
 
         # 1. PreparedVocabularyTopKDistributions auto-inherits requests.grammar_delivery and waits on grammar_ready.
         topk = PreparedVocabularyTopKDistributions(

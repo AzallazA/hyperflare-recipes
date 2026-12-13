@@ -569,8 +569,8 @@ class _SpeculativeBeginStage:
         self.draft_metadata = spec_round.draft_metadata
         self.state = spec_round.state
         self.record_layout = spec_round.decoder.record_layout
-        self.grammar_delivery = spec_round.grammar_delivery
-        self.sequence = o.sequence
+        self.grammar_delivery = getattr(spec_round, "grammar_delivery", None)
+        self.sequence = getattr(o, "sequence", None)
 
     def __call__(self):
         b, ew = self.batch, self.effective_width
@@ -1050,8 +1050,8 @@ class _SpeculativeTailStage:
         self.enter_kind = enter_kind
         self.incoming_pred = incoming_pred
         self.has_gdn_records = has_gdn_records
-        self.grammar_delivery = spec_round.grammar_delivery
-        self.sequence = o.sequence
+        self.grammar_delivery = getattr(spec_round, "grammar_delivery", None)
+        self.sequence = getattr(o, "sequence", None)
         self._carry_len = 3 if enter_kind == "mix" else (2 if enter_kind == "norm" else 1)
         self._raw_field_count = len(DRAFT_RAW_FIELDS)
 
@@ -1452,19 +1452,21 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
         ("tail_meta", len(tail_meta_specs)),
     )
     has_grammar = getattr(decoder, "grammar_delivery", None) is not None
-    begin_sig = (state.mode, tokens, rows, pages, has_inj, has_abs, has_score, has_grammar)
+    begin_variant = "shared.g" if has_grammar else "shared"
+    tail_variant = f"{variant}.g" if has_grammar and not variant.endswith(".g") else variant
+    begin_sig = (state.mode, tokens, rows, pages, decoder.sample, has_inj, has_abs, has_score)
     begin_stage = CompiledStage(
-        key=f"qwen38.begin.{state.mode}.t{tokens}.r{rows}" + (".g" if has_grammar else ""),
+        key=f"qwen38.begin.{state.mode}.t{tokens}.r{rows}",
         forward=_DecoderBeginStage(
             state,
             decoder.embedding_injection,
             pre_begin=pre_begin,
             absorption_owner=None if absorption is None else absorption.owner,
-            grammar_delivery=decoder.grammar_delivery,
-            submission_sequence=decoder._submission_sequence,
+            grammar_delivery=getattr(decoder, "grammar_delivery", None),
+            submission_sequence=getattr(decoder, "_submission_sequence", None),
         ),
         example_args=None,
-        variant="shared",
+        variant=begin_variant,
         namespace_exclude=TIERED_MOE_NAMESPACE_KEYS,
         signature=begin_sig,
         writes=begin_writes,
@@ -1504,7 +1506,6 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
         decoder._single_row_final_mixer,
         decoder.scoring is not None,
         has_abs,
-        has_grammar,
         prev_kind,
         prev_pred,
         _moe_structural_tag(last_layer[3], decoder._tiered_moe),
@@ -1519,7 +1520,7 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
             keep_tiered_moe=tail_depends_on_tiered,
         ),
         example_args=tail_args,
-        variant=variant,
+        variant=tail_variant,
         namespace_exclude=() if tail_depends_on_tiered else TIERED_MOE_NAMESPACE_KEYS,
         signature=tail_sig,
         reads=tail_reads,
@@ -1580,13 +1581,14 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
         ("spec_tail", len(spec_tail_specs)),
     ) + ((("gdn_records", 3),) if has_gdn_records else ())
     draft_steps = len(spec_round.operations[1])
-    has_grammar = spec_round.grammar_delivery is not None
-    begin_sig = ("spec_begin", spec_round.name, b, w, tokens, draft_steps, pages, has_gdn_records, has_grammar)
+    has_grammar = getattr(spec_round, "grammar_delivery", None) is not None
+    spec_variant = f"{variant}.g" if has_grammar and not variant.endswith(".g") else variant
+    begin_sig = ("spec_begin", spec_round.name, b, w, tokens, draft_steps, pages, has_gdn_records)
     begin_stage = CompiledStage(
-        key=f"qwen38.spec_begin.b{b}.w{w}.p{tokens}" + (".g" if has_grammar else ""),
+        key=f"qwen38.spec_begin.b{b}.w{w}.p{tokens}",
         forward=_SpeculativeBeginStage(spec_round),
         example_args=None,
-        variant=variant,
+        variant=spec_variant,
         namespace_exclude=TIERED_MOE_NAMESPACE_KEYS,
         signature=begin_sig,
         writes=begin_writes,
@@ -1632,7 +1634,6 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
         tokens,
         pages,
         has_gdn_records,
-        has_grammar,
         prev_kind,
         prev_pred,
         _moe_structural_tag(last_layer[3], decoder._tiered_moe),
@@ -1646,7 +1647,7 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
             has_gdn_records=has_gdn_records,
         ),
         example_args=tail_args,
-        variant=variant,
+        variant=spec_variant,
         signature=tail_sig,
         reads=tail_reads,
         writes=None,

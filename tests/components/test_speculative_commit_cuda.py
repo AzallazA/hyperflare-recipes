@@ -122,7 +122,7 @@ def _make_case(
 
 def _assert_cuda_matches_cpu(*, functional=False, draft_context_lag=1, **kwargs):
     st_c, sl_c, gn_c, lv_c, inp_c, acc_c, lim_c, rng_c, comp_c, fr_c, sq_c, tc, vw = _make_case(**kwargs)
-    st_g = DeviceRequestState(**{f: getattr(st_c, f).cuda().clone() for f in st_c.__dataclass_fields__})
+    st_g = DeviceRequestState(**{f: (None if getattr(st_c, f) is None else getattr(st_c, f).cuda().clone()) for f in st_c.__dataclass_fields__})
     if hasattr(st_c, "ple_history"):
         st_g.ple_history = st_c.ple_history.cuda().clone()
     sl_g = sl_c.cuda()
@@ -398,13 +398,14 @@ def _build_pooled_rank(seed, *, consumed, history, backing):
 
 
 def _snapshot_and_restore(rank):
-    saved_state = {f: getattr(rank.state, f).clone() for f in rank.state.__dataclass_fields__}
+    saved_state = {f: (None if getattr(rank.state, f) is None else getattr(rank.state, f).clone()) for f in rank.state.__dataclass_fields__}
     saved_hist = rank.state.ple_history.clone()
     saved_rng = (rank.rng.generation.clone(), rank.rng.target_offset.clone())
 
     def restore():
         for f, v in saved_state.items():
-            getattr(rank.state, f).copy_(v)
+            if v is not None:
+                getattr(rank.state, f).copy_(v)
         rank.state.ple_history.copy_(saved_hist)
         rank.rng.generation.copy_(saved_rng[0])
         rank.rng.target_offset.copy_(saved_rng[1])
@@ -545,7 +546,7 @@ def test_fused_speculative_commit_dynamic_inputs_no_survival_and_fallback():
     st_c, sl_c, gn_c, lv_c, inp_c, acc_c, lim_c, rng_c, comp_c, fr_c, sq_c, tc, vw = _make_case(
         batch=4, capacity=8, width=8, with_history=True, with_rng=True, with_records=True, with_limits=True, seed=91,
     )
-    st_g = DeviceRequestState(**{f: getattr(st_c, f).cuda().clone() for f in st_c.__dataclass_fields__})
+    st_g = DeviceRequestState(**{f: (None if getattr(st_c, f) is None else getattr(st_c, f).cuda().clone()) for f in st_c.__dataclass_fields__})
     st_g.ple_history = st_c.ple_history.cuda().clone()
     acc_g = SpeculativeAcceptance(**{f: getattr(acc_c, f).cuda().clone() for f in acc_c.__dataclass_fields__})
     rng_g = SpeculativeRngState(rng_c.generation.cuda().clone(), rng_c.target_offset.cuda().clone())
@@ -595,7 +596,7 @@ def test_fused_speculative_commit_dynamic_inputs_no_survival_and_fallback():
             with_history=True, with_rng=True, with_records=True, with_limits=False, seed=97 + width,
         )
         comp_c2 = replace(comp_c2, speculative_survival=None)
-        st_g2 = DeviceRequestState(**{f: getattr(st_c2, f).cuda().clone() for f in st_c2.__dataclass_fields__})
+        st_g2 = DeviceRequestState(**{f: (None if getattr(st_c2, f) is None else getattr(st_c2, f).cuda().clone()) for f in st_c2.__dataclass_fields__})
         st_g2.ple_history = st_c2.ple_history.cuda().clone()
         acc_g2 = SpeculativeAcceptance(**{f: getattr(acc_c2, f).cuda().clone() for f in acc_c2.__dataclass_fields__})
         rng_g2 = SpeculativeRngState(rng_c2.generation.cuda().clone(), rng_c2.target_offset.cuda().clone())
@@ -630,7 +631,7 @@ def test_fused_speculative_commit_dynamic_inputs_no_survival_and_fallback():
         batch=64, capacity=64, width=32, token_capacity=32,
         with_history=True, with_rng=True, with_records=True, with_limits=True, seed=103,
     )
-    st_fg = DeviceRequestState(**{f: getattr(st_f, f).cuda().clone() for f in st_f.__dataclass_fields__})
+    st_fg = DeviceRequestState(**{f: (None if getattr(st_f, f) is None else getattr(st_f, f).cuda().clone()) for f in st_f.__dataclass_fields__})
     st_fg.ple_history = st_f.ple_history.cuda().clone()
     acc_fg = SpeculativeAcceptance(**{f: getattr(acc_f, f).cuda().clone() for f in acc_f.__dataclass_fields__})
     rng_fg = SpeculativeRngState(rng_f.generation.cuda().clone(), rng_f.target_offset.cuda().clone())
@@ -703,12 +704,13 @@ def test_compact_logprobs_gather_compile_forward_and_cuda_graph_replay():
         )
         commit.prepare()
         commit.functional()
-        saved_state = {f: getattr(st, f).clone() for f in st.__dataclass_fields__}
+        saved_state = {f: (None if getattr(st, f) is None else getattr(st, f).clone()) for f in st.__dataclass_fields__}
         saved_rng = (rng.generation.clone(), rng.target_offset.clone())
 
         def restore(*, sentinel: int = -999):
             for f, v in saved_state.items():
-                getattr(st, f).copy_(v)
+                if v is not None:
+                    getattr(st, f).copy_(v)
             rng.generation.copy_(saved_rng[0])
             rng.target_offset.copy_(saved_rng[1])
             comp.records.zero_()

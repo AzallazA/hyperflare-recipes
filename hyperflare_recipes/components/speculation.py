@@ -777,12 +777,14 @@ class PreparedSpeculativeDistributions:
         )
 
     def _validate_runtime_inputs(self, logits, *, candidates, slots, generations, live_rows, token_limits,
-                                 sample_indices, cur_width=None, col_offset=0):
+                                 sample_indices, row_offsets=None, cur_width=None, col_offset=0):
         state = self.state
         if (token_limits is not None) != self._has_token_limits:
             raise ValueError("distribution token limits must match the prepared contract")
         if (sample_indices is not None) != self._has_sample_indices:
             raise ValueError("distribution sample indices must match the prepared contract")
+        if (row_offsets is not None) != self._has_row_offsets:
+            raise ValueError("distribution row_offsets must match the prepared contract")
         expected_device = state.histogram.device
         batch = self.batch
         width = self.width if cur_width is None else cur_width
@@ -823,6 +825,8 @@ class PreparedSpeculativeDistributions:
             packed_rows = batch * width
         if token_limits is not None:
             _tensor(token_limits, (batch,), torch.int32, expected_device, "token_limits")
+        if row_offsets is not None:
+            _tensor(row_offsets, (batch,), torch.int32, expected_device, "row_offsets")
         return batch, width, vocab, packed_rows
 
     def _prepare_scores(self, scratch, logits, *, candidates=None, slots=None, generations=None,
@@ -836,8 +840,6 @@ class PreparedSpeculativeDistributions:
         token_limits = self.token_limits if token_limits is None else token_limits
         sample_indices = self.sample_indices if sample_indices is None else sample_indices
         row_offsets = self.row_offsets if row_offsets is None else row_offsets
-        if (row_offsets is not None) != self._has_row_offsets:
-            raise ValueError("distribution row_offsets must match the prepared contract")
         eff_prefix_offset = self.prefix_offset + col_offset
         if _validated_packed_rows is None:
             batch, width, vocab, packed_rows = self._validate_runtime_inputs(
@@ -848,6 +850,7 @@ class PreparedSpeculativeDistributions:
                 live_rows=live_rows,
                 token_limits=token_limits,
                 sample_indices=sample_indices,
+                row_offsets=row_offsets,
                 cur_width=cur_width,
                 col_offset=col_offset,
             )
@@ -1001,6 +1004,7 @@ class PreparedSpeculativeDistributions:
         eff_live_rows = self.live_rows if live_rows is None else live_rows
         eff_limits = self.token_limits if token_limits is None else token_limits
         eff_indices = self.sample_indices if sample_indices is None else sample_indices
+        eff_row_offsets = self.row_offsets if row_offsets is None else row_offsets
         batch, width, vocab, packed_rows = self._validate_runtime_inputs(
             logits,
             candidates=eff_candidates,
@@ -1009,6 +1013,7 @@ class PreparedSpeculativeDistributions:
             live_rows=eff_live_rows,
             token_limits=eff_limits,
             sample_indices=eff_indices,
+            row_offsets=eff_row_offsets,
         )
         if self._grammar_wait is not None:
             self._grammar_wait(logits)
@@ -1069,7 +1074,7 @@ class PreparedSpeculativeDistributions:
                 chunk_scratch, logits_c, candidates=eff_candidates, slots=eff_slots,
                 generations=eff_generations, live_rows=eff_live_rows, token_limits=eff_limits,
                 sample_indices=idx_c, col_offset=c0, total_width=width, cur_width=cur_w,
-                _validated_packed_rows=chunk_packed_rows, row_offsets=row_offsets,
+                _validated_packed_rows=chunk_packed_rows, row_offsets=eff_row_offsets,
             )
             if logits.device.type == "cuda":
                 torch.library.wrap_triton(_mask_invalid_scores)[(batch * cur_w, triton.cdiv(vocab, _SCORE_BLOCK))](

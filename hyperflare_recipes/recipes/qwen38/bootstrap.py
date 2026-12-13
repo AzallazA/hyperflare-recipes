@@ -44,7 +44,10 @@ from hyperflare_recipes.components.collectives import (
     one_shot_all_reduce_tokens,
 )
 from ignition.components.capacity import speculative_token_capacity, batch_capacities, request_capacity, serving_modes
-from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
+from hyperflare_recipes.components.grammar_delivery import (
+    attach_recipe_grammar_delivery,
+    grammar_delivery_readiness_enabled,
+)
 from ignition.components.sampling import AdmissionBuffers
 from hyperflare_recipes.recipes.qwen38.checkpoint import (
     frontend_asset_path,
@@ -993,15 +996,22 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             sequence = torch.zeros(1, dtype=torch.int64, device=device)
             table.sequence = sequence
             from ignition.components.readiness import ReadinessTimings
-            table.timings = ReadinessTimings.allocate(frame, 2)
+            grammar_readiness = grammar_delivery_readiness_enabled(
+                shard=shard,
+                sharded_vocabulary=dflash_vocabulary_top_k is not None,
+                has_engram=True,
+            )
+            table.timings = ReadinessTimings.allocate(frame, 1 + int(grammar_readiness))
             completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
             grammar_delivery = attach_recipe_grammar_delivery(
                 requests,
                 config,
                 completion,
-                timings=table.timings,
-                readiness_interval=1,
+                timings=table.timings if grammar_readiness else None,
+                readiness_interval=1 if grammar_readiness else None,
                 min_packed_rows=sample_rows,
+                shard=shard,
+                sharded_vocabulary=dflash_vocabulary_top_k is not None,
             )
             features = (
                 VisionFeatureState.allocate(

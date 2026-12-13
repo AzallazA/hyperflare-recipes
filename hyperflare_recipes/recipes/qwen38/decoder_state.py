@@ -493,6 +493,7 @@ class PreparedResume:
 
         resolved_gd = resolve_grammar_delivery(requests, grammar_delivery)
         self.grammar_delivery = resolved_gd
+        self.compilation_variant = "grammar" if resolved_gd is not None else "shared"
         self._grammar_inputs = inputs
         self._grammar_requests = requests
         self._grammar_sequence = submission_sequence

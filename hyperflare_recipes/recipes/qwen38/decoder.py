@@ -49,6 +49,7 @@ torch.utils._pytree.register_dataclass(DecoderAuxiliary)
 class PreparedDecoderForward:
     def __init__(self, decoder):
         self.decoder = decoder
+        self.compilation_variant = "grammar" if getattr(decoder, "grammar_delivery", None) is not None else "shared"
 
     def _compiled_stages_with_pre_begin(self, pre_begin=None):
         from .staged import build_decoder_stages

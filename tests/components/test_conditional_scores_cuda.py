@@ -59,7 +59,8 @@ def _exact(actual, expected):
 def _request_snapshot(state):
     return {name: getattr(state, name).view(torch.int64).clone()
             if getattr(state, name).dtype == torch.uint64 else getattr(state, name).clone()
-            for name in state.__dataclass_fields__}
+            for name in state.__dataclass_fields__
+            if isinstance(getattr(state, name), torch.Tensor)}
 
 
 def _assert_request_unchanged(state, before):

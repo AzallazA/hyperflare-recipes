@@ -150,7 +150,11 @@ def test_reference_native_resume_preserves_cache(reference_config, rows):
                 hidden = pool.last_hidden[inputs.request_state_rows[slots, 0]]
                 expected = get_logits(hidden, model.lm_head.weight, 1024).argmax(-1) if live else None
                 cache_before = [pool.backing.clone(), *(value.clone() for value in pool.pages.values())]
-                request_before = [getattr(requests, name).clone() for name in requests.__dataclass_fields__]
+                request_fields = [
+                    name for name in requests.__dataclass_fields__
+                    if isinstance(getattr(requests, name), torch.Tensor)
+                ]
+                request_before = [getattr(requests, name).clone() for name in request_fields]
                 torch.cuda.synchronize()
                 allocations = torch.cuda.memory_stats()["allocation.all.allocated"]
                 fence = worker.submit(0, [("logprob_requested", 0, bytes(16)),
@@ -166,7 +170,7 @@ def test_reference_native_resume_preserves_cache(reference_config, rows):
                     torch.testing.assert_close(actual, saved, rtol=0, atol=0)
                 inactive = torch.ones(4, dtype=torch.bool, device="cuda")
                 inactive[slots] = False
-                for name, saved in zip(requests.__dataclass_fields__, request_before, strict=True):
+                for name, saved in zip(request_fields, request_before, strict=True):
                     actual = getattr(requests, name)
                     if actual.dtype == torch.uint64:
                         actual, saved = actual.view(torch.int64), saved.view(torch.int64)

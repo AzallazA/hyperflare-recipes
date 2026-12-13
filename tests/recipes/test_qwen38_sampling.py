@@ -448,7 +448,11 @@ def test_native_admission_errors_do_not_partially_mutate_resident_slots(fault):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         admission()
-    before = {field: getattr(state, field).clone() for field in state.__dataclass_fields__}
+    before = {
+        field: getattr(state, field).clone()
+        for field in state.__dataclass_fields__
+        if isinstance(getattr(state, field), torch.Tensor)
+    }
     worker = _worker({"admission": graph}, {"records": records}, (state, admission))
     try:
         _replay(worker)

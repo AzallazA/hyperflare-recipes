@@ -293,7 +293,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         commands = StateCommands.allocate(device, capacity=slots)
         frame = persistent_zeros((1,), torch.int32, device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
-        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
         coordinator = CollectivePreparation(group)
         hidden = weights.config.text["hidden_size"]
         draft_block_size = weights.config.draft.block_size if config.dflash else 0

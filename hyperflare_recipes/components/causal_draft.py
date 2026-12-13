@@ -103,6 +103,12 @@ class PreparedCausalDraftRound:
         self.probabilities = self.valid = self.seed = self.offset = self.base_offset = self.sampled = None
         self.sampling_scratch = None
         self.operations = target, proposals, verify, commit
+        self.compilation_variant = (
+            "grammar"
+            if getattr(target, "grammar_delivery", None) is not None
+            or getattr(commit, "grammar_delivery", None) is not None
+            else "shared"
+        )
 
     def __call__(self):
         b, w = self.batch, self.width

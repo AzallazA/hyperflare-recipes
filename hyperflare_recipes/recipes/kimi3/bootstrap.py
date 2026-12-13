@@ -448,7 +448,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
-        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
         coordinator = CollectivePreparation(group)
         is_exl3 = weights.config.text.get("quantization_config", {}).get("quant_method") == "exl3"
         # Prefill activations reduce in chunks of the rows decode and verification already need a channel for: a
@@ -830,7 +830,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         gc.collect()
         torch.cuda.empty_cache()
     except BaseException as error:
-        grammar_delivery.close()
+        if grammar_delivery is not None:
+            grammar_delivery.close()
         try:
             deferred_pool.materialize()
         except BaseException as cleanup:
@@ -866,7 +867,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             serving_graph_names=tuple(graphs.keys()),
         )
     except BaseException:
-        grammar_delivery.close()
+        if grammar_delivery is not None:
+            grammar_delivery.close()
         tiered.close()
         raise
     finally:

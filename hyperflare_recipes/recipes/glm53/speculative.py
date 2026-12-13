@@ -297,6 +297,12 @@ class PreparedRound:
             o.completion, o.frame, o.sequence, logits=self.decoder.scratch.logits.view(b, w, -1), rng=o.rng, token_limits=o.inputs.query_lengths[:b])
         commit.prepare()
         self.operations = target, proposals, verify, commit
+        self.compilation_variant = (
+            "grammar"
+            if getattr(target, "grammar_delivery", None) is not None
+            or getattr(commit, "grammar_delivery", None) is not None
+            else "shared"
+        )
         target.functional(session=o.session)
         for proposal in proposals:
             proposal.functional(session=o.session)

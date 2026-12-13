@@ -429,7 +429,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         width = max((w for _, w, _ in config.speculative_round_shapes), default=1)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + width), device=device)
-        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame)
+        grammar_delivery = attach_recipe_grammar_delivery(
+            requests, config, completion, frame=frame, shard=shard,
+            sharded_vocabulary=config.drafting and config.speculative_method == "dspark",
+        )
         coordinator = CollectivePreparation(group) if group is not None else None
         runtime, vocabulary_runtime, sampling_runtime, logprob_runtime = _collective_runtimes(
             config, group, device, coordinator=coordinator, core_storage=core_storage,

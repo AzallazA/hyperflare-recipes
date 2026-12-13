@@ -383,6 +383,12 @@ class PreparedRound:
         )
         commit.prepare()
         self.operations = target, proposals, verify, commit
+        self.compilation_variant = (
+            "grammar"
+            if getattr(target, "grammar_delivery", None) is not None
+            or getattr(commit, "grammar_delivery", None) is not None
+            else "shared"
+        )
         self.validation.functional(session=self.session)
         self.validator.functional()
         for operation in (target, *proposals, verify, commit):
@@ -649,7 +655,13 @@ class PreparedMixedRound:
             coordinator=self.collectives["coordinator"],
             name=self.name + ".prompt.sampling",
         )
-        self.operations = target, proposals, verify, commit, prompt_sampler
+        self.operations = target, proposals, verify, commit
+        self.compilation_variant = (
+            "grammar"
+            if getattr(target, "grammar_delivery", None) is not None
+            or getattr(commit, "grammar_delivery", None) is not None
+            else "shared"
+        ), prompt_sampler
         self.validation.functional(session=self.session)
         self.mixed_batch.functional()
         for operation in (target, *proposals, verify, commit, prompt_sampler):

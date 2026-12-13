@@ -67,7 +67,9 @@ class PreparedGeneration:
         self.batch.functional()
         self.decoder.functional(session=session)
         self.compilation_variant = (
-            "sample" if self.sample else ("record_feedback" if decoder.full_feedback else "record")
+            ("sample.g" if getattr(self.completion, "grammar_delivery", None) is not None else "sample")
+            if self.sample
+            else ("record_feedback" if decoder.full_feedback else "record")
         )
 
     def rebind_pages(self, pages):

@@ -122,6 +122,7 @@ class PreparedPrefillAbsorption:
 
     def __init__(self, owner, decoder, name, *, residual_output=None):
         self.owner, self.decoder = owner, decoder
+        self.compilation_variant = "grammar" if getattr(decoder, "grammar_delivery", None) is not None else "shared"
         tokens, device = decoder.state.tokens, owner.pool.backing.device
         self.metadata = owner.draft_metadata(tokens, 1)
         self.mtp = owner.mtp(self.metadata, f"{name}.mtp_absorb", cache_only=True, allow_triton_gate=True)
@@ -266,6 +267,7 @@ class PreparedSpeculativeRound:
         from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
 
         self.grammar_delivery = resolve_grammar_delivery(owner.requests, getattr(owner, "grammar_delivery", None))
+        self.compilation_variant = "grammar" if self.grammar_delivery is not None else "shared"
         self.operations = None
 
     def prepare(self):

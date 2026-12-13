@@ -90,7 +90,9 @@ class PreparedResume:
         self.validation.functional(session=session)
         self.state.functional()
         self.local_logits = self.logits = None
-        self.compilation_variant = "sample"
+        self.compilation_variant = (
+            "sample.g" if getattr(self.completion, "grammar_delivery", None) is not None else "sample"
+        )
 
     def __call__(self):
         self.forward()
