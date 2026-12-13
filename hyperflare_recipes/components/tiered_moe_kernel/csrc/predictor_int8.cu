@@ -2733,8 +2733,9 @@ __global__ void issue_prefetch_kernel(
     const bool exclusive_ram = (!is_varrate_pool) && is_exclusive_ram_layer(s_vcap, s_rcap, E);
     const int64_t bypass_base = dir_meta[5];
     const int64_t bypass_cap = dir_meta[6];
-    const bool use_bypass_prefetch = (!is_varrate_pool) && (!do_nvme_to_ram) && (!ram_far_dma)
-        && (bypass_cap >= 64) && (exclusive_ram || !has_ram_tier);
+    const bool disjoint_varrate_ram = is_varrate_pool && has_ram_tier && (s_rcap < static_cast<int64_t>(E));
+    const bool use_bypass_prefetch = (!do_nvme_to_ram) && (!ram_far_dma) && (bypass_cap >= 64)
+        && ((!is_varrate_pool && (exclusive_ram || !has_ram_tier)) || disjoint_varrate_ram);
     const uint64_t total_pending = do_nvme_to_ram
         ? s_active_inflight
         : (s_active_inflight + s_ring_queued);
@@ -3396,7 +3397,8 @@ __global__ void issue_prefetch_kernel(
                                 hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
                                 s_tail, s_cached_head, dir_meta, atom_cfg,
                                 idx, rslot_p, dst, slab_bytes, PRIO_PREFETCH, epoch, false,
-                                ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds);
+                                ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds,
+                                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
                         } else {
                             if (excl_d2h_mode && cold_ri >= 0) {
                                 new_rslot = static_cast<int32_t>(s_rbase + cold_ri);
@@ -3405,7 +3407,8 @@ __global__ void issue_prefetch_kernel(
                                 hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
                                 s_tail, s_cached_head, dir_meta, atom_cfg,
                                 idx, dst, new_rslot, slab_bytes, PRIO_PREFETCH, epoch, false,
-                                vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds);
+                                vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds,
+                                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
                         }
                         if (!staged) {
                             s_stop = 1;
@@ -3573,8 +3576,14 @@ __global__ void issue_prefetch_kernel(
                 }
                 if (!busy) {
                     int32_t own = vram_owner[s];
-                    int32_t adm = (own >= 0) ? admit_score[target_layer * E + own] : 0;
-                    sc = vram_evict_score(own, vram_last_use[s], adm, s_L);
+                    // Cache-preservation invariant: speculative prefetch must never evict a
+                    // VRAM-only hot expert straight to NVMe when a disjoint non-exclusive RAM tier exists.
+                    if (has_ram_tier && !exclusive_ram && own >= 0 && ram_slot[target_layer * E + own] < 0) {
+                        sc = UINT64_MAX;
+                    } else {
+                        int32_t adm = (own >= 0) ? admit_score[target_layer * E + own] : 0;
+                        sc = vram_evict_score(own, vram_last_use[s], adm, s_L);
+                    }
                 }
             }
             s_slot_scores[i] = sc;

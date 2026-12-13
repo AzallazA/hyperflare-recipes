@@ -432,6 +432,11 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 int32_t own = vram_owner[s];
                 int32_t adm = (own >= 0) ? admit_score[layer * E + own] : 0;
                 sc = vram_evict_score(own, vram_last_use[s], adm, s_L);
+                // When a non-exclusive RAM tier is present, prefer evicting RAM-backed VRAM
+                // slots over VRAM-only slots so hot experts are not dropped straight to NVMe.
+                if (!exclusive_ram && rcap > 0 && own >= 0 && ram_slot[layer * E + own] < 0) {
+                    sc |= (1ULL << 62);
+                }
             }
         }
         s_vscore[i] = sc;
@@ -564,7 +569,13 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     do_excl_d2h_demote = true;
                 }
             } else {
-                const bool want_promote = (vr_cap > 0) && (tile_start < 0) && (
+                const int32_t vic_e = (best_vi >= 0) ? vram_owner[vr_base + best_vi] : -1;
+                const bool vic_has_ram = (vic_e < 0) || (ram_slot[layer * E + vic_e] >= 0);
+                // Cache-preservation invariant: when a disjoint non-exclusive RAM tier and bypass
+                // ring are present, never promote a miss by evicting a VRAM-only expert to NVMe;
+                // stream through bypass instead so VRAM + RAM remain 100% NVMe-free when they fit.
+                const bool can_evict_vram = (rcap == 0) || (bypass_cap == 0) || vic_has_ram;
+                const bool want_promote = (vr_cap > 0) && (tile_start < 0) && can_evict_vram && (
                     (bypass_cap == 0) || (admit_score[idx] >= ADMIT_THRESHOLD)
                 );
                 if (best_vi >= 0 && tile_start < 0 && (want_promote || best_vv == 0ULL)) {

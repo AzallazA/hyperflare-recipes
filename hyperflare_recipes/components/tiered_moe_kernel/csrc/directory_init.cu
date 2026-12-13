@@ -896,33 +896,72 @@ __global__ void tiered_moe_init_varrate_kernel(
                 if (!added) break;
             }
         } else {
-            // Disjoint small RAM extension: hold cold experts not in VRAM
+            // Disjoint small RAM extension: hold cold experts not in VRAM.
             uint64_t rem_bytes_total = (total_model_bytes > vram_used_bytes) ? (total_model_bytes - vram_used_bytes) : 0ULL;
+            int64_t rem_exp_total = total_exp - total_persist_vram_slots;
             if (rem_bytes_total > 0) {
-                for (int l = 0; l < L; ++l) {
-                    uint64_t need_l = 0;
-                    for (int e = 0; e < E; ++e) {
-                        int idx = l * E + e;
-                        if ((admit_score[idx] & 2) == 0) need_l += static_cast<uint64_t>(rate_bytes[expert_rate_all[idx]]);
-                    }
-                    uint64_t budget_l = static_cast<uint64_t>(
-                        floor((static_cast<double>(need_l) / static_cast<double>(rem_bytes_total))
-                              * static_cast<double>(host_pool_bytes)));
-                    uint64_t used_l = 0;
-                    for (int i = 0; i < E; ++i) {
-                        if (total_ram_slots >= max_ram_slots) break;
-                        int e = priority_order[l * E + i];
-                        int idx = l * E + e;
-                        if ((admit_score[idx] & 2) != 0) continue;
-                        int r = expert_rate_all[idx];
-                        uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
-                        if (used_l + sz <= budget_l && ram_used_bytes + sz <= host_pool_bytes) {
-                            used_l += sz;
-                            ram_used_bytes += sz;
+                if (host_pool_bytes >= rem_bytes_total && rem_exp_total <= max_ram_slots) {
+                    // 100% of non-VRAM cold experts fit in Host RAM: zero NVMe misses in steady state.
+                    for (int l = 0; l < L; ++l) {
+                        for (int e = 0; e < E; ++e) {
+                            int idx = l * E + e;
+                            if ((admit_score[idx] & 2) != 0) continue;
+                            int r = expert_rate_all[idx];
                             admit_score[idx] |= 1;
                             m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
                             total_ram_slots += 1;
+                            ram_used_bytes += static_cast<uint64_t>(rate_bytes[r]);
                         }
+                    }
+                } else {
+                    for (int l = 0; l < L; ++l) {
+                        uint64_t need_l = 0;
+                        for (int e = 0; e < E; ++e) {
+                            int idx = l * E + e;
+                            if ((admit_score[idx] & 2) == 0) need_l += static_cast<uint64_t>(rate_bytes[expert_rate_all[idx]]);
+                        }
+                        uint64_t budget_l = static_cast<uint64_t>(
+                            floor((static_cast<double>(need_l) / static_cast<double>(rem_bytes_total))
+                                  * static_cast<double>(host_pool_bytes)));
+                        uint64_t used_l = 0;
+                        for (int i = 0; i < E; ++i) {
+                            if (total_ram_slots >= max_ram_slots) break;
+                            int e = priority_order[l * E + i];
+                            int idx = l * E + e;
+                            if ((admit_score[idx] & 2) != 0) continue;
+                            int r = expert_rate_all[idx];
+                            uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+                            if (used_l + sz <= budget_l && ram_used_bytes + sz <= host_pool_bytes) {
+                                used_l += sz;
+                                ram_used_bytes += sz;
+                                admit_score[idx] |= 1;
+                                m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
+                                total_ram_slots += 1;
+                            }
+                        }
+                    }
+                    // Greedy slack pass so floor() rounding never leaves usable disjoint RAM idle.
+                    for (int pass = 0; pass < 4; ++pass) {
+                        bool added = false;
+                        for (int l = 0; l < L; ++l) {
+                            if (total_ram_slots >= max_ram_slots) break;
+                            for (int i = 0; i < E; ++i) {
+                                int e = priority_order[l * E + i];
+                                int idx = l * E + e;
+                                if ((admit_score[idx] & 3) != 0) continue;
+                                int r = expert_rate_all[idx];
+                                uint64_t sz = static_cast<uint64_t>(rate_bytes[r]);
+                                if (ram_used_bytes + sz <= host_pool_bytes) {
+                                    ram_used_bytes += sz;
+                                    admit_score[idx] |= 1;
+                                    m_r_ram_cap(dir_meta, L, num_rates, l, r) += 1;
+                                    total_ram_slots += 1;
+                                    added = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!added) break;
                     }
                 }
             }
