@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
+import hashlib
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -35,6 +36,17 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
+from .tp3_policy import DeepSeek41TP3Policy
+
+
+def _steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
+    """Return full SHA-256 hex digest of ``steering_sidecar`` bytes (or missing marker)."""
+    if path is None:
+        return None
+    resolved = Path(path).expanduser().resolve()
+    if resolved.is_file():
+        return hashlib.sha256(resolved.read_bytes()).hexdigest()
+    return f"missing:{resolved}"
 
 _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
 _STANDARD_HEADROOM_OVERHEAD = 8 << 30
@@ -178,6 +190,18 @@ class DeepSeek41Parameters(RecipeParameters):
              " short and prefix-warmed prompt bursts",
         status_label=lambda v: "packed prefill" if v else None,
     )
+    resident_max_concurrency: int | None = param(
+        None,
+        flag="--resident-max-concurrency",
+        metavar="N",
+        value_type=int,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        help="override --max-concurrency (and scale explicit speculative budgets) on non-offload"
+             " resident entries in a unified offload+resident export",
+        status_label=lambda v: f"resident max concurrency {v}" if v is not None else None,
+        in_dict=False,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host SM121
     # (GB10, 1 GPU/host over RoCE) uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
@@ -221,12 +245,64 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_attention must be a boolean")
         if type(self.packed_prefill) is not bool:
             raise TypeError("packed_prefill must be a boolean")
+        if self.resident_max_concurrency is not None and (
+            isinstance(self.resident_max_concurrency, bool)
+            or not isinstance(self.resident_max_concurrency, int)
+            or self.resident_max_concurrency < 1
+        ):
+            raise ValueError("resident_max_concurrency must be a positive integer")
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
             raise ValueError("vocabulary-parallel sampling requires positive learned draft depth")
         if self.vocabulary_parallel_sampling and self.draft_quantization.markov_head_quantization == "nvfp4":
             raise ValueError("vocabulary-parallel sampling requires BF16 or row-scaled FP8 Markov weights")
+
+    def resolve_policy(
+        self,
+        context: ParameterContext | None = None,
+        *,
+        world_size: int | None = None,
+        trellismx: bool | None = None,
+    ) -> DeepSeek41TP3Policy:
+        """Resolve the typed SM120 / TP=1..4 (MXFP4 & TrellisMX) memory, prefill, and decode policy."""
+        world = world_size if world_size is not None else (
+            context.world_size if context is not None and context.world_size is not None else 4
+        )
+        gpus = () if context is None else tuple(context.gpus or ())
+        is_sm103 = bool(gpus and all(gpu.capability == (10, 3) for gpu in gpus))
+        is_roce = bool(gpus and all(gpu.capability == (12, 1) for gpu in gpus))
+        is_trellismx = (
+            bool(trellismx)
+            if trellismx is not None
+            else (context is not None and _trellismx_sidecar_bytes(context.checkpoint) is not None)
+        )
+        resident_budget = min((gpu.total_bytes for gpu in gpus), default=None)
+        lcm_shards = None if context is None else getattr(context, "lcm_shards", None)
+        multi_tp = bool(lcm_shards is not None and int(lcm_shards) != int(world))
+        offload_enabled = bool(self.tiered_moe_offload.enabled)
+        shared_extents = bool(not offload_enabled and self.tiered_moe_offload.uses_shared_extents)
+        spec = self.speculation
+        return DeepSeek41TP3Policy.resolve(
+            world_size=world,
+            prefill_chunk_size=self.prefill_chunk,
+            row_shard_prefill=self.row_shard_prefill,
+            row_shard_attention=self.row_shard_attention,
+            packed_prefill=self.packed_prefill,
+            vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
+            stream_overlap=self.stream_overlap.enabled,
+            dspark=spec is not None,
+            mtp_only=bool(spec and spec.mtp_only),
+            is_dfly2=bool(spec and spec.method == "dfly2"),
+            is_sm103=is_sm103,
+            is_roce=is_roce,
+            tiered_offload=offload_enabled,
+            shared_extents=shared_extents,
+            multi_tp=multi_tp,
+            trellismx=is_trellismx,
+            speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
+            resident_budget_bytes=resident_budget,
+        )
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
@@ -356,25 +432,67 @@ class DeepSeek41Parameters(RecipeParameters):
                     ),
                 )
             return None
-        if not self.row_shard_prefill:
+        if not self.row_shard_prefill and self.resident_max_concurrency is None:
             return entries
         adjusted = []
         for entry in entries:
-            if entry.parameters.tiered_moe_offload.enabled:
-                child_params = replace(
-                    entry.parameters,
-                    row_shard_prefill=False,
-                    row_shard_attention=False,
-                )
-                strip_flags = tuple(dict.fromkeys((
-                    *entry.strip_flags,
-                    "--row-shard-prefill",
-                    "--row-shard-attention",
-                )))
-                adjusted.append(replace(entry, parameters=child_params, strip_flags=strip_flags))
-            else:
-                adjusted.append(entry)
+            child_params = entry.parameters
+            strip_flags = list(entry.strip_flags)
+            extra_args = list(entry.extra_args)
+            if self.resident_max_concurrency is not None:
+                strip_flags.append("--resident-max-concurrency")
+                child_params = replace(child_params, resident_max_concurrency=None)
+            if child_params.tiered_moe_offload.enabled:
+                if self.row_shard_prefill:
+                    child_params = replace(
+                        child_params,
+                        row_shard_prefill=False,
+                        row_shard_attention=False,
+                    )
+                    strip_flags.extend(("--row-shard-prefill", "--row-shard-attention"))
+            elif self.resident_max_concurrency is not None:
+                target_mc = int(self.resident_max_concurrency)
+                base_mc = int(child_params.max_concurrency)
+                spec = child_params.speculation
+                if spec is not None and base_mc > 0 and target_mc != base_mc:
+                    new_cap = (
+                        max(spec.draft_tokens + 1, (spec.token_capacity * target_mc + base_mc - 1) // base_mc)
+                        if spec.token_capacity is not None
+                        else None
+                    )
+                    new_budget = (
+                        max(1, (spec.graph_budget * target_mc + base_mc - 1) // base_mc)
+                        if spec.graph_budget is not None
+                        else None
+                    )
+                    spec = replace(spec, token_capacity=new_cap, graph_budget=new_budget)
+                child_params = replace(child_params, max_concurrency=target_mc, speculation=spec)
+                strip_flags.extend((
+                    "--max-concurrency",
+                    "--speculative-token-capacity",
+                    "--speculative-graph-budget",
+                ))
+                extra_args.extend(("--max-concurrency", str(target_mc)))
+                if spec is not None and spec.token_capacity is not None:
+                    extra_args.extend(("--speculative-token-capacity", str(spec.token_capacity)))
+                if spec is not None and spec.graph_budget is not None:
+                    extra_args.extend(("--speculative-graph-budget", str(spec.graph_budget)))
+            adjusted.append(replace(
+                entry,
+                parameters=child_params,
+                strip_flags=tuple(dict.fromkeys(strip_flags)),
+                extra_args=tuple(extra_args),
+            ))
         return tuple(adjusted)
+
+    def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
+        costs = super().adjust_rank_costs(costs, context)
+        if context.world_size is None:
+            return costs
+        policy = self.resolve_policy(context)
+        if policy.memory.graph_overhead_bytes is not None:
+            return replace(costs, graph_bytes=min(costs.graph_bytes, policy.memory.graph_overhead_bytes))
+        return costs
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
@@ -385,6 +503,18 @@ class DeepSeek41Parameters(RecipeParameters):
         ):
             # TP=2 resident 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning; _TUNING_GROWTH_BYTES
             # (1 GiB) already reserves physical headroom while plan.reserve_bytes still adds on top.
+            return 0
+        if (
+            not self.tiered_moe_offload.enabled
+            and not self.tiered_moe_offload.uses_shared_extents
+            and context.world_size == 3
+            and self.expert_scale_compression.encoding == "csf"
+            and _trellismx_sidecar_bytes(context.checkpoint) is None
+            and self.resolve_policy(context).memory.tight_vram_export
+        ):
+            # TP=3 all-resident (HOT=384) CSF MXFP4 on 96 GiB SM120 GPUs reserves physical
+            # headroom via tight tuning growth + VMM scratch splitting; drop base planning
+            # headroom so large chunks (up to PREFILL=18432) preserve >= 2.1M KV tokens.
             return 0
         if (
             not self.tiered_moe_offload.enabled
@@ -429,11 +559,16 @@ class DeepSeek41Parameters(RecipeParameters):
             weights_bytes = offload_params.adjust_weights_bytes(base, context)
         else:
             weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        policy = self.resolve_policy(context) if context.world_size is not None else None
+        if policy is not None and policy.memory.host_offload_bytes:
+            weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
         if self.row_shard_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,
                 prompt_logprobs=bool(self.prompt_logprobs and self.prompt_logprobs.enabled),
                 mtp_only=bool(self.speculation and self.speculation.mtp_only),
+                zero_rep_attention=bool(policy is not None and policy.memory.zero_rep_attention),
+                rep_wob=bool(policy is not None and policy.memory.rep_wob),
             )
             if type(replicated) is not int or replicated < 0:
                 raise ValueError("replicated_attention_bytes must return a non-negative integer")
@@ -444,6 +579,20 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = super().manifest_parameters(context)
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
+        policy = self.resolve_policy(context)
+        steering_sha = _steering_sidecar_fingerprint(self.steering_sidecar)
+        if policy.has_non_legacy_target_weight_layout(steering_sidecar_sha256=steering_sha):
+            entries.append((
+                "deepseek41.target_weight_layout_fingerprint",
+                ParameterScope.TARGET_WEIGHT,
+                policy.target_weight_layout_fingerprint(steering_sidecar_sha256=steering_sha),
+            ))
+        if policy.has_non_legacy_draft_weight_layout():
+            entries.append((
+                "deepseek41.draft_weight_layout_fingerprint",
+                ParameterScope.DRAFT_WEIGHT,
+                policy.draft_weight_layout_fingerprint(),
+            ))
         return entries
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
@@ -497,6 +646,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         if tmx_source is not None
         else {}
     )
+    policy = plan.parameters.resolve_policy(
+        getattr(plan, "parameter_context", None),
+        world_size=plan.world_size,
+        trellismx=(tmx_source is not None),
+    )
     config = PreparationConfig(
         **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
@@ -506,6 +660,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         draft_is_embedded=draft_is_embedded,
         sm103=getattr(plan, "sm103", None),
         lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
+        policy=policy,
         **extra_config,
     )
     if plan.world_size == 1:
@@ -571,8 +726,8 @@ RECIPE = Recipe(
             stored_bytes=510_286_023_000,
             device_bytes=306_557_453_640,
             draft_bytes=7_932_874_632,
-            # Estimate half of backbone scale bytes saved; retain the full draft budget.
-            scale_compressed_device_bytes={"csf": 298_063_988_040},
+            # Real 1-bit CSF compresses ~12.6 GiB out of 15.82 GiB routed scales; retain the full draft budget.
+            scale_compressed_device_bytes={"csf": 293_028_307_272},
         ),
     ),
     context=1048576,

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -16,6 +18,14 @@ from hyperflare_recipes.components.host_embedding import (
     device_noise_row,
     half_gather_grid_size,
     sharded_gather_grid_size,
+)
+from hyperflare_recipes.recipes.deepseek41.tp3_policy import (
+    EMBED_TOKENS_BYTES,
+    MARKOV_EMBED_BYTES,
+    VISION_ARENA_BYTES,
+    VISION_TOWER_BYTES,
+    DeepSeek41TP3Policy,
+    MemoryPlacementPolicy,
 )
 
 
@@ -329,3 +339,67 @@ def test_host_row_gather_validation_errors():
             gather.gather_half(good_ids, None, off, shard_tokens=2, streams=bad_streams)
         with pytest.raises(ValueError, match="streams"):
             gather.run_half_into(good_ids, None, off, good_half_out, streams=bad_streams)
+
+
+def test_memory_placement_policy_host_embed_validation_and_tp3_defaults():
+    default = MemoryPlacementPolicy()
+    assert default.embed_host is False
+    assert default.embed_rows is False
+    assert default.host_embed_max_ctas == DEFAULT_HOST_EMBED_MAX_CTAS
+    assert default.shard_host_embed is False
+    assert default.vision_stage_copy == "kernel"
+    assert default.host_offload_bytes == 0
+
+    with pytest.raises(ValueError, match="embed_rows requires embed_host=True"):
+        MemoryPlacementPolicy(embed_rows=True)
+    with pytest.raises(ValueError, match="shard_host_embed requires embed_rows=True"):
+        MemoryPlacementPolicy(embed_host=True, shard_host_embed=True)
+    with pytest.raises(ValueError, match="host_embed_max_ctas must be positive"):
+        MemoryPlacementPolicy(host_embed_max_ctas=0)
+    with pytest.raises(ValueError, match="host_embed_max_ctas must be positive"):
+        MemoryPlacementPolicy(host_embed_max_ctas=-8)
+    with pytest.raises(ValueError, match="vision_stage_copy"):
+        MemoryPlacementPolicy(vision_stage_copy="invalid")
+
+    valid = MemoryPlacementPolicy(
+        embed_host=True,
+        embed_rows=True,
+        host_embed_max_ctas=64,
+        shard_host_embed=True,
+    )
+    assert valid.host_offload_bytes == EMBED_TOKENS_BYTES
+
+    pol_rs = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=18432,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        packed_prefill=True,
+        vocabulary_parallel_sampling=True,
+    )
+    assert pol_rs.memory.embed_host is True
+    assert pol_rs.memory.embed_rows is True
+    assert pol_rs.memory.host_embed_max_ctas == DEFAULT_HOST_EMBED_MAX_CTAS
+    assert pol_rs.memory.shard_host_embed is True
+    assert pol_rs.memory.vision_stage_copy == "kernel"
+    assert pol_rs.decode.overlap_host_embed is True
+    assert pol_rs.memory.host_offload_bytes == (
+        EMBED_TOKENS_BYTES + MARKOV_EMBED_BYTES + VISION_TOWER_BYTES + VISION_ARENA_BYTES
+    )
+
+    pol_no_rs = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=4096,
+        row_shard_prefill=False,
+        row_shard_attention=False,
+    )
+    assert pol_no_rs.memory.embed_host is True
+    assert pol_no_rs.memory.embed_rows is True
+    assert pol_no_rs.memory.shard_host_embed is False
+    assert pol_no_rs.memory.vision_stage_copy == "kernel"
+
+    legacy = DeepSeek41TP3Policy.resolve(world_size=4, prefill_chunk_size=16384)
+    assert legacy.has_non_legacy_target_weight_layout() is False
+    with_embed = replace(legacy, memory=replace(legacy.memory, embed_host=True, embed_rows=True))
+    assert with_embed.has_non_legacy_target_weight_layout() is True
+    assert with_embed.target_weight_layout_fingerprint() != legacy.target_weight_layout_fingerprint()

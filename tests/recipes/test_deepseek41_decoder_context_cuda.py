@@ -52,8 +52,17 @@ def test_compacted_prefill_feedback_transitions_to_accepted_verification_under_n
         packed = draft.context_kv.weight
         assert torch.equal(packed.values.view(torch.uint8),
                            torch.cat([weight.values.view(torch.uint8) for weight in separate]))
-        assert torch.equal(packed.scale_rows[0].view(torch.uint8),
-                           torch.cat([weight.scale_rows[0].view(torch.uint8) for weight in separate]))
+        if packed.scale_rows is not None and all(weight.scale_rows is not None for weight in separate):
+            assert torch.equal(packed.scale_rows[0].view(torch.uint8),
+                               torch.cat([weight.scale_rows[0].view(torch.uint8) for weight in separate]))
+        else:
+            def _unpack_scale_mma(weight):
+                rows, cols = weight.values.shape
+                mma = weight.scale_mma.permute(5, 2, 1, 0, 4, 3).contiguous().view(torch.uint8)
+                return mma.reshape(mma.shape[1] * 128, mma.shape[4] * 4)[:rows, :cols // 32]
+
+            assert torch.equal(_unpack_scale_mma(packed),
+                               torch.cat([_unpack_scale_mma(weight) for weight in separate]))
     weights = SimpleNamespace(config=config, draft=draft)
     pool = ContinuationPool.allocate(config, 4, 2, device, dspark=True)
     metadata = Metadata.allocate(4096, 1, 1, device)
