@@ -373,7 +373,7 @@ def test_defer_mlp_b_across_engram_transitions_and_mla_wo_p2p_schedule(pipelined
             self.fn = fn
             self.seen_shapes = []
 
-        def start(self, source, *, dependencies=(), copy_input=True):
+        def start(self, source, *, dependencies=(), copy_input=True, anchors=()):
             self.seen_shapes.append(tuple(source.shape))
             copy_input_seen.append((self.tag, copy_input))
             events.append(f"{self.tag}.start")
@@ -536,7 +536,7 @@ def test_defer_mlp_b_across_engram_transitions_and_mla_wo_p2p_schedule(pipelined
     seen_eng_ptrs = []
 
     class LoggedEngramCollective(LoggedCollective):
-        def start(self, source, *, dependencies=(), copy_input=True):
+        def start(self, source, *, dependencies=(), copy_input=True, anchors=()):
             seen_eng_ptrs.append(source.data_ptr())
             return super().start(source, dependencies=dependencies, copy_input=copy_input)
 
@@ -615,7 +615,7 @@ def test_zero_copy_concurrent_collectives_backwards_compatibility():
         def __init__(self, collective, *, workspace, session, parallel_plans):
             init_calls.append(("legacy", None))
 
-        def start(self, source, *, dependencies=()):
+        def start(self, source, *, dependencies=(), anchors=()):
             start_calls.append(("legacy", None))
             return SimpleNamespace(source=source, output=source, dependencies=dependencies)
 
@@ -624,7 +624,7 @@ def test_zero_copy_concurrent_collectives_backwards_compatibility():
             init_calls.append(("modern", copy_input))
             self.copy_input = copy_input
 
-        def start(self, source, *, dependencies=(), copy_input=True):
+        def start(self, source, *, dependencies=(), copy_input=True, anchors=()):
             start_calls.append(("modern", copy_input))
             return SimpleNamespace(source=source, output=source, dependencies=dependencies)
 

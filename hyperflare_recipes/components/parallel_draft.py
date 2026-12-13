@@ -1120,7 +1120,7 @@ class PreparedParallelDraftRound:
                 fused_walk = can_fused_selector_draft_walk(
                     *walk_args, **walk_kwargs,
                     post_softcap=self.shortlisted_selector.post_softcap,
-                    valid_vocabulary=self.shortlisted_selector.valid_vocabulary,
+                    valid_vocabulary=getattr(self.shortlisted_selector, "valid_vocabulary", None),
                 )
                 if compact_walk and not fused_walk:
                     raise ValueError("compact fused draft walk operands violate the prepared contract")
@@ -1136,7 +1136,10 @@ class PreparedParallelDraftRound:
                 )
                 fused_lattice = can_fused_lattice_draft_walk(*lattice_args)
             if fused_walk:
-                fused_selector_draft_walk(*walk_args, **walk_kwargs)
+                fused_selector_draft_walk(
+                    *walk_args, **walk_kwargs,
+                    valid_vocabulary=getattr(self.shortlisted_selector, "valid_vocabulary", None),
+                )
             elif fused_lattice:
                 fused_lattice_draft_walk(*lattice_args)
             else:
@@ -1297,9 +1300,9 @@ class PreparedParallelDraftRound:
         pending_context = None
         use_compact = self.use_compact_target_logits
         if getattr(self, "overlap_context", False):
-            pending_context = self.context.start_prepare(auxiliary, metadata)
+            pending_context = self.context.start_prepare(auxiliary, metadata, anchors=(logits,))
         elif getattr(self, "overlap_context_main", False):
-            pending_context = self.context.start_prepare_main(auxiliary)
+            pending_context = self.context.start_prepare_main(auxiliary, anchors=(logits,))
         limit_kwargs = {} if token_limits is None else {"token_limits": query_limits}
         if self.vocabulary_parallel:
             target_tile_masses = torch.empty(self.target_mass_shape, dtype=torch.float32, device=logits.device)

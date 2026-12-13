@@ -111,7 +111,7 @@ class PreparationConfig(BasePreparationConfig):
     context: int = 1048576
     benchmark_selection: BenchmarkSelection | None = None
     # Learned draft checkpoint selected by the recipe's speculation method.
-    draft_checkpoint: Path | None = None
+    draft_checkpoint: Path | str | None = None
     # Recipe-owned serving metadata travels with each rank's preparation configuration.
     sampling_defaults: dict | None = None
     frontend_template: str | None = None
@@ -370,10 +370,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         world_size=shard.world_size,
     )
     replicate_routers = bool(tiered.enabled and tiered.config is not None and tiered.config.predictor_mode != "none")
+    draft_checkpoint = Path(config.draft_checkpoint).resolve() if config.drafting else None
     with core_storage.transient():
         peers = None if group is None or core_storage.peer_storage is None else (group, core_storage.peer_storage)
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
-                                    draft_checkpoint=config.draft_checkpoint if config.drafting else None, peers=peers,
+                                    draft_checkpoint=draft_checkpoint, peers=peers,
                                     vision=config.vision,
                                     draft_head_quantization=config.draft_head_quantization,
                                     draft_body_quantization=config.draft_body_quantization,

@@ -45,22 +45,48 @@ reasoning effort is `max`.
 
 ## Prefill context transport race
 
-Context-parallel prefill builds each layer's global latent slab via either
-**peer pull** (default, reads peer caches directly) or **ring byte gather**
-(packs 65,536-record windows per rank via an 8-CTA b12x neighbor ring kernel).
-On single-host SM120 TP4 with compiled forwards and `--autotune-effort
-default|audit` (disabled by `--autotune-effort off`, `--no-compile`,
-`--no-context-parallel`, other architectures/TP sizes, or cross-host RoCE),
-preparation runs `"Tune prefill context transport"`, comparing mean latency over
-5, 8,191, and full-slab positions (requiring exact latent/padding equality and
-identical rank selection; logged under `context_compositions`).
+Context-parallel prefill builds each layer's global latent slab via one of three
+transports: **peer pull** (default, reads peer caches directly), **ring byte
+gather** (packs 65,536-record windows per rank with fused window counts and
+bounded persistent-stride Triton pack/scatter kernels around an 8-CTA b12x
+neighbor ring kernel), or **hybrid** (direct peer pull at or below 256 global
+positions and windowed ring gather above 256, switched on GPU inside the
+captured graph with zero-count ring bypass on short contexts). On single-host
+SM120 TP4 with compiled forwards and `--autotune-effort default|audit` (disabled
+by `--autotune-effort off`, `--no-compile`, `--no-context-parallel`, other
+architectures/TP sizes, or cross-host RoCE), preparation runs `"Tune prefill
+context transport"` sharing one tuning race session: when the slab exceeds 256
+positions, Stage 1 races peer pull against ring on long contexts (8,191 and
+full-slab positions, or the full slab when smaller than 8,191), and if ring
+wins, Stage 2 races ring against hybrid on short contexts (5, 64, and 256
+positions, including the upper cutoff of the hybrid pull band). Slabs at or
+below 256 positions run Stage 1 only over reachable lengths because hybrid has
+no distinct ring branch there. Every stage requires exact latent/padding
+equality and identical rank selection, and the bound winner is verified against
+holdout lengths covering each reachable side of the 256-position cutoff (37 on
+the short side and the first untimed long candidate above 256, starting with
+`positions // 2 + 3`; logged under `context_compositions`).
 
-- **Tradeoffs and cache:** The ring adds a `132 MiB` record window per GPU at
-  TP4 (`65,536 * 528 B * 4`) and executes every slab window regardless of
-  context length, making very short prompts slower than peer pull. Tuning cache
-  keys exclude PCIe wiring; after re-cabling a host, clear
-  `<kernel_cache>/b12x/preparation`.
-- **Qualification:** Qualified on single-host 4× RTX PRO 6000 Blackwell (SM120,
-  all-`NODE` PCIe topology) serving 258,000-token prompts on `glm-5.3-flash`.
-  TP2, PCIe switches, SM121, and pre-race core compatibility remain open in
-  [docs/TODO.txt](../TODO.txt).
+- **Tradeoffs and cache:** Ring and hybrid each add a `132 MiB` record window
+  per GPU at TP4 (`65,536 * 528 B * 4`). On short contexts (`<= 256`
+  positions), hybrid pulls directly over CUDA IPC while emitting zero counts
+  for every ring window so `VarlenRingGather` skips staging, PCIe barriers, and
+  epoch advancement. Changing `glm-prefill-context` workload lengths and adding
+  `glm-prefill-context-short` triggers a one-time re-tune on existing
+  preparation caches. Tuning cache keys exclude PCIe wiring; after re-cabling a
+  host, clear `<kernel_cache>/b12x/preparation`.
+- **Qualification:** Peer pull vs. ring is qualified on single-host 4x RTX PRO
+  6000 Blackwell (SM120, all-`NODE` PCIe topology) serving 258,000-token prompts
+  on `glm-5.3-flash`. On the same 4x SM120 all-`NODE` topology with a
+  `1,048,576`-position slab (`11` target MLA layers per chunk), component-level
+  TP4 benchmarks confirm bounded+fused ring (`0.231 ms` vs. `0.663 ms` baseline
+  ring, `2.87x` faster and `+0.138 ms` vs. peer pull at 5 positions; `0.301 ms`
+  vs. `0.698 ms` baseline ring, `2.32x` faster and `+0.070 ms` vs. peer pull at
+  64 positions; `0.965 ms` vs. `1.361 ms`, `1.41x` at 4,096 positions; `1.672 ms`
+  vs. `2.066 ms`, `1.24x` at 8,191 positions) and hybrid (`+0.111 ms` at 5 and
+  `+0.106 ms` at 64 positions vs. peer pull) both stay within the `0.2 ms`
+  short-context budget while tracking full-slab ring latency at `1,048,576`
+  positions (`184.4 ms` / `182.1 ms` vs. `178.0 ms` baseline ring and `351.4 ms`
+  peer pull). Checkpoint-gated `PreparedGlmMLA` TP4 model-path replay and full
+  exported-core prefill replay, along with TP2, PCIe switches, SM121, and
+  pre-race core compatibility, remain open in [docs/TODO.txt](../TODO.txt).

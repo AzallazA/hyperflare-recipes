@@ -137,7 +137,10 @@ class PreparedPromptReduction:
     """Reduce one bounded row block; partial exchanges never contain vocabulary rows."""
 
     def __init__(self, logits, targets, output, frame, *, start, vocabulary, offset,
-                 runtime, session, coordinator, name):
+                 runtime, session, coordinator, name, valid_vocabulary=None):
+        valid_vocab = vocabulary if valid_vocabulary is None else valid_vocabulary
+        if type(valid_vocab) is not int or not 1 <= valid_vocab <= vocabulary:
+            raise ValueError("valid_vocabulary must be an integer in [1, vocabulary]")
         rows, local = logits.shape
         if isinstance(offset, int):
             offset = persistent_copy(torch.tensor([offset], dtype=torch.int32, device=logits.device))
@@ -154,7 +157,7 @@ class PreparedPromptReduction:
         self.gather = PreparedAllGather(partial.view(torch.bfloat16), gathered.view(torch.bfloat16),
             runtime=runtime, session=session, coordinator=coordinator, name=name + '.exchange')
         self.partial = partial
-        self.geometry = rows, local, tiles, world, vocabulary, start
+        self.geometry = rows, local, tiles, world, vocabulary, valid_vocab, start
         self.outputs = targets, output, frame, offset
         self.operations = tuple(prepare_triton(kernel, args, grid, num_warps=warps)
             for kernel, args, grid, warps in (
@@ -162,10 +165,10 @@ class PreparedPromptReduction:
                 (_local_stats, (logits, targets, stats, partial, vocabulary, local, offset, start,
                     tiles, triton.next_power_of_2(tiles)), (rows, 1, 1), 4),
                 (_global_stats, (gathered, norm, world, triton.next_power_of_2(world)), (rows, 1, 1), 4),
-                (_candidates, (logits, norm, keys, counts, vocabulary, local, offset, tiles, _TILE), (rows, tiles, 1), 4),
+                (_candidates, (logits, norm, keys, counts, valid_vocab, local, offset, tiles, _TILE), (rows, tiles, 1), 4),
                 (_local_candidates, (keys, counts, partial, tiles, triton.next_power_of_2(tiles * _CANDIDATES),
                     triton.next_power_of_2(tiles), MAX_TOP_LOGPROBS), (rows, 1, 1), 8),
-                (_finish, (targets, gathered, norm, output, frame, vocabulary, start, output.shape[1], world,
+                (_finish, (targets, gathered, norm, output, frame, valid_vocab, start, output.shape[1], world,
                     MAX_TOP_LOGPROBS, triton.next_power_of_2(world * MAX_TOP_LOGPROBS),
                     triton.next_power_of_2(world), PROMPT_FIELDS), (rows, 1, 1), 4),
             ))
@@ -182,7 +185,7 @@ class _FunctionalPromptReduction:
         self.operations = tuple((op.kernel, op.compiled, op.grid, op.options) for op in prepared.operations)
 
     def __call__(self, logits):
-        rows, local, tiles, world, vocabulary, start = self.geometry
+        rows, local, tiles, world, vocabulary, valid_vocab, start = self.geometry
         targets, output, frame, offset = self.outputs
         def zeros(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=logits.device)
@@ -197,17 +200,17 @@ class _FunctionalPromptReduction:
                 tiles, triton.next_power_of_2(tiles)))
         gathered = self.gather(partial.view(torch.bfloat16)).view(torch.int32)
         run(2, (gathered, norm, world, triton.next_power_of_2(world)))
-        run(3, (logits, norm, keys, counts, vocabulary, local, offset, tiles, _TILE))
+        run(3, (logits, norm, keys, counts, valid_vocab, local, offset, tiles, _TILE))
         run(4, (keys, counts, partial, tiles, triton.next_power_of_2(tiles * _CANDIDATES),
                 triton.next_power_of_2(tiles), MAX_TOP_LOGPROBS))
         gathered = self.gather(partial.view(torch.bfloat16)).view(torch.int32)
-        run(5, (targets, gathered, norm, output, frame, vocabulary, start, output.shape[1], world,
+        run(5, (targets, gathered, norm, output, frame, valid_vocab, start, output.shape[1], world,
                 MAX_TOP_LOGPROBS, triton.next_power_of_2(world * MAX_TOP_LOGPROBS),
                 triton.next_power_of_2(world), PROMPT_FIELDS))
 
 
 class PreparedPromptScoring:
-    def __init__(self, source, weight, outputs, frame, *, vocabulary, rank=0,
+    def __init__(self, source, weight, outputs, frame, *, vocabulary, valid_vocabulary=None, rank=0,
                  runtime=None, session, coordinator=None, name, logits_dtype=torch.bfloat16):
         local = weight.shape[0] if isinstance(weight, torch.Tensor) else weight.out_features
         def zeros(shape, dtype):
@@ -231,7 +234,7 @@ class PreparedPromptScoring:
             projection = projection_type(view, weight, logits[:count], session=session,
                 name=f"{name}.head{start}", **options)
             reduction = PreparedPromptReduction(logits[:count], outputs.targets, outputs.values, frame,
-                start=start, vocabulary=vocabulary, offset=self.offset, runtime=runtime,
+                start=start, vocabulary=vocabulary, valid_vocabulary=valid_vocabulary, offset=self.offset, runtime=runtime,
                 session=session, coordinator=coordinator, name=f'{name}.reduce{start}')
             self.parts.append((view, projection, reduction))
 
@@ -292,9 +295,10 @@ class PromptScoring:
 
         return storage_ranges(self.outputs.buffers())
 
-    def prepare(self, source, weight, *, vocabulary, session, coordinator, name,
+    def prepare(self, source, weight, *, vocabulary, valid_vocabulary=None, session, coordinator, name,
                 logits_dtype=torch.bfloat16):
         operation = PreparedPromptScoring(source, weight, self.outputs, self.frame, vocabulary=vocabulary,
+            valid_vocabulary=valid_vocabulary,
             rank=self.rank, runtime=self.runtime, session=session, coordinator=coordinator,
             name=name, logits_dtype=logits_dtype)
         return operation.functional(session=session)

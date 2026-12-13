@@ -41,9 +41,21 @@ def checkpoint_encoding(name, dtype, shape):
 
 def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),
             regions=(), steering=False):
-    inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
+    vision_enabled = image_slots > 0
+    kinds = {s.kind for s in signatures.values()}
+    if "vision" in kinds and not vision_enabled:
+        raise ValueError("vision graphs require the image frontend and feature storage")
+    inputs = {kind: c.text_inputs(kind) for kind in kinds if kind != "vision"}
     core_parameters = bind_steering_contract(inputs, enabled=steering)
-    inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
+    if vision_enabled:
+        inputs["vision"] = c.vision_inputs(
+            {field for s in signatures.values() if s.kind == "vision" for field in s.inputs}
+        )
+    else:
+        for values in inputs.values():
+            for field in ("prefill_positions", "vision_token_indices", "vision_feature_slot",
+                          "vision_left", "vision_right"):
+                values.pop(field, None)
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")
     cursor = None if draft_lag is None else dict(state=c.state_view("state_pool", pool.layout.row_bytes,
@@ -72,5 +84,7 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
             *([dict(buffer="draft_page_tables", page_offset=1)] if "draft_page_tables" in buffers else [])],
         codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0), *regions],
-        graphs=graphs, vision={**VISION, "feature_slots": image_slots}, frontend=FRONTEND,
+        graphs=graphs,
+        vision={**VISION, "feature_slots": image_slots} if vision_enabled else None,
+        frontend=FRONTEND if vision_enabled else frontend(vision=False),
         core_parameters=core_parameters)

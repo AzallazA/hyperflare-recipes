@@ -366,7 +366,7 @@ def test_prepared_layer_row_shard_clamps_partial_tails_and_reconstructs_mxfp8_sc
         def __init__(self, fn):
             self.fn = fn
 
-        def start(self, source, *, dependencies=()):
+        def start(self, source, *, dependencies=(), anchors=()):
             out = self.fn(source)
             return SimpleNamespace(source=source, output=out, dependencies=dependencies)
 
@@ -713,7 +713,7 @@ def test_prepared_layer_attn_mxfp8_gather_unpack_and_wiring(pipelined_attn_hc):
             self.fn = fn
             self.seen_shapes = []
 
-        def start(self, source, *, dependencies=()):
+        def start(self, source, *, dependencies=(), anchors=()):
             self.seen_shapes.append(tuple(source.shape))
             out = self.fn(source)
             return SimpleNamespace(source=source, output=out, dependencies=dependencies)
@@ -1786,7 +1786,7 @@ def test_row_shard_roce_overlap_ordering_for_attention_compressor_and_ffn_engram
         ids=torch.zeros((128, 2), dtype=torch.int32), weights=torch.ones((128, 2), dtype=torch.float32))
 
     class FakeCrFfnVals:
-        def start(self, vals, clone=True):
+        def start(self, vals, clone=True, anchors=()):
             roce_events.append("ffn_vals_start")
             return SimpleNamespace(output=vals)
 
@@ -1821,7 +1821,7 @@ def test_row_shard_roce_overlap_ordering_for_attention_compressor_and_ffn_engram
         def __init__(self, tag):
             self.tag = tag
 
-        def start(self, src, dependencies=()):
+        def start(self, src, dependencies=(), anchors=()):
             roce_events.append(f"eng_start_{self.tag}")
             return SimpleNamespace(output=src.repeat(4, 1))
 

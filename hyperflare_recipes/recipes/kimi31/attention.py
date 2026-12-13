@@ -221,7 +221,11 @@ class PreparedDSA(PreparedMLAProjection):
             quantized = (quantize_absorbed_with_rope(projected.absorbed, projected.rope)
                          if projected.rope is not None
                          else projected.absorbed.float().clamp(-448., 448.).to(FP8))
-            pending = self.query_overlap.start(quantized.view(source.shape[0], -1), dependencies=(self.cache,))
+            pending = self.query_overlap.start(
+                quantized.view(source.shape[0], -1),
+                dependencies=(self.cache,),
+                anchors=(projected.query_norm, source),
+            )
         fuse_raw_weights = self.mode != "prefill" and not observe_selection and self.indexer.sharded is None
         query, weights = (self.indexer.project(source, projected.query_norm, metadata,
                                                scale_weights=not fuse_raw_weights)

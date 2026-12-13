@@ -25,7 +25,7 @@ from .model import create_model_tree
 from .moe import QwenMoeWeights
 from .vision import VisionWeights
 from hyperflare_recipes.components.steering import gather_token_steering_scale
-from .weights import QwenWeightLoader, allocate_expert_scale_scratch
+from .weights import QwenWeightLoader, allocate_expert_scale_scratch, excluded_weight_components
 from .steering import SteeringSidecar, steer_attention
 from ignition.preparation.rebuild_manifest import weight_container
 
@@ -84,7 +84,7 @@ class ModelWeights:
 
     tree: torch.nn.Module
     layers: tuple[DecoderLayerWeights, ...]
-    vision: VisionWeights
+    vision: VisionWeights | None
     allocated_bytes: int
     shard: TensorParallelShard = TensorParallelShard(0, 1)
     geometry: QwenGeometry = QWEN38_GEOMETRY
@@ -104,7 +104,8 @@ class ModelWeights:
              tiered_packer=None, include_replicated_row_shard: bool | None = None,
              steering_sidecar: str | None = None,
              online_mxfp8: bool = False,
-             target_head_quantization: str | None = None) -> ModelWeights:
+             target_head_quantization: str | None = None,
+             language_model_only: bool = False) -> ModelWeights:
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("model weights require a CUDA device")
@@ -120,8 +121,9 @@ class ModelWeights:
             if tiered_packer is not None and force_moe_decode_a16:
                 raise ValueError("expert_scale_compression cannot accompany force_moe_decode_a16 with tiered MoE offload")
         free_bytes, _ = device_memory_info(device)
+        excluded = excluded_weight_components(language_model_only=language_model_only)
         stored = sum(tensor.nbytes for tensor in manifest.tensors.values()
-                     if tensor.component not in ("mtp", "ple_tables"))
+                     if tensor.component not in excluded)
         if tiered_packer is not None:
             # Routed experts stream one layer at a time to external extent segments; only resident
             # dense, attention, and embedding weights plus one layer of transient staging occupy VRAM.
@@ -148,7 +150,8 @@ class ModelWeights:
         with QwenWeightLoader(manifest, device, progress=progress, shard=shard,
                               force_moe_decode_a16=force_moe_decode_a16,
                               expert_scale_compression=expert_scale_compression,
-                              online_mxfp8=online_mxfp8) as loader:
+                              online_mxfp8=online_mxfp8,
+                              language_model_only=language_model_only) as loader:
             if force_moe_decode_a16 or tiered_packer is not None:
                 from .weights import (
                     decoder_routed_expert_specs,
@@ -248,7 +251,7 @@ class ModelWeights:
             parameters(tuple(f"{prefix}.{name}" for name in
                 ("key_proj.weight", "value_proj.weight", "conv1d.weight", "norm_key.weight",
                  "norm_query.weight", "norm_conv.weight")))
-            vision = VisionWeights.load(tree.model.visual, loader)
+            vision = None if language_model_only else VisionWeights.load(tree.model.visual, loader)
         torch.cuda.synchronize(device)
         steering = None if steering_sidecar is None else SteeringSidecar.load(
             steering_sidecar, device, hidden_size=g.hidden_size, layer_count=len(layers)
@@ -1498,7 +1501,8 @@ class PreparedDecoder:
                 activation_mode="auto", workspace=workspaces)
             self.local_logits = scratch.local_logits
         self.scoring = None if scoring is None else scoring.prepare(scratch.hidden, lm_head_weight,
-            vocabulary=g.vocab_size, session=session, coordinator=coordinator, name=name + ".prompt")
+            vocabulary=g.vocab_size, valid_vocabulary=getattr(g, "valid_vocab_size", g.vocab_size),
+            session=session, coordinator=coordinator, name=name + ".prompt")
         self.sampler = None
         self.completion_recorder = None
         if not verification:
@@ -1869,11 +1873,11 @@ class PreparedDecoder:
         res_a, res_b = residual[:h], residual[h:]
         mixed_a, attn_inj_a = attn_hc0.mix_runtime(res_a, None)
         out_a = attention0(mixed_a, metadata=gdn_a)
-        p_att_a = cr_att_0.start(out_a)
+        p_att_a = cr_att_0.start(out_a, anchors=(res_b,))
         mixed_b, attn_inj_b = attn_hc0.mix_runtime(res_b, None)
         out_b = attention0(mixed_b, metadata=gdn_b)
         att_a = cr_att_0.finish(p_att_a, out_b)
-        p_att_b = cr_att_1.start(out_b, dependencies=(att_a,))
+        p_att_b = cr_att_1.start(out_b, dependencies=(att_a,), anchors=(att_a,))
         layer0_steering = None if steering is None else steering.layers.get(0)
         if layer0_steering is not None:
             att_a = steer_attention(att_a, layer0_steering, token_scale[:h])
@@ -1881,14 +1885,14 @@ class PreparedDecoder:
         mixed_a, mlp_inj_a = mlp_hc0.mix_runtime(res_a, norm_a)
         moe_a = moe0(mixed_a)
         att_b = cr_att_1.finish(p_att_b, moe_a)
-        p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
+        p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,), anchors=(att_b,))
         if layer0_steering is not None:
             att_b = steer_attention(att_b, layer0_steering, token_scale[h:])
         res_b, norm_b = attn_hc0.combine_norm_runtime(res_b, att_b, attn_inj_b)
         mixed_b, mlp_inj_b = mlp_hc0.mix_runtime(res_b, norm_b)
         moe_b = moe0(mixed_b)
         mlp_a = cr_mlp_0.finish(p_mlp_a, moe_b)
-        p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(mlp_a,))
+        p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(mlp_a,), anchors=(mlp_a,))
         res_a = mlp_hc0.combine_runtime(res_a, mlp_a, mlp_inj_a)
         mlp_b = cr_mlp_1.finish(p_mlp_b, res_a)
         res_b = mlp_hc0.combine_runtime(res_b, mlp_b, mlp_inj_b)
@@ -1911,7 +1915,7 @@ class PreparedDecoder:
         # wavefront loop enters every layer with attn_a_full ready.
         cr_ag_0_1 = self.pipelined_reductions[1][0]
         mixed_a_sh, attn_inj_a, ctx_a_sh = self._mix_att_shard(1, res_a, None)
-        p_ag_a = cr_ag_0_1.start(mixed_a_sh)
+        p_ag_a = cr_ag_0_1.start(mixed_a_sh, anchors=(res_b,))
         mixed_b_sh, attn_inj_b, ctx_b_sh = self._mix_att_shard(1, res_b, None)
         self._capture_mixed_att_shard(capture, sharded_ctx_slots, 0, ctx_a_sh, ctx_b_sh)
         ctx_a_sh = None
@@ -1972,7 +1976,7 @@ class PreparedDecoder:
                     else:
                         gathered_a = attention.gather_row_runtime(stage_a, gather_dependencies=(attn_a_full,))
                         ag_b_deps = (gathered_a, mixed_b_sh)
-                    p_ag_b = cr_ag_1.start(mixed_b_sh, dependencies=ag_b_deps)
+                    p_ag_b = cr_ag_1.start(mixed_b_sh, dependencies=ag_b_deps, anchors=(gathered_a,))
                     out_a = attention.attend_project_runtime(stage_a, gathered_a)
                     attn_b_full = cr_ag_1.finish(p_ag_b, out_a)
                     bases_b, _ = self._unpack_att_full(index, attn_b_full)
@@ -2083,13 +2087,13 @@ class PreparedDecoder:
                 else:
                     ag_b_deps = (attn_a_full, mixed_b_sh)
                 # Step 2: overlap half-B attention gather with half-A GDN sequence & out_proj.
-                p_ag_b = cr_ag_1.start(mixed_b_sh, dependencies=ag_b_deps)
+                p_ag_b = cr_ag_1.start(mixed_b_sh, dependencies=ag_b_deps, anchors=(proj_a[0],))
                 out_a = attention.finish_sequence_runtime(
                     *proj_a[:4], qkvz=proj_a[4], ba=proj_a[5], metadata=gdn_a,
                 )
                 attn_b_full = cr_ag_1.finish(p_ag_b, out_a)
                 # Step 3: overlap half-A attention RS with half-B input projections.
-                p_att_a = cr_att_0.start(out_a, dependencies=(attn_b_full,))
+                p_att_a = cr_att_0.start(out_a, dependencies=(attn_b_full,), anchors=(attn_b_full,))
                 bases_b, ba_b = self._unpack_att_full(index, attn_b_full)
                 proj_b = attention.project_input_runtime(
                     attn_b_full, input_encoded_bases=bases_b, precomputed_ba=ba_b
@@ -2101,7 +2105,11 @@ class PreparedDecoder:
                 res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
                 ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh)
-                p_ffn_a = cr_ffn_0.start(ffn_a_send, dependencies=(att_a, ffn_a_send))
+                p_ffn_a = cr_ffn_0.start(
+                    ffn_a_send,
+                    dependencies=(att_a, ffn_a_send),
+                    anchors=(proj_b[0],) if shared_src_a is None else (shared_src_a[0], proj_b[0]),
+                )
                 shared_a_sh = self._run_local_shared(moe, shared_src_a)
                 out_b = attention.finish_sequence_runtime(
                     *proj_b[:4], qkvz=proj_b[4], ba=proj_b[5], metadata=gdn_b,
@@ -2132,11 +2140,11 @@ class PreparedDecoder:
                     gathered_a = attention.gather_row_runtime(stage_a, gather_dependencies=(attn_a_full,))
                     ag_b_deps = (gathered_a, mixed_b_sh)
                 # Step 2: overlap half-B attention gather with half-A sparse attention & o_proj.
-                p_ag_b = cr_ag_1.start(mixed_b_sh, dependencies=ag_b_deps)
+                p_ag_b = cr_ag_1.start(mixed_b_sh, dependencies=ag_b_deps, anchors=(gathered_a,))
                 out_a = attention.attend_project_runtime(stage_a, gathered_a)
                 attn_b_full = cr_ag_1.finish(p_ag_b, out_a)
                 # Step 3: overlap half-A attention RS with half-B QKV/selection, then gather group IDs.
-                p_att_a = cr_att_0.start(out_a, dependencies=(attn_b_full,))
+                p_att_a = cr_att_0.start(out_a, dependencies=(attn_b_full,), anchors=(attn_b_full,))
                 bases_b, _ = self._unpack_att_full(index, attn_b_full)
                 stage_b = attention.pre_gather_runtime(attn_b_full, qsa_b, input_encoded_bases=bases_b)
                 att_a = cr_att_0.finish(p_att_a, stage_b.send)
@@ -2147,7 +2155,11 @@ class PreparedDecoder:
                 res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
                 ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh)
-                p_ffn_a = cr_ffn_0.start(ffn_a_send, dependencies=(gathered_b, ffn_a_send))
+                p_ffn_a = cr_ffn_0.start(
+                    ffn_a_send,
+                    dependencies=(gathered_b, ffn_a_send),
+                    anchors=(gathered_b,) if shared_src_a is None else (shared_src_a[0], gathered_b),
+                )
                 shared_a_sh = self._run_local_shared(moe, shared_src_a)
                 out_b = attention.attend_project_runtime(stage_b, gathered_b)
                 ffn_a_full = cr_ffn_0.finish(
@@ -2173,7 +2185,7 @@ class PreparedDecoder:
                     ag_b_deps = (attn_a_full, mixed_b_sh)
                 p_ag_b = cr_ag_1.start(mixed_b_sh, dependencies=ag_b_deps)
                 attn_b_full = cr_ag_1.finish(p_ag_b, mixed_b_sh)
-                p_att_a = cr_att_0.start(out_a, dependencies=(attn_b_full,))
+                p_att_a = cr_att_0.start(out_a, dependencies=(attn_b_full,), anchors=(attn_b_full,))
                 bases_b, _ = self._unpack_att_full(index, attn_b_full)
                 out_b = attention(attn_b_full, qsa_b, input_encoded_bases=bases_b)
                 att_a = cr_att_0.finish(p_att_a, out_b)
@@ -2182,16 +2194,20 @@ class PreparedDecoder:
                 res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
                 ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh)
-                p_ffn_a = cr_ffn_0.start(ffn_a_send, dependencies=(att_a, ffn_a_send))
+                p_ffn_a = cr_ffn_0.start(
+                    ffn_a_send,
+                    dependencies=(att_a, ffn_a_send),
+                    anchors=() if shared_src_a is None else (shared_src_a[0],),
+                )
                 shared_a_sh = self._run_local_shared(moe, shared_src_a)
                 ffn_a_full = cr_ffn_0.finish(p_ffn_a, ffn_a_send if shared_a_sh is None else shared_a_sh)
 
             # Step 5: overlap half-B attention RS with half-A MoE.
-            p_att_b = cr_att_1.start(out_b, dependencies=(ffn_a_full,))
+            p_att_b = cr_att_1.start(out_b, dependencies=(ffn_a_full,), anchors=(ffn_a_full,))
             moe_a = self._run_layer_ffn_gathered(index, moe, ffn_a_full)
             att_b = cr_att_1.finish(p_att_b, moe_a)
             # Step 6: overlap half-A MoE RS with half-B FFN shard preparation.
-            p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
+            p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,), anchors=(att_b,))
             if layer_steering is not None:
                 att_b = steer_attention(att_b, layer_steering, scale_b)
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b, attn_inj_b)
@@ -2202,7 +2218,8 @@ class PreparedDecoder:
             if index < last_layer:
                 next_cr_ag_0 = self.pipelined_reductions[index + 1][0]
                 # Step 7: overlap half-B FFN gather with half-B row-local shared expert + next layer's half-A attention shard prep.
-                p_ffn_b = cr_ffn_1.start(ffn_b_send, dependencies=(mlp_a,))
+                ffn1_anchors = (mlp_a,) if shared_src_b is None else (mlp_a, shared_src_b[0])
+                p_ffn_b = cr_ffn_1.start(ffn_b_send, dependencies=(mlp_a,), anchors=ffn1_anchors)
                 if shared_a_sh is not None:
                     mlp_a = mlp_a + shared_a_sh
                 shared_b_sh = self._run_local_shared(moe, shared_src_b)
@@ -2213,16 +2230,17 @@ class PreparedDecoder:
                 )
 
                 # Step 8: overlap next layer's half-A attention gather with current half-B MoE.
-                p_next_ag_a = next_cr_ag_0.start(next_mixed_a_sh, dependencies=(ffn_b_full,))
+                p_next_ag_a = next_cr_ag_0.start(next_mixed_a_sh, dependencies=(ffn_b_full,), anchors=(ffn_b_full,))
                 moe_b = self._run_layer_ffn_gathered(index, moe, ffn_b_full)
                 attn_a_full = next_cr_ag_0.finish(p_next_ag_a, moe_b)
 
-                p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(attn_a_full,))
+                p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(attn_a_full,), anchors=(attn_a_full,))
                 ctx_a_sh = next_ctx_a_sh if (self.capture_mixed_input and index in self.context_layers) else None
                 attn_inj_a = next_attn_inj_a
                 pending_prev_b = (cr_mlp_1, mlp_hc, p_mlp_b, res_b, mlp_inj_b, shared_b_sh)
             else:
-                p_ffn_b = cr_ffn_1.start(ffn_b_send, dependencies=(mlp_a,))
+                ffn1_anchors = (mlp_a,) if shared_src_b is None else (mlp_a, shared_src_b[0])
+                p_ffn_b = cr_ffn_1.start(ffn_b_send, dependencies=(mlp_a,), anchors=ffn1_anchors)
                 if shared_a_sh is not None:
                     mlp_a = mlp_a + shared_a_sh
                 shared_b_sh = self._run_local_shared(moe, shared_src_b)
@@ -2401,7 +2419,8 @@ class PreparedDecoder:
                 else:
                     att0_deps = ()
 
-            p_att_a = cr_att_0.start(out_a, dependencies=att0_deps)
+            att0_anchors = (prev_mlp_b,) if pending_prev is not None else (res_b,)
+            p_att_a = cr_att_0.start(out_a, dependencies=att0_deps, anchors=att0_anchors)
             if pending_prev is not None:
                 res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
                 if self.layer_outputs is not None:
@@ -2423,7 +2442,7 @@ class PreparedDecoder:
                 out_b = attention(mixed_b, qsa_b)
                 att_a = cr_att_0.finish(p_att_a, out_b)
 
-            p_att_b = cr_att_1.start(out_b, dependencies=(att_a,))
+            p_att_b = cr_att_1.start(out_b, dependencies=(att_a,), anchors=(att_a,))
             layer_steering = None if steering is None else steering.layers.get(index)
             if layer_steering is not None:
                 att_a = steer_attention(att_a, layer_steering, token_scale[:h])
@@ -2432,7 +2451,7 @@ class PreparedDecoder:
             moe_a = moe(mixed_a)
             att_b = cr_att_1.finish(p_att_b, moe_a)
 
-            p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
+            p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,), anchors=(att_b,))
             if layer_steering is not None:
                 att_b = steer_attention(att_b, layer_steering, token_scale[h:])
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b, attn_inj_b)
@@ -2440,7 +2459,7 @@ class PreparedDecoder:
             moe_b = moe(mixed_b)
             mlp_a = cr_mlp_0.finish(p_mlp_a, moe_b)
 
-            p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(mlp_a,))
+            p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(mlp_a,), anchors=(mlp_a,))
             if index == 0:
                 res_a = mlp_hc.combine_runtime(res_a, mlp_a, mlp_inj_a)
                 mlp_b = cr_mlp_1.finish(p_mlp_b, res_a)

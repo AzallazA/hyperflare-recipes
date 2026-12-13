@@ -71,16 +71,17 @@ class DecoderInputs:
     live_rows: torch.Tensor
     query_lengths: torch.Tensor
     token_ids: torch.Tensor
-    prefill_positions: torch.Tensor
+    prefill_positions: torch.Tensor | None
     page_tables: torch.Tensor
     sample_enabled: torch.Tensor
-    vision_token_indices: torch.Tensor
+    vision_token_indices: torch.Tensor | None
     prefill_row: torch.Tensor
-    vision_feature_slot: torch.Tensor
+    vision_feature_slot: torch.Tensor | None
     steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
-    def allocate(cls, device, *, context: int, tokens: int = 512, capacity: int = 4, steering: bool = False):
+    def allocate(cls, device, *, context: int, tokens: int = 512, capacity: int = 4,
+                 steering: bool = False, vision: bool = True):
         if capacity not in BATCH_CAPACITIES:
             raise ValueError("decoder request capacity must be a power of two through 64")
         if (type(context) is not int or type(tokens) is not int
@@ -92,12 +93,12 @@ class DecoderInputs:
             torch.zeros(1, dtype=torch.int32, device=device),
             torch.zeros(capacity, dtype=torch.int32, device=device),
             torch.full((tokens,), 248044, dtype=torch.int64, device=device),
-            torch.zeros((tokens, 3), dtype=torch.int64, device=device),
+            torch.zeros((tokens, 3), dtype=torch.int64, device=device) if vision else None,
             torch.full((capacity, context // 64), -1, dtype=torch.int32, device=device),
             torch.zeros(capacity, dtype=torch.int32, device=device),
-            torch.full((tokens,), -1, dtype=torch.int32, device=device),
+            torch.full((tokens,), -1, dtype=torch.int32, device=device) if vision else None,
             torch.full((1,), -1, dtype=torch.int32, device=device),
-            torch.full((1,), -1, dtype=torch.int32, device=device),
+            torch.full((1,), -1, dtype=torch.int32, device=device) if vision else None,
             steering_scales=torch.zeros(capacity, dtype=torch.float32, device=device) if steering else None,
         )
 
@@ -115,7 +116,8 @@ def _metadata(Slots, Live, Lengths, Pending, Positions, Active, Delta, Tokens, I
               NumSeqs, NumTokens, RequestIds, QueryPositions, Rope, SequenceLengths,
               SlotMapping, PhysicalPages, PackedPages, IsPrefilling, StateRows, RawSlots,
               ROWS: tl.constexpr, TOKENS: tl.constexpr, PAGES: tl.constexpr,
-              DELTA_STRIDE: tl.constexpr, PREFILL: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+              DELTA_STRIDE: tl.constexpr, PREFILL: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4,
+              HAS_INPUT_ROPE: tl.constexpr = True):
     row = tl.program_id(0)
     rows = tl.arange(0, SLOTS)
     live = tl.minimum(tl.load(Live), ROWS)
@@ -158,7 +160,11 @@ def _metadata(Slots, Live, Lengths, Pending, Positions, Active, Delta, Tokens, I
         tl.store(QueryPositions + index, logical, mask)
         tl.store(SlotMapping + index, page * 64 + logical % 64, mask)
         for axis in tl.static_range(3):
-            rope = tl.load(InputRope + index * 3 + axis, mask, other=0) if PREFILL else logical + delta
+            rope = (
+                tl.load(InputRope + index * 3 + axis, mask, other=0)
+                if (PREFILL and HAS_INPUT_ROPE)
+                else logical + delta
+            )
             tl.store(Rope + index * 3 + axis, rope, mask)
     for block in range(tl.cdiv(PAGES, BLOCK)):
         page_indices = block * BLOCK + tl.arange(0, BLOCK)
@@ -267,9 +273,11 @@ class PreparedDecoderState:
                  *, tokens: int, rows: int, mode: str, maintain_draft_state=True):
         if mode not in ("prefill", "decode") or type(rows) is not int or not 1 <= rows <= inputs.row_slot_ids.numel():
             raise ValueError("decoder mode requires prefill/decode and rows within request capacity")
-        if (type(tokens) is not int or tokens <= 0
-                or any(tokens > tensor.shape[0] for tensor in
-                       (inputs.token_ids, inputs.prefill_positions, inputs.vision_token_indices))):
+        token_buffers = tuple(
+            tensor for tensor in (inputs.token_ids, inputs.prefill_positions, inputs.vision_token_indices)
+            if tensor is not None
+        )
+        if type(tokens) is not int or tokens <= 0 or any(tokens > tensor.shape[0] for tensor in token_buffers):
             raise ValueError("decoder token capacity exceeds its input buffers")
         if (mode == "prefill" and rows != 1) or (mode == "decode" and tokens != rows):
             raise ValueError("prefill has one row; decode has one token per row")
@@ -296,13 +304,16 @@ class PreparedDecoderState:
             self.token_state.history, self.gdn.convolution_slots, self.gdn.fresh,
             self.gdn.accepted_tokens, self.gdn.num_seqs, self.gdn.num_tokens)
         g, q, t = self.gdn, self.qsa, self.token_state
+        prefill_positions = inputs.prefill_positions if mode == "prefill" else None
         args = (inputs.row_slot_ids, inputs.live_rows, inputs.query_lengths,
-            t.pending_tokens, t.positions, t.active, pool.rope_delta, inputs.token_ids, inputs.prefill_positions,
+            t.pending_tokens, t.positions, t.active, pool.rope_delta, inputs.token_ids,
+            inputs.token_ids if prefill_positions is None else prefill_positions,
             g.query_start_loc, g.convolution_slots, g.fresh, g.state_indices, g.initial_state_indices,
             g.final_state_indices, g.checkpoint_state_indices, g.checkpoint_offsets, g.num_seqs, g.num_tokens,
             q.request_ids, q.query_positions, q.rope_positions, q.sequence_lengths, q.slot_mapping,
             inputs.page_tables, q.main_block_table, q.is_prefilling, inputs.request_state_rows, q.raw_state_slot_ids,
-            rows, tokens, inputs.page_tables.shape[1], pool.rope_delta.stride(0), mode == "prefill", 128, requests.capacity)
+            rows, tokens, inputs.page_tables.shape[1], pool.rope_delta.stride(0), mode == "prefill", 128,
+            requests.capacity, prefill_positions is not None)
         self._metadata = compile_kernel(_metadata, args, (rows, 1, 1))
         self._hidden = self._rope_delta = self._residual = None
 
@@ -346,8 +357,10 @@ class PreparedDecoderState:
         examples.update({name: getattr(self.token_state, name)
                          for name in ("pending_tokens", "positions", "history", "active")})
         if dynamic_inputs:
-            examples.update({f"input.{name}": getattr(self.inputs, name) for name in
-                ("row_slot_ids", "row_generations", "live_rows", "query_lengths", "token_ids", "prefill_positions")})
+            input_names = ("row_slot_ids", "row_generations", "live_rows", "query_lengths", "token_ids",
+                           *(("prefill_positions",)
+                             if self.mode == "prefill" and self.inputs.prefill_positions is not None else ()))
+            examples.update({f"input.{name}": getattr(self.inputs, name) for name in input_names})
         if self._hidden is not None:
             examples.update(hidden=self._hidden.args[0], sample=self._hidden.args[3])
         if self._residual is not None:
@@ -382,8 +395,9 @@ class PreparedDecoderState:
         inputs = self.inputs if inputs is None else inputs
         if inputs is None:
             raise ValueError("functional decoder state requires runtime role inputs")
-        input_values = {f"input.{name}": getattr(inputs, name) for name in
-            ("row_slot_ids", "row_generations", "live_rows", "query_lengths", "token_ids", "prefill_positions")}
+        input_names = ("row_slot_ids", "row_generations", "live_rows", "query_lengths", "token_ids",
+                       *(("prefill_positions",) if inputs.prefill_positions is not None else ()))
+        input_values = {f"input.{name}": getattr(inputs, name) for name in input_names}
         if self._runtime_validate is None:
             self._validate()
             pending, positions, history, active = self.token_state.gather()

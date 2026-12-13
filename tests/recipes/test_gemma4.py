@@ -752,6 +752,172 @@ def test_gemma4_multi_rank_and_speculative_adapter(monkeypatch, tmp_path):
     config, _, ranks, checkpoint = seen.pop()
     assert config.devices == (0, 0, 0, 0) and config.hosts == ("host0", "host1", "host2", "host3")
     assert config.draft_checkpoint == "/hub/google/gemma-4-31B-it-assistant"
+    assert config.draft_is_embedded is False
+    assert config.draft_source == (
+        "google/gemma-4-31B-it-assistant",
+        "627c5ec1458b9086b841a91e0512fd31fd2fbbf1",
+    )
     assert config.speculative_widths == (1, 2, 4, 6)
     assert ranks is rendezvous and checkpoint == model.checkpoint
+
+
+@pytest.mark.parametrize("layout", ["partial_config_only", "missing_shard", "single_file", "sharded"])
+def test_gemma4_recipe_validates_embedded_draft_files_before_selecting(monkeypatch, tmp_path, layout):
+    import huggingface_hub
+    from hyperflare_recipes.recipes.gemma4.config import ASSISTANT_REPOSITORIES, DRAFT_DIRECTORY
+
+    embedded = tmp_path / DRAFT_DIRECTORY
+    embedded.mkdir()
+    (embedded / "config.json").write_text("{}")
+    if layout == "single_file":
+        (embedded / "model.safetensors").write_text("")
+    elif layout in ("missing_shard", "sharded"):
+        (embedded / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"w": "model-00001-of-00002.safetensors"}})
+        )
+        if layout == "sharded":
+            (embedded / "model-00001-of-00002.safetensors").write_text("")
+
+    downloads = []
+    monkeypatch.setattr(
+        huggingface_hub,
+        "snapshot_download",
+        lambda repo, **kw: downloads.append((repo, kw)) or str(tmp_path / "hub_assistant"),
+    )
+    seen = []
+    monkeypatch.setattr(
+        "hyperflare_recipes.recipes.gemma4.bootstrap.prepare",
+        lambda snapshot, config, **kw: seen.append(config) or "ok",
+    )
+
+    model = resolve("gemma-4-26b-a4b-nvfp4")
+    gpu = planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0", 96 << 30, 95 << 30, (12, 0))
+    plan = planning.fit(model.recipe, model.checkpoint, (gpu,), parameters=model.recipe.parameters, reserve_bytes=0)
+    assert model.recipe.prepare(tmp_path, plan, compile_forwards=True, kernel_cache=None, progress=None) == "ok"
+
+    config = seen.pop()
+    expect_embedded = layout in ("single_file", "sharded")
+    assert config.draft_is_embedded is expect_embedded
+    assert config.draft_source == ASSISTANT_REPOSITORIES[2816]
+    if expect_embedded:
+        assert config.draft_checkpoint == str(embedded)
+        assert downloads == []
+    else:
+        assert config.draft_checkpoint == str(tmp_path / "hub_assistant")
+        assert len(downloads) == 1 and downloads[0][0] == ASSISTANT_REPOSITORIES[2816][0]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "peer_download",
+        "peer_config_only_downloads",
+        "peer_local_subdir",
+        "peer_embedded_missing",
+        "peer_inferred_source",
+        "rank0_no_download",
+    ],
+)
+def test_gemma4_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components.draft_snapshot import SINGLE_FILE_DRAFT_ALLOW_PATTERNS
+    from hyperflare_recipes.recipes.gemma4 import bootstrap
+    from hyperflare_recipes.recipes.gemma4.config import ASSISTANT_REPOSITORIES, DRAFT_DIRECTORY
+
+    class _StopAfterLoad(RuntimeError):
+        pass
+
+    model_snapshot = tmp_path / "gemma4_model"
+    model_snapshot.mkdir()
+    (model_snapshot / "config.json").write_text(json.dumps(_moe_26b_raw()))
+
+    rank0_real = tmp_path / "rank0_mount" / "assistant_cache"
+    if case == "peer_config_only_downloads":
+        rank0_real.mkdir(parents=True)
+        (rank0_real / "config.json").write_text("{}")
+    rank0_link = tmp_path / "rank0_assistant_link"
+    rank0_link.symlink_to(rank0_real)
+
+    peer_hub_draft = tmp_path / "peer_hub_assistant"
+    peer_hub_draft.mkdir()
+    peer_hub_link = tmp_path / "peer_hub_assistant_link"
+    peer_hub_link.symlink_to(peer_hub_draft)
+    peer_hub_cache = str(tmp_path / "peer_hf_cache")
+    rank0_hub_cache = tmp_path / "rank0_only_hf_cache"
+    monkeypatch.setenv("HF_HUB_CACHE", peer_hub_cache)
+
+    if case in ("peer_local_subdir", "peer_download"):
+        bundled = model_snapshot / DRAFT_DIRECTORY
+        bundled.mkdir()
+        (bundled / "config.json").write_text("{}")
+        (bundled / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"w": "model-00001-of-00002.safetensors"}})
+        )
+        (bundled / "model-00001-of-00002.safetensors").write_text("")
+
+    downloads = []
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: downloads.append((repo, kw)) or str(peer_hub_link),
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(
+        bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda _p: SimpleNamespace(shards=(), shard_paths=()),
+    )
+
+    seen_draft = []
+
+    def fake_load(*a, draft_checkpoint=None, **kw):
+        seen_draft.append(draft_checkpoint)
+        raise _StopAfterLoad()
+
+    monkeypatch.setattr(bootstrap.ModelWeights, "load", staticmethod(fake_load))
+
+    expected_repo, expected_rev = ASSISTANT_REPOSITORIES[2816]
+    config = bootstrap.PreparationConfig(
+        parameters=RECIPE.parameters,
+        devices=(0, 0),
+        hosts=("spark-0", "spark-1"),
+        hub_cache=rank0_hub_cache,
+        draft_checkpoint=str(rank0_link),
+        draft_is_embedded=(case in ("peer_local_subdir", "peer_embedded_missing")),
+        draft_source=None if case == "peer_inferred_source" else (expected_repo, expected_rev),
+    )
+
+    if case == "peer_embedded_missing":
+        with pytest.raises(FileNotFoundError, match="embedded draft checkpoint"):
+            bootstrap.prepare_rank(model_snapshot, config, rank=1, group=object())
+        assert downloads == []
+        return
+
+    with pytest.raises(_StopAfterLoad):
+        bootstrap.prepare_rank(
+            model_snapshot,
+            config,
+            rank=0 if case == "rank0_no_download" else 1,
+            group=object(),
+        )
+
+    assert len(seen_draft) == 1
+    if case in ("peer_download", "peer_config_only_downloads", "peer_inferred_source"):
+        assert seen_draft[0] == peer_hub_draft.resolve()
+        assert downloads == [
+            (
+                expected_repo,
+                {
+                    "revision": expected_rev,
+                    "cache_dir": peer_hub_cache,
+                    "allow_patterns": SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+                },
+            )
+        ]
+    elif case == "peer_local_subdir":
+        assert seen_draft[0] == (model_snapshot / DRAFT_DIRECTORY).resolve()
+        assert downloads == []
+    else:
+        assert seen_draft[0] == rank0_real.resolve()
+        assert downloads == []
 

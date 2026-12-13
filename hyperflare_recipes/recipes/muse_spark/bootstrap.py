@@ -115,15 +115,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     shard = TensorParallelShard(rank, len(config.devices))
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
+    draft_snapshot = Path(config.draft_snapshot).resolve() if config.dflash else None
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
         from hyperflare_recipes.components.model import validate_max_position_embeddings
         validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="Muse Spark")
         headers = [s.header_sha256 for s in manifest.shards]
-        draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(config.draft_snapshot).shards]
+        draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(draft_snapshot).shards]
                          if config.dflash else [])
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
-        core_storage=core_storage, draft_snapshot=config.draft_snapshot if config.dflash else None)
+        core_storage=core_storage, draft_snapshot=draft_snapshot)
     del manifest
     release_unused()
     layout = continuation_layout(weights.config, shard, dflash=config.dflash)

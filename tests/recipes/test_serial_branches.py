@@ -141,7 +141,7 @@ def test_glm_kda_gate_chain_overlaps_input_projections_or_follows_them(monkeypat
             return super().__call__(source)
 
     class GateOverlap:
-        def start(self, source):
+        def start(self, source, *, anchors=()):
             launches.append("fork")
             return SimpleNamespace(source=source)
 

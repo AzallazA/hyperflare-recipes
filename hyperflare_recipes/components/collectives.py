@@ -474,7 +474,7 @@ class ConcurrentAllReduce:
         self.reduce.functional(session=session)
         return self
 
-    def start(self, source, output=None, *, dependencies=()):
+    def start(self, source, output=None, *, dependencies=(), anchors=()):
         if output is None:
             output = self.reduce.output
         if output is None:
@@ -483,6 +483,8 @@ class ConcurrentAllReduce:
         send = source.clone() if self.reduce.concurrent_input is None else source
         deps = list(dependencies)
         _start_all_reduce(send, output, deps, self.reduce.handle, self.stream_handle)
+        for anchor in anchors:
+            order_barrier(anchor, [output])
         return PendingAllReduce(send, output, deps)
 
     def finish(self, pending, dependency):
@@ -531,7 +533,7 @@ class ConcurrentChunkedAllReduce:
         self.output_layout = ((self.rows, *shape[1:]), stride, dtype)
         return self
 
-    def start(self, source, output=None, *, dependencies=()):
+    def start(self, source, output=None, *, dependencies=(), anchors=()):
         if source.shape[0] != self.rows:
             raise ValueError(f"source has {source.shape[0]} rows, expected {self.rows}")
         if output is None:
@@ -547,7 +549,10 @@ class ConcurrentChunkedAllReduce:
             chunk_deps = deps if prev is None else [*deps, prev]
             _start_all_reduce(send[begin:end], output[begin:end], chunk_deps, part.reduce.handle, part.stream_handle)
             prev = output[begin:end]
-        join_deps = deps if prev is None else [*deps, prev]
+        assert prev is not None
+        for anchor in anchors:
+            order_barrier(anchor, [prev])
+        join_deps = [*deps, prev]
         return PendingAllReduce(send, output, join_deps)
 
     def finish(self, pending, dependency):
@@ -862,7 +867,7 @@ class ConcurrentReduceScatter:
         self.reduce.functional(session=session)
         return self
 
-    def start(self, source, output=None, *, dependencies=(), clone=True):
+    def start(self, source, output=None, *, dependencies=(), clone=True, anchors=()):
         if output is None:
             output = self.reduce.output
         if output is None:
@@ -871,6 +876,8 @@ class ConcurrentReduceScatter:
         send = source.clone() if (clone and self.reduce.concurrent_input is None) else source
         deps = list(dependencies)
         _start_reduce_scatter(send, output, deps, self.reduce.handle, self.stream_handle)
+        for anchor in anchors:
+            order_barrier(anchor, [output])
         return PendingReduceScatter(send, output, deps)
 
     def finish(self, pending, dependency):
@@ -1485,7 +1492,7 @@ class _ConcurrentAllToAll:
         self.all_to_all.functional(session=session)
         return self
 
-    def start(self, source, output=None, *, dependencies=(), clone=True):
+    def start(self, source, output=None, *, dependencies=(), clone=True, anchors=()):
         if output is None:
             output = self.all_to_all.output
         if output is None:
@@ -1494,6 +1501,8 @@ class _ConcurrentAllToAll:
         send = source.clone() if (clone and self.all_to_all.concurrent_input is None) else source
         deps = list(dependencies)
         self._launch_start(send, output, deps)
+        for anchor in anchors:
+            order_barrier(anchor, [output])
         return self._pending_cls(send, output, deps)
 
     def finish(self, pending, dependency):
@@ -2087,13 +2096,15 @@ class ConcurrentAllGather:
         self.gather.functional(session=session)
         return self
 
-    def start(self, source, *, dependencies=()):
+    def start(self, source, *, dependencies=(), anchors=()):
         output = self.gather.output
         if output is None:
             shape, stride, dtype = self.gather.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         dependencies = [*self.gather.dependencies, *dependencies]
         _start_all_gather(source, output, dependencies, self.gather.handle, self.stream_handle)
+        for anchor in anchors:
+            order_barrier(anchor, [output])
         return PendingAllGather(source, output, dependencies)
 
     def finish(self, pending, dependency):

@@ -236,6 +236,11 @@ def _expert_scale_vectors(
     return vectors
 
 
+def excluded_weight_components(*, language_model_only: bool = False) -> tuple[str, ...]:
+    """Return manifest components omitted from GPU decoder weight loading."""
+    return ("mtp", "ple_tables", "vision") if language_model_only else ("mtp", "ple_tables")
+
+
 class QwenWeightLoader(DirectWeightLoader):
     """Direct checkpoint transfers and explicit, bounded b12x weight preparation.
 
@@ -245,11 +250,12 @@ class QwenWeightLoader(DirectWeightLoader):
     layer of GPU staging for partitioning and native-layout preparation.
     """
 
-    # Class default preserved for lightweight test subclasses that bypass __init__.
+    # Class defaults preserved for lightweight test subclasses that bypass __init__.
     online_mxfp8: bool = False
+    language_model_only: bool = False
 
     def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False,
-                 expert_scale_compression=None, online_mxfp8=False, **kwargs):
+                 expert_scale_compression=None, online_mxfp8=False, language_model_only=False, **kwargs):
         super().__init__(*args, **kwargs)
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Qwen expert scale compression must be None or 'csf'")
@@ -257,6 +263,7 @@ class QwenWeightLoader(DirectWeightLoader):
         self.force_moe_decode_a16 = force_moe_decode_a16
         self.expert_scale_compression = expert_scale_compression
         self.online_mxfp8 = bool(online_mxfp8)
+        self.language_model_only = bool(language_model_only)
         self.geometry = getattr(self.manifest, "geometry", QWEN38_GEOMETRY)
 
     @cached_property
@@ -268,9 +275,10 @@ class QwenWeightLoader(DirectWeightLoader):
         return qwen38_quantized_layers(raw, self.geometry)
 
     def _selected_names(self):
+        excluded = excluded_weight_components(language_model_only=self.language_model_only)
         return {
             name for name, tensor in self.manifest.tensors.items()
-            if tensor.component not in ("mtp", "ple_tables")
+            if tensor.component not in excluded
             and (self.prefixes is None or name.startswith(self.prefixes))
         }
 

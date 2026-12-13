@@ -295,8 +295,8 @@ def test_model_weights_load_allocates_and_shares_one_scale_scratch(monkeypatch):
     class FakeLoader:
         def __init__(self, manifest, device, *, progress=None, shard=None,
                      force_moe_decode_a16=False, expert_scale_compression=None,
-                     online_mxfp8=False):
-            del online_mxfp8
+                     online_mxfp8=False, language_model_only=False):
+            del online_mxfp8, language_model_only
             loader_compressions.append(expert_scale_compression)
 
         def __enter__(self):

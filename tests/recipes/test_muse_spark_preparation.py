@@ -5,6 +5,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 from google.protobuf.json_format import ParseDict
 
 from hyperflare_recipes.components.paged_batch import BatchInputs
@@ -96,3 +97,66 @@ def test_dflash_catalog_covers_width_one_and_packed_full_depth(tmp_path):
     ordinary = PreparationConfig()
     assert not ordinary.speculative_round_shapes
     assert ordinary.decode_tokens == ordinary.decode_samples == 4
+
+
+def test_muse_spark_preparation_config_keeps_single_host_device_uniqueness_and_resolves_symlink(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from pathlib import Path
+    import torch
+
+    from hyperflare_recipes.components import model as model_mod
+    from hyperflare_recipes.recipes.muse_spark import bootstrap
+    from hyperflare_recipes.recipes.muse_spark.recipe import RECIPE
+
+    with pytest.raises(ValueError, match="eight distinct GPUs"):
+        bootstrap.PreparationConfig(devices=(0, 1, 2, 3, 0, 1, 2, 3))
+
+    class _StopAfterLoad(RuntimeError):
+        pass
+
+    model_snapshot = tmp_path / "muse_model"
+    model_snapshot.mkdir()
+    draft_real = tmp_path / "dflash_real"
+    draft_real.mkdir()
+    draft_link = tmp_path / "dflash_link"
+    draft_link.symlink_to(draft_real)
+
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda *a, **kw: pytest.fail("single-host Muse Spark preparation must not download from Hub in prepare_rank"),
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(model_mod, "validate_max_position_embeddings", lambda *a, **kw: None)
+
+    inspected = []
+
+    def fake_inspect(path):
+        inspected.append(Path(path))
+        return SimpleNamespace(metadata_path=model_snapshot, shards=())
+
+    monkeypatch.setattr(bootstrap, "inspect_indexed_checkpoint", fake_inspect)
+
+    seen_draft = []
+
+    def fake_load(*a, draft_snapshot=None, **kw):
+        seen_draft.append(draft_snapshot)
+        raise _StopAfterLoad()
+
+    monkeypatch.setattr(bootstrap.ModelWeights, "load", staticmethod(fake_load))
+
+    params = replace(
+        RECIPE.parameters,
+        speculation=replace(RECIPE.speculation, token_capacity=32),
+    )
+    config = bootstrap.PreparationConfig(
+        parameters=params,
+        devices=tuple(range(8)),
+        draft_snapshot=draft_link,
+    )
+
+    with pytest.raises(_StopAfterLoad):
+        bootstrap.prepare_rank(model_snapshot, config, rank=0, group=object(), core_storage=object())
+
+    expected = draft_real.resolve()
+    assert inspected == [model_snapshot.resolve(), expected]
+    assert seen_draft == [expected]

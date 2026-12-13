@@ -36,16 +36,17 @@ def download_draft_checkpoint(
     snapshot: Path | None = None,
     *,
     cache_dir: Path | None = None,
+    source: tuple[str, str, str | None] | None = None,
 ) -> Path:
     """Resolve or download the pinned LiLiCorr draft checkpoint directory."""
     from huggingface_hub import snapshot_download
-
-    repo, rev, subdir = draft_source(repository, snapshot)
-    patterns = (
-        (f"{subdir}/config.json", f"{subdir}/model.safetensors")
-        if subdir is not None
-        else ("config.json", "model.safetensors")
+    from hyperflare_recipes.components.draft_snapshot import (
+        SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+        prefix_draft_allow_patterns,
     )
+
+    repo, rev, subdir = draft_source(repository, snapshot) if source is None else source
+    patterns = prefix_draft_allow_patterns(SINGLE_FILE_DRAFT_ALLOW_PATTERNS, subdir)
     root = Path(snapshot_download(repo, revision=rev, cache_dir=cache_dir, allow_patterns=patterns))
     return root / subdir if subdir is not None else root
 

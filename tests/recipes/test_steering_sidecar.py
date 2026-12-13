@@ -297,7 +297,7 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             def __init__(self, out: torch.Tensor) -> None:
                 self._out = out
 
-            def start(self, x, *, dependencies=(), copy_input=False):
+            def start(self, x, *, dependencies=(), copy_input=False, anchors=()):
                 return SimpleNamespace(output=self._out)
 
             def finish(self, pending, dep):
@@ -1362,7 +1362,7 @@ def _make_qwen38_decoder_stub(
             self.rows_out = rows_out
             self.slice_indices = slice_indices
 
-        def start(self, x, *, dependencies=()):
+        def start(self, x, *, dependencies=(), anchors=()):
             return x
 
         def finish(self, pending, dep, *, dependencies=()):

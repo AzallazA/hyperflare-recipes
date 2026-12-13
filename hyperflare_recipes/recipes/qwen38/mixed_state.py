@@ -36,8 +36,12 @@ def role_inputs(inputs, tokens):
         live_rows=torch.zeros_like(inputs.live_rows),
         query_lengths=torch.zeros_like(inputs.query_lengths),
         token_ids=torch.full_like(inputs.token_ids[:tokens], 248044),
-        prefill_positions=torch.zeros_like(inputs.prefill_positions[:tokens]),
-        vision_token_indices=torch.full_like(inputs.vision_token_indices[:tokens], -1),
+        prefill_positions=(
+            None if inputs.prefill_positions is None else torch.zeros_like(inputs.prefill_positions[:tokens])
+        ),
+        vision_token_indices=(
+            None if inputs.vision_token_indices is None else torch.full_like(inputs.vision_token_indices[:tokens], -1)
+        ),
         sample_enabled=torch.zeros_like(inputs.sample_enabled))
 
 
@@ -121,8 +125,10 @@ class MixedPacking:
         self.prompt_indices.copy_((self.cu[row] + self.p).clamp(0, self.tokens - 1))
         self.prompt_valid.copy_(present & (self.p < p.query_lengths[0]))
         p.token_ids.copy_(torch.where(self.prompt_valid, i.token_ids[self.prompt_indices], 248044))
-        p.prefill_positions.copy_(i.prefill_positions[self.prompt_indices])
-        p.vision_token_indices.copy_(torch.where(self.prompt_valid, i.vision_token_indices[self.prompt_indices], -1))
+        if p.prefill_positions is not None and i.prefill_positions is not None:
+            p.prefill_positions.copy_(i.prefill_positions[self.prompt_indices])
+        if p.vision_token_indices is not None and i.vision_token_indices is not None:
+            p.vision_token_indices.copy_(torch.where(self.prompt_valid, i.vision_token_indices[self.prompt_indices], -1))
         d.row_slot_ids[:self.batch].copy_(torch.where(self.rows == i.prefill_row[0], -1, i.row_slot_ids[:self.batch]))
         d.row_generations[:self.batch].copy_(i.row_generations[:self.batch])
         d.query_lengths[:self.batch].copy_(torch.where(self.rows == i.prefill_row[0], 0, lengths))

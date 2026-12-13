@@ -60,11 +60,30 @@ _GRAPH_BYTES = {1: 7168 << 20, 2: 8000 << 20, 4: 8576 << 20}
 # TP1 reserve reflects measured SM120 Qwen4-35B capture pool (~710 MiB); TP2/TP4 retain conservative defaults.
 _GRAPH_BYTES_QWEN4_35B = {1: 2560 << 20, 2: 5632 << 20, 4: 6144 << 20}
 _MOE_DECODE_A16_INTERMEDIATE_WIDTH = 640
+# Fixed VisionInputs upload buffers (16,384 patches), per-slot 16,384-vector BF16 feature arenas,
+# and replicated model.visual.* tower weights per rank.
+_VISION_INPUT_BYTES = 101_711_900
+_VISION_FEATURES = 16_384
+_VISION_TOWER_BYTES_QWEN38 = 326_652_352
+_VISION_TOWER_BYTES_QWEN4_35B = 325_324_224
 
 
-def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating, target_layers=_TARGET_PAGE_LAYERS):
+def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating, target_layers=_TARGET_PAGE_LAYERS,
+           vision_width=QWEN38_GEOMETRY.vision_out_hidden_size,
+           vision_tower_bytes=_VISION_TOWER_BYTES_QWEN38, world_size=1):
     layers = target_layers + int(speculating)
-    return RankCosts(state_row_bytes, layers * page_layer_bytes, graph_bytes)
+    slot_bytes = _VISION_FEATURES * vision_width * 2
+    base_graph_bytes = graph_bytes - (_VISION_INPUT_BYTES + 4 * slot_bytes)
+    # Checkpoint.device_bytes // world_size covers one shard of model.visual.*;
+    # add the replicated remainder here so TP>1 vision plans budget the full per-rank vision tower.
+    replicated_tower_remainder = vision_tower_bytes - (vision_tower_bytes // world_size)
+    return RankCosts(
+        state_row_bytes,
+        layers * page_layer_bytes,
+        base_graph_bytes,
+        vision_bytes=_VISION_INPUT_BYTES + replicated_tower_remainder,
+        vision_slot_bytes=slot_bytes,
+    )
 
 
 def _geometry_for_context(context: ParameterContext):
@@ -313,6 +332,17 @@ class Qwen38Parameters(RecipeParameters):
             # pre-quantized in checkpoints (in_proj_ba, indexer.index_qk_proj, shared_expert)
             # are not subtracted here so pre-quantized checkpoints are never underestimated.
             weights_bytes = max(1, weights_bytes - _target_head_mxfp8_savings(g) // context.world_size)
+        if (
+            context.world_size
+            and self.vision is not None
+            and self.vision.effective_image_concurrency(self.max_concurrency) == 0
+        ):
+            vision_tower = (
+                _VISION_TOWER_BYTES_QWEN4_35B
+                if g is QWEN4_35B_GEOMETRY
+                else _VISION_TOWER_BYTES_QWEN38
+            )
+            weights_bytes = max(1, weights_bytes - vision_tower // context.world_size)
         return weights_bytes
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
@@ -541,26 +571,26 @@ RECIPE = Recipe(
             method="mtp",
             supported_methods=("mtp", "dflash2"),
         ),
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
     ),
     verification_rows=0,
     ranks=MappingProxyType({
-        1: _costs(122_014_720, 69_632, _GRAPH_BYTES[1], speculating=True),
-        2: _costs(61_246_464, 36_864, _GRAPH_BYTES[2], speculating=True),
-        4: _costs(31_091_712, 36_864, _GRAPH_BYTES[4], speculating=True),
+        1: _costs(122_014_720, 69_632, _GRAPH_BYTES[1], speculating=True, world_size=1),
+        2: _costs(61_246_464, 36_864, _GRAPH_BYTES[2], speculating=True, world_size=2),
+        4: _costs(31_091_712, 36_864, _GRAPH_BYTES[4], speculating=True, world_size=4),
     }),
     plain_ranks=MappingProxyType({
-        1: _costs(116_505_344, 69_632, _GRAPH_BYTES[1], speculating=False),
-        2: _costs(58_383_104, 36_864, _GRAPH_BYTES[2], speculating=False),
-        4: _costs(29_518_592, 36_864, _GRAPH_BYTES[4], speculating=False),
+        1: _costs(116_505_344, 69_632, _GRAPH_BYTES[1], speculating=False, world_size=1),
+        2: _costs(58_383_104, 36_864, _GRAPH_BYTES[2], speculating=False, world_size=2),
+        4: _costs(29_518_592, 36_864, _GRAPH_BYTES[4], speculating=False, world_size=4),
     }),
     speculative_methods=MappingProxyType({
         "dflash2": SpeculativeMethod(MappingProxyType({
-            1: _costs(142_821_120, 69_632, _GRAPH_BYTES[1] + (1 << 30), speculating=False),
-            2: _costs(71_632_640, 36_864, _GRAPH_BYTES[2] + (1 << 30), speculating=False),
-            4: _costs(36_235_008, 36_864, _GRAPH_BYTES[4] + (1 << 30), speculating=False),
+            1: _costs(142_821_120, 69_632, _GRAPH_BYTES[1] + (1 << 30), speculating=False, world_size=1),
+            2: _costs(71_632_640, 36_864, _GRAPH_BYTES[2] + (1 << 30), speculating=False, world_size=2),
+            4: _costs(36_235_008, 36_864, _GRAPH_BYTES[4] + (1 << 30), speculating=False, world_size=4),
         }), draft_bytes=draft_spec(QWEN38_GEOMETRY).weight_bytes, label="DFlash2", mixed_prefill=False),
     }),
     max_images=4,
@@ -637,7 +667,7 @@ QWEN4_35B_RECIPE = Recipe(
             method="mtp",
             supported_methods=("mtp", "dflash2"),
         ),
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
         tiered_moe_offload=_QwenOffloadParameters(
@@ -646,20 +676,38 @@ QWEN4_35B_RECIPE = Recipe(
     ),
     verification_rows=0,
     ranks=MappingProxyType({
-        1: _costs(69_005_312, 69_632, _GRAPH_BYTES_QWEN4_35B[1], speculating=True, target_layers=10),
-        2: _costs(34_697_216, 36_864, _GRAPH_BYTES_QWEN4_35B[2], speculating=True, target_layers=10),
-        4: _costs(17_739_776, 36_864, _GRAPH_BYTES_QWEN4_35B[4], speculating=True, target_layers=10),
+        1: _costs(69_005_312, 69_632, _GRAPH_BYTES_QWEN4_35B[1], speculating=True, target_layers=10,
+                  vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                  vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=1),
+        2: _costs(34_697_216, 36_864, _GRAPH_BYTES_QWEN4_35B[2], speculating=True, target_layers=10,
+                  vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                  vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=2),
+        4: _costs(17_739_776, 36_864, _GRAPH_BYTES_QWEN4_35B[4], speculating=True, target_layers=10,
+                  vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                  vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=4),
     }),
     plain_ranks=MappingProxyType({
-        1: _costs(65_255_680, 69_632, _GRAPH_BYTES_QWEN4_35B[1], speculating=False, target_layers=10),
-        2: _costs(32_733_440, 36_864, _GRAPH_BYTES_QWEN4_35B[2], speculating=False, target_layers=10),
-        4: _costs(16_636_160, 36_864, _GRAPH_BYTES_QWEN4_35B[4], speculating=False, target_layers=10),
+        1: _costs(65_255_680, 69_632, _GRAPH_BYTES_QWEN4_35B[1], speculating=False, target_layers=10,
+                  vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                  vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=1),
+        2: _costs(32_733_440, 36_864, _GRAPH_BYTES_QWEN4_35B[2], speculating=False, target_layers=10,
+                  vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                  vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=2),
+        4: _costs(16_636_160, 36_864, _GRAPH_BYTES_QWEN4_35B[4], speculating=False, target_layers=10,
+                  vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                  vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=4),
     }),
     speculative_methods=MappingProxyType({
         "dflash2": SpeculativeMethod(MappingProxyType({
-            1: _costs(74_087_168, 69_632, _GRAPH_BYTES_QWEN4_35B[1] + (1 << 30), speculating=False, target_layers=10),
-            2: _costs(37_223_168, 36_864, _GRAPH_BYTES_QWEN4_35B[2] + (1 << 30), speculating=False, target_layers=10),
-            4: _costs(20_265_728, 36_864, _GRAPH_BYTES_QWEN4_35B[4] + (1 << 30), speculating=False, target_layers=10),
+            1: _costs(74_087_168, 69_632, _GRAPH_BYTES_QWEN4_35B[1] + (1 << 30), speculating=False, target_layers=10,
+                      vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                      vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=1),
+            2: _costs(37_223_168, 36_864, _GRAPH_BYTES_QWEN4_35B[2] + (1 << 30), speculating=False, target_layers=10,
+                      vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                      vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=2),
+            4: _costs(20_265_728, 36_864, _GRAPH_BYTES_QWEN4_35B[4] + (1 << 30), speculating=False, target_layers=10,
+                      vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                      vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=4),
         }), draft_bytes=draft_spec(QWEN4_35B_GEOMETRY).weight_bytes, label="DFlash2", mixed_prefill=False),
     }),
     max_images=4,

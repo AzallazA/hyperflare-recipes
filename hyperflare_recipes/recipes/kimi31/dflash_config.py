@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import math
 
 
+DRAFT_DIRECTORY = "dflash2"
 REPOSITORY = "RadixArk/Kimi-K3.1-Dflash2-Preview"
 REVISION = "ea257b38a8ee755b65287bb8ccd0938b519ce26b"
 WEIGHT_BYTES = 5_569_622_016

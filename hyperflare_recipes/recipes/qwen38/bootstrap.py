@@ -36,10 +36,12 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from hyperflare_recipes.components.collectives import (
+    DMA_PREFILL_TOKENS,
     create_all_gather_runtime,
     create_all_reduce_runtime,
     create_prefill_dma_all_reduce_runtime,
     create_result_broadcast_runtime,
+    one_shot_all_reduce_tokens,
 )
 from ignition.components.capacity import speculative_token_capacity, batch_capacities, request_capacity, serving_modes
 from ignition.components.sampling import AdmissionBuffers
@@ -102,7 +104,7 @@ from ignition.preparation.bootstrap import BasePreparationConfig
 
 
 # Prefill chunks of at least this many tokens all-reduce through the copy-engine ring.
-_DMA_PREFILL_TOKENS = 1024
+_DMA_PREFILL_TOKENS = DMA_PREFILL_TOKENS
 _LOGPROB_GATHER_COLUMNS = 512
 
 
@@ -112,7 +114,7 @@ def _default_parameters() -> Qwen38Parameters:
         max_concurrency_limit=64,
         prefill_chunk=4096,
         speculation=None,
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
     )
@@ -249,6 +251,16 @@ class PreparationConfig(BasePreparationConfig):
         if self.steering_sidecar is not None and self.shard_hyperconnections:
             raise ValueError("--steering-sidecar cannot accompany --shard-hyperconnections")
         request_capacity(self.max_active)
+        if type(self.language_model_only) is not bool:
+            raise TypeError("language_model_only must be a boolean")
+        if type(self.image_concurrency) is not int or self.image_concurrency < 0:
+            raise ValueError("image concurrency must be a non-negative integer")
+        if self.language_model_only and self.image_concurrency:
+            raise ValueError("--language-model-only cannot accompany positive image concurrency")
+        if self.image_concurrency:
+            from ignition.components.capacity import image_capacity
+
+            image_capacity(self.max_active, self.image_concurrency)
         for name in ("device", "context", "prefill_chunk_size", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
                 raise TypeError(f"{name} must be an integer")
@@ -389,6 +401,7 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
             force_moe_decode_a16=config.force_moe_decode_a16,
             expert_scale_compression=config.expert_scale_compression,
             shard_hyperconnections=config.shard_hyperconnections,
+            **({"language_model_only": True} if config.image_concurrency == 0 else {}),
             **({} if config.target_head_quantization is None else {
                 "target_head_quantization": config.target_head_quantization}))
         if config.tiered_moe_offload.enabled:
@@ -470,6 +483,56 @@ class _CollectiveRuntimes(NamedTuple):
     logprob_gather: object = None
     qsa_decode_gather: object = None
     qsa_prefill_gather: object = None
+
+
+def _tail_all_reduce_rows(geometry: QwenGeometry, *, world_size: int, reduction_width: int) -> int:
+    """Minimum one-shot rows needed to fit the packed single-row tail reduction payload."""
+    align = 64 * world_size
+    tail_cols = (geometry.hidden_size + geometry.residual_width + geometry.hc_count + align - 1) // align * align
+    return (tail_cols + reduction_width - 1) // reduction_width
+
+
+def _sized_one_shot_tokens(
+    config: PreparationConfig,
+    *,
+    geometry: QwenGeometry,
+    world_size: int,
+    reduction_width: int,
+    draft_rows: int = 0,
+    uses_prefill_dma: bool = True,
+) -> int:
+    """Compute the single-host one-shot all-reduce token bound from actual Qwen3.8 callers."""
+    decode_tokens = (
+        max((packed for _, _, packed in config.speculative_round_shapes), default=config.request_capacity)
+        if config.mtp
+        else config.request_capacity
+    )
+    mixed_max_tokens = max((p + (b - 1) * w for _, b, w, p in config.mixed_shapes), default=0)
+    tail_rows = _tail_all_reduce_rows(geometry, world_size=world_size, reduction_width=reduction_width)
+    if uses_prefill_dma:
+        return one_shot_all_reduce_tokens(
+            decode_tokens=max(decode_tokens, config.request_capacity),
+            prefill_capacities=config.prefill_capacities,
+            dma_threshold=_DMA_PREFILL_TOKENS,
+            draft_tokens=draft_rows,
+            prompt_logprobs=config.prompt_logprobs,
+            extra_tokens=max(mixed_max_tokens, tail_rows),
+        )
+    return max(config.token_capacity, draft_rows, tail_rows)
+
+
+def _decoder_collectives(
+    collectives: dict[str, object],
+    *,
+    mode: str,
+    capacity: int,
+    collective,
+    prefill_collective,
+) -> dict[str, object]:
+    """Bind the all-reduce runtime and barrier runtime for one Qwen3.8 decoder graph."""
+    if prefill_collective is not None and mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS:
+        return {**collectives, "runtime": prefill_collective, "barrier_runtime": collective}
+    return dict(collectives)
 
 
 def _collective_runtimes(
@@ -586,9 +649,6 @@ def _collective_runtimes(
             qsa_prefill_gather=collective if qsa_prefill_max_rows > 0 else None,
         )
     ipc = None if core_storage is None else core_storage.peer_storage
-    collective = create_all_reduce_runtime(
-        group, device, max_tokens=max(config.token_capacity, draft_rows), hidden_size=reduction_width, ipc=ipc
-    )
     prefill = (
         create_prefill_dma_all_reduce_runtime(
             group,
@@ -600,6 +660,17 @@ def _collective_runtimes(
         )
         if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS
         else None
+    )
+    one_shot_tokens = _sized_one_shot_tokens(
+        config,
+        geometry=g,
+        world_size=world_size,
+        reduction_width=reduction_width,
+        draft_rows=draft_rows,
+        uses_prefill_dma=prefill is not None,
+    )
+    collective = create_all_reduce_runtime(
+        group, device, max_tokens=one_shot_tokens, hidden_size=reduction_width, ipc=ipc
     )
     vocabulary = create_all_gather_runtime(group, device, max_rows=vocabulary_rows, columns=g.vocab_size, ipc=ipc)
     result = create_result_broadcast_runtime(group, device, layouts=result_layouts, ipc=ipc)
@@ -722,7 +793,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             include_replicated_row_shard=include_replicated_row_shard,
             steering_sidecar=config.steering_sidecar,
             online_mxfp8=target_online_mxfp8,
-            target_head_quantization=config.target_head_quantization)
+            target_head_quantization=config.target_head_quantization,
+            language_model_only=config.image_concurrency == 0)
         if config.target_head_quantization is not None and (
             not isinstance(weights.target_lm_head, torch.Tensor)
             or weights.target_lm_head.dtype != torch.bfloat16
@@ -858,6 +930,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                    "force_moe_decode_a16": config.force_moe_decode_a16,
                    "speculative_method": config.speculative_method,
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
+                   **({"language_model_only": True} if config.image_concurrency == 0 else {}),
                    **({"online_mxfp8_scope": config.online_mxfp8_scope}
                       if config.online_mxfp8_scope != "all" else {}),
                    **({"expert_scale_compression": config.expert_scale_compression}
@@ -892,7 +965,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             )
             requests = DeviceRequestState.allocate(device, capacity=slots)
             sampling_workspace = None
-            inputs = DecoderInputs.allocate(device, context=config.context, tokens=config.token_capacity, capacity=slots, steering=has_steering)
+            has_vision = config.image_concurrency > 0
+            inputs = DecoderInputs.allocate(
+                device, context=config.context, tokens=config.token_capacity, capacity=slots,
+                steering=has_steering, vision=has_vision,
+            )
             scratch = DecoderScratch.allocate(config.token_capacity, device, sample_rows=sample_rows,
                 world_size=shard.world_size,
                 hyperconnection_lowrank=g.hc_lowrank // shard.world_size if config.shard_hyperconnections else g.hc_lowrank,
@@ -916,9 +993,15 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             from ignition.components.readiness import ReadinessTimings
             table.timings = ReadinessTimings.allocate(frame, 1)
             completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
-            features = VisionFeatureState.allocate(device, capacity=slots, image_slots=config.image_concurrency,
-                feature_slot=inputs.vision_feature_slot, width=g.vision_out_hidden_size)
-            vision_inputs = VisionInputs.allocate(device)
+            features = (
+                VisionFeatureState.allocate(
+                    device, capacity=slots, image_slots=config.image_concurrency,
+                    feature_slot=inputs.vision_feature_slot, width=g.vision_out_hidden_size,
+                )
+                if has_vision
+                else None
+            )
+            vision_inputs = VisionInputs.allocate(device) if has_vision else None
             vision_scratch = {}
             lookahead_inputs = (
                 LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
@@ -928,7 +1011,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 **(lookahead_inputs.buffers() if lookahead_inputs is not None else {}),
                 **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
                 **{f"state_{name}": getattr(transfer, name) for name in transfer.__dataclass_fields__},
-                **{name: getattr(vision_inputs, name) for name in vision_inputs.__dataclass_fields__},
+                **({name: getattr(vision_inputs, name) for name in vision_inputs.__dataclass_fields__}
+                   if vision_inputs is not None else {}),
                 "frame_index": frame, "submission_sequence": sequence, **completion.buffers(),
                 "sampling_grammar_mask": requests.grammar_mask, "state_pool": state.backing, "memory_capacity": state.memory_capacity}
             tiered.register_buffers(buffers)
@@ -966,7 +1050,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         terminal_capacities = _terminal_prefill_capacities(
             config.prefill_capacities, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),
         )
-        graph_count = (4 + len(graph_modes) * (prefill_graph_count(config.prefill_capacities, scoring)
+        graph_count = ((4 if has_vision else 0)
+                       + len(graph_modes) * (prefill_graph_count(config.prefill_capacities, scoring)
                                               + len(terminal_capacities)
                                               + 4 * len(config.batch_capacities))
                        + (len(config.batch_capacities) if False in graph_modes else 0)
@@ -984,24 +1069,25 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                                   packed_token_capacity=packed_token_capacity)
                 stage.update(advance=1)
 
-            vision_fields = (*vision_inputs.__dataclass_fields__, "vision_feature_slot")
-            for capacity in (16384, 4096, 1024, 256):
-                s = vision_scratch[capacity] = VisionScratch.allocate(
-                    capacity, device, out_hidden_size=g.vision_out_hidden_size,
-                )
-                handoff = PreparedVisionHandoff(vision_inputs, features, requests, s.output, completion, frame, sequence,
-                                               pixels=s.patches)
-                handoff.prepare()
-                with torch.device("meta"):
-                    module = Qwen4ExpVisionModel(weights.tree.config.vision_config)
-                module.eval().requires_grad_(False)
-                encoder = PreparedVision(module, s, handoff.metadata, weights.vision, session=session,
-                    name=f"vision{capacity}", projection_workspace=workspaces,
-                    attention_workspace=workspaces)
-                handoff.functional()
-                encoder.functional(session=session)
-                add(f"vision{capacity}", PreparedVisionGeneration(handoff, encoder), "vision", 1, capacity, vision_fields)
-                owners.extend((handoff, encoder))
+            if has_vision:
+                vision_fields = (*vision_inputs.__dataclass_fields__, "vision_feature_slot")
+                for capacity in (16384, 4096, 1024, 256):
+                    s = vision_scratch[capacity] = VisionScratch.allocate(
+                        capacity, device, out_hidden_size=g.vision_out_hidden_size,
+                    )
+                    handoff = PreparedVisionHandoff(vision_inputs, features, requests, s.output, completion, frame, sequence,
+                                                   pixels=s.patches)
+                    handoff.prepare()
+                    with torch.device("meta"):
+                        module = Qwen4ExpVisionModel(weights.tree.config.vision_config)
+                    module.eval().requires_grad_(False)
+                    encoder = PreparedVision(module, s, handoff.metadata, weights.vision, session=session,
+                        name=f"vision{capacity}", projection_workspace=workspaces,
+                        attention_workspace=workspaces)
+                    handoff.functional()
+                    encoder.functional(session=session)
+                    add(f"vision{capacity}", PreparedVisionGeneration(handoff, encoder), "vision", 1, capacity, vision_fields)
+                    owners.extend((handoff, encoder))
 
             for enabled in graph_modes:
                 suffix = "-no-mtp" if config.mtp and not enabled else ""
@@ -1023,15 +1109,17 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                 maintain_draft_state=enabled and has_mtp)
                             s = scratch.rows(capacity, rows)
                             injection = None
-                            if mode == "prefill":
+                            if mode == "prefill" and has_vision:
                                 injection = PreparedEmbeddingInjection(features, requests, inputs.vision_token_indices[:capacity],
                                     inputs.row_slot_ids, inputs.row_generations, inputs.query_lengths, inputs.live_rows,
                                     s.embedding, rows=rows)
                                 injection.prepare()
-                            decoder_collectives = (
-                                {**collectives, "runtime": prefill_collective, "barrier_runtime": collective}
-                                if prefill_collective is not None and mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS
-                                else dict(collectives)
+                            decoder_collectives = _decoder_collectives(
+                                collectives,
+                                mode=mode,
+                                capacity=capacity,
+                                collective=collective,
+                                prefill_collective=prefill_collective,
                             )
                             if (mode == "prefill" and qsa_prefill_gather_collective is not None
                                     and sharded_prefill_max_rows(prefill_chunk_size=capacity, world_size=shard.world_size) > 0):
@@ -1251,7 +1339,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             for layer, value in (final_cache or cache).items()
             for name in ("main_k_cache", "main_v_cache", "compressed_k_cache")]
         buffers["request_pending_token"] = requests.pending_token
-        image_spec = QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC
+        image_spec = (QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC) if has_vision else None
         server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
             "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config, steering_sha256=steering_hex),
             "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,

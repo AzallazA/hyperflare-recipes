@@ -22,6 +22,18 @@ SHARDED_DRAFT_ALLOW_PATTERNS: tuple[str, ...] = (
 )
 
 
+def prefix_draft_allow_patterns(
+    allow_patterns: tuple[str, ...],
+    repo_subdir: str | None = None,
+) -> tuple[str, ...]:
+    """Prefix relative Hub ``allow_patterns`` with ``repo_subdir`` when set."""
+    subdir = repo_subdir.strip("/") if repo_subdir is not None else ""
+    if not subdir:
+        return allow_patterns
+    prefix = f"{subdir}/"
+    return tuple(pattern if pattern.startswith(prefix) else f"{prefix}{pattern}" for pattern in allow_patterns)
+
+
 def has_draft_checkpoint_files(path: Path | str, *, allow_sharded: bool = False) -> bool:
     """Return True when ``path`` holds a complete draft checkpoint layout.
 
@@ -64,6 +76,7 @@ def resolve_draft_snapshot(
     allow_sharded: bool = False,
     local_subdir: Path | str | None = None,
     expect_local_subdir: bool = False,
+    repo_subdir: str | None = None,
 ) -> Path:
     """Return a readable local draft checkpoint directory on this rank.
 
@@ -80,7 +93,10 @@ def resolve_draft_snapshot(
       ``(repository, revision)``), the peer accepts rank zero's path when
       readable on a shared mount and otherwise downloads the pinned
       ``(repository, revision)`` into its own ``HF_HUB_CACHE``, never letting an
-      unrelated peer-local subdirectory shadow rank zero's Hub checkpoint.
+      unrelated peer-local subdirectory shadow rank zero's Hub checkpoint. When
+      ``repo_subdir`` is set, relative ``allow_patterns`` are prefixed with
+      ``repo_subdir`` for the download and that subdirectory inside the
+      downloaded Hub snapshot is returned.
     """
     local = Path(draft_snapshot)
     is_remote_peer = not (
@@ -108,11 +124,13 @@ def resolve_draft_snapshot(
     from huggingface_hub import snapshot_download
 
     resolved_cache = cache_dir if cache_dir is not None else os.environ.get("HF_HUB_CACHE")
-    return Path(
+    subdir = repo_subdir.strip("/") if repo_subdir is not None else ""
+    downloaded = Path(
         snapshot_download(
             repository,
             revision=revision,
             cache_dir=resolved_cache,
-            allow_patterns=allow_patterns,
+            allow_patterns=prefix_draft_allow_patterns(allow_patterns, subdir or None),
         )
     )
+    return downloaded / subdir if subdir else downloaded

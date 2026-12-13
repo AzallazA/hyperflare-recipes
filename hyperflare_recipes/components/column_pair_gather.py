@@ -262,19 +262,21 @@ class PreparedColumnPairGather:
         self.first = self.second = self.output_first = self.output_second = self.send = self.received = None
         return self
 
-    def start(self, first, second, *, dependencies=()):
+    def start(self, first, second, *, dependencies=(), anchors=()):
         if self.concurrent is None:
             raise ValueError("paired gather concurrency was not enabled")
         pending = []
         deps = tuple(dependencies)
-        for (begin, end), item in zip(self.bounds, self.concurrent, strict=True):
+        last_index = len(self.bounds) - 1
+        for idx, ((begin, end), item) in enumerate(zip(self.bounds, self.concurrent, strict=True)):
             count = end - begin
             send = torch.empty((count, self.columns), dtype=torch.bfloat16, device=first.device)
             _pack_columns(first[begin:end], second[begin:end], send, self.first_width)
+            chunk_anchors = anchors if idx == last_index else ()
             if self.island:
-                token = item.start(send, dependencies=deps, clone=False)
+                token = item.start(send, dependencies=deps, clone=False, anchors=chunk_anchors)
             else:
-                token = item.start(send, dependencies=deps)
+                token = item.start(send, dependencies=deps, anchors=chunk_anchors)
             pending.append((begin, end, token))
             deps = (token.output,)
         return PendingColumnPairGather(tuple(pending))

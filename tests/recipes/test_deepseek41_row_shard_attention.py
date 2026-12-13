@@ -1115,7 +1115,7 @@ def test_dcp_kv_gather_overlap_schedule_and_transpose_parity(st, pipelined_attn_
             self.fn = fn
             self.seen_shapes = []
 
-        def start(self, source, *, dependencies=()):
+        def start(self, source, *, dependencies=(), anchors=()):
             self.seen_shapes.append(tuple(source.shape))
             events.append(f"{self.tag}.start")
             return SimpleNamespace(source=source, output=self.fn(source), dependencies=dependencies)
@@ -1298,7 +1298,7 @@ def test_mla_wo_row_shard_dma_schedule_and_engram_ffn_window_overlap(monkeypatch
             self.fn = fn
             self.seen_shapes = []
 
-        def start(self, source, *, dependencies=()):
+        def start(self, source, *, dependencies=(), anchors=()):
             self.seen_shapes.append(tuple(source.shape))
             events.append(f"{self.tag}.start")
             return SimpleNamespace(source=source, output=self.fn(source), dependencies=dependencies)

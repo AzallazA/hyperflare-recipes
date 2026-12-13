@@ -73,19 +73,28 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     if plan.world_size == 1 and ranks is not None:
         raise ValueError("single-rank Nemotron-H preparation does not use a multi-host rendezvous")
     draft = None
+    resolved_draft_source = None
     if plan.speculation is not None:
-        from .draft_config import download_draft_checkpoint
+        from .draft_config import download_draft_checkpoint, draft_source
 
-        draft = str(download_draft_checkpoint(plan.checkpoint.repository, Path(snapshot), cache_dir=plan.hub_cache))
+        resolved_draft_source = draft_source(plan.checkpoint.repository, Path(snapshot))
+        draft = str(
+            download_draft_checkpoint(
+                plan.checkpoint.repository,
+                Path(snapshot),
+                cache_dir=plan.hub_cache,
+                source=resolved_draft_source,
+            )
+        )
     config = PreparationConfig(
         **common_preparation_kwargs(plan, compile_forwards=compile_forwards,
                                     kernel_cache=kernel_cache, retain_graphs=retain_graphs),
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         benchmark_selection=plan.benchmark_selection,
-        hub_cache=plan.hub_cache,
         draft_checkpoint=draft,
         nrv2_mock_mode=nrv2_mock_mode,
+        draft_source=resolved_draft_source,
     )
     if plan.world_size == 1:
         return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)

@@ -115,17 +115,14 @@
     advanced FlashInfer pin and matched TP4 SM120 PCIe export and
     serving runs pass parity and performance validation.
 
-[ ] Size the single-host Gemma 4 and non-mixed Qwen3.8 one-shot reductions
-    from the graph capacities that use them instead of the full prefill chunk.
-    Check Gemma 4 mixed and packed graphs and Qwen3.8 draft rows before
-    narrowing either allocation; keep full-chunk DMA capacity for large prefills.
-
-[ ] Qualify DeepSeek V4, MiMo V2 and Nemotron-H collective sizing on live
-    hardware. Run the TP4 PCIe channel-sizing test; export signed cores at
-    supported TP widths and replay with `flare run` on PCIe and multi-host RoCE.
-    Compare per-rank channel bytes and outputs against full-size channels for
-    small and large prefills, prompt scoring and drafting, including MiMo vision
-    reductions and full-chunk DFlash context gathers.
+[ ] Qualify DeepSeek V4, MiMo V2, Nemotron-H, Gemma 4 and Qwen3.8 collective
+    sizing on live hardware. Run the TP4 PCIe channel-sizing test; export
+    signed cores at supported TP widths and replay with `flare run` on PCIe
+    and multi-host RoCE. Compare per-rank channel bytes and outputs against
+    full-size channels for small and large prefills, prompt scoring and
+    drafting, including MiMo vision reductions, full-chunk DFlash context
+    gathers, Gemma 4 mixed and packed graphs, and Qwen3.8 DFlash2 draft rows
+    and tiered-offload fallback.
 
 [ ] Scope TP4 Simple peer-push all-reduce in FlashInfer/b12x: four-rank payload
     ownership, publication ordering, scratch/epoch reuse, and preparation-time
@@ -346,13 +343,15 @@
     checkpoint is gated and unavailable to the test environment. Close when the
     test passes against the checkpoint.
 
-[ ] Make the GLM-5.3 ring gather cost follow the context length. It runs every
-    window of the prepared slab at any context length, so with the ring selected a
-    prefill chunk whose whole context is below a few hundred positions is slower
-    than peer pull by up to about 1 ms at a 1,048,576-position slab. Close when
-    the ring's per-chunk cost at 5 and 64 positions is within 0.2 ms of peer pull,
-    or the race scores short contexts separately and binds a length-dependent
-    choice.
+[ ] Run `tests/recipes/test_glm53_context_transport_tp_cuda.py::test_glm_mla_prefill_ring_matches_peer_pull_tp4`
+    (fixed-selection and indexer-selection) and exported-core prefill replay
+    against a GLM-5.3 checkpoint to qualify the bounded/fused ring and hybrid
+    (256-position cutoff) transports through `PreparedGlmMLA`. The component
+    TP4 SM120 1,048,576-position transport benchmark is recorded in
+    `docs/models/glm53.md`, but the checkpoint-gated model-path tests were
+    skipped because the GLM-5.3 snapshot is unavailable to this test
+    environment. Close when both `PreparedGlmMLA` TP4 cases and full-model
+    prefill replay pass against the checkpoint.
 
 [ ] Qualify the GLM-5.3 prefill context transport race at TP2, on GPUs behind
     PCIe switches or in host-bridge arrangements other than the qualified host's,
@@ -374,17 +373,14 @@
     this entry once the full 19-case suite is also confirmed on the calibrated
     snapshot.
 
-[ ] Audit and anchor remaining `ExternalStream` dual-stream overlap helpers and
-    `ConcurrentGatherShards` call sites if TorchInductor sinks their forks
-    (unverified paths, not yet confirmed sinks): `ConcurrentAllReduce.start`,
-    `ConcurrentChunkedAllReduce.start`, `ConcurrentReduceScatter.start`,
-    `_ConcurrentAllToAll.start`, and `ConcurrentAllGather.start` in
-    `hyperflare_recipes/components/collectives.py`; remaining
-    `ConcurrentGatherShards.start` call sites without `anchors=` in
-    `deepseek41/decoder.py`, `qwen38/decoder.py`, `kimi3/decoder.py`, and
-    `components/column_pair_gather.py`; `PreparedMLP.start` in
-    `recipes/kimi3/decoder.py`; `SplitLaggedMHC.start_sinkhorn` in
-    `components/mhc_overlap.py`; and `components/dspark.py`.
+[ ] Confirm compiled GPU CUDA-graph replay and snapshot-free overlap on
+    SM120/SM121 for the anchored `ExternalStream` dual-stream overlap helpers
+    across `components/{collectives,column_pair_gather,mhc_overlap,dspark,parallel_draft}.py`
+    and `recipes/{deepseek41,kimi3,kimi31,qwen38}` (including RoCE BF16
+    `clone=False` in `deepseek41/decoder.py`, unconditional `trigger` barriers
+    in `SplitLaggedMHC.start_sinkhorn`, and `PreparedDSA` `query_overlap`).
+    CPU lowered-storage DAG tests cover all fork/join paths; remove this entry
+    once live compiled GPU/TP CUDA-graph replay is confirmed on hardware.
 
 [ ] Qualify Qwen3.8 27B QAD (`qwen3.8-27b-qad`) image input. The checkpoint
     shares the `qwen38_dense` recipe and defaults to four image slots, but only

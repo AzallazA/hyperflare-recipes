@@ -109,14 +109,16 @@ def test_real_qwen_prompt_head_and_reduction():
                 torch.set_float32_matmul_precision(precision)
             reference = logits.double().log_softmax(-1)
             errors = []
+            valid_vocab = weights.geometry.valid_vocab_size
             for row, token in enumerate(tokens[1:]):
                 assert actual[row, 0] == token
                 error = abs(actual[row, 1].view(torch.float32).item() - reference[row, token].item())
                 errors.append(error)
                 assert error < 3e-4
                 reported = logits[row].float() - torch.logsumexp(logits[row].float(), 0)
-                assert actual[row, 2].item() == 1 + int((reported > reported[token]).sum())
-                expected = sorted(range(logits.shape[1]), key=lambda i: (-float(reported[i]), i))[:20]
+                valid_reported = reported[:valid_vocab]
+                assert actual[row, 2].item() == 1 + int((valid_reported > reported[token]).sum())
+                expected = sorted(range(valid_vocab), key=lambda i: (-float(valid_reported[i]), i))[:20]
                 assert actual[row, 3::2].tolist() == expected
             print(json.dumps({"positions":len(errors), "max_absolute_error":max(errors),
                 "mean_absolute_error":sum(errors) / len(errors),

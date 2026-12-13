@@ -265,6 +265,7 @@ class SpeculativePreparation(DFlash2Preparation):
             block_proposal_broadcast=block_proposal_broadcast, shortlist_only=shortlist_only,
             vocabulary_top_k=vocabulary_top_k, target_topk_runtime=target_topk_runtime,
             logprob_runtime=logprob_runtime,
+            valid_vocabulary=getattr(g, "valid_vocab_size", g.vocab_size),
             head_activation_mode="a16" if draft_head is not None else "auto")
 
     def buffers(self):

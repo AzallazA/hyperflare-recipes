@@ -122,7 +122,10 @@ def test_kimi_adapter_passes_benchmark_selection_and_precision(monkeypatch, tmp_
         planning.fit(model.recipe, model.checkpoint, devices, parameters=params, reserve_bytes=0),
         benchmark_selection=selection,
     )
-    (tmp_path / "dspark").mkdir()
+    embedded_dir = tmp_path / "dspark"
+    embedded_dir.mkdir()
+    (embedded_dir / "config.json").write_text("{}")
+    (embedded_dir / "model.safetensors").write_text("")
     monkeypatch.setattr("ignition.preparation.rank_group.prepare_group",
                         lambda snapshot, config, prepare, **kwargs: config)
     config = model.recipe.prepare(tmp_path, plan, compile_forwards=True, kernel_cache=None, progress=None)

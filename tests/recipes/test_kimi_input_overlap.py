@@ -14,7 +14,7 @@ class Shared:
         self.events, self.concurrent, self.output = events, concurrent, output
         self.pending = None
 
-    def start(self, source):
+    def start(self, source, *, anchors=()):
         assert self.pending is None
         self.events.append('shared_start')
         self.pending = source
@@ -39,7 +39,7 @@ class ProjectionFork:
         self.events, self.project = events, project
         self.pending = None
 
-    def start(self, source):
+    def start(self, source, *, anchors=()):
         assert self.pending is None
         self.events.append('down_start')
         self.pending = source

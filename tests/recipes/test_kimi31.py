@@ -145,7 +145,10 @@ def test_preparation_adapter_preserves_k31_defaults_without_fetching_a_draft(mon
     model = resolve("kimi-k3.1-pro")
     plan = fitted(model, 16, concurrency=4, speculation=None)
     if embedded_draft:
-        (tmp_path / "dspark").mkdir()
+        embedded_dir = tmp_path / "dspark"
+        embedded_dir.mkdir()
+        (embedded_dir / "config.json").write_text("{}")
+        (embedded_dir / "model.safetensors").write_text("")
 
     def unexpected_download(*args, **kwargs):
         pytest.fail("Kimi K3.1 preparation fetched a Kimi K3 draft")
@@ -171,7 +174,10 @@ def test_preparation_selects_the_inferact_draft(monkeypatch, tmp_path, embedded_
     plan = fitted(model, 16, concurrency=4)
     downloaded = []
     if embedded_draft:
-        (tmp_path / "dspark").mkdir()
+        embedded_dir = tmp_path / "dspark"
+        embedded_dir.mkdir()
+        (embedded_dir / "config.json").write_text("{}")
+        (embedded_dir / "model.safetensors").write_text("")
 
     def download(repository, *, revision, cache_dir, allow_patterns):
         downloaded.append((repository, revision))

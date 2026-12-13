@@ -12,6 +12,7 @@ import weakref
 
 import torch
 
+from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.mhc import MHCWeights
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -676,6 +677,8 @@ class SplitLaggedMHC:
         residual_out: torch.Tensor,
         trigger: torch.Tensor,
         trigger2: torch.Tensor | None = None,
+        *,
+        anchors=(),
     ) -> PendingMHCSinkhorn:
         tokens = residual_out.shape[0]
         device = residual_out.device
@@ -699,6 +702,11 @@ class SplitLaggedMHC:
             self.sinkhorn_iters,
             self.stream_handle,
         )
+        order_barrier(trigger, [pre_out])
+        if trigger2 is not None:
+            order_barrier(trigger2, [pre_out])
+        for anchor in anchors:
+            order_barrier(anchor, [pre_out])
         return PendingMHCSinkhorn(residual_out, partials, pre_out, post_out, comb_out)
 
     def finish_sinkhorn(

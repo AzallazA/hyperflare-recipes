@@ -1195,7 +1195,7 @@ def can_prepare_fused_selector_walk(selector, batch: int, depth: int, requests) 
     if checked is None:
         return False
     valid_vocab = getattr(selector, "valid_vocabulary", None)
-    if valid_vocab is not None and (type(valid_vocab) is not int or valid_vocab < weights["successor"].shape[0]):
+    if valid_vocab is not None and (type(valid_vocab) is not int or valid_vocab <= 0):
         return False
     proj = weights.get("projection")
     return isinstance(proj, torch.Tensor) and proj.ndim == 2 and _tensor_ok(proj, checked[0], (checked[1], proj.shape[1]), (torch.bfloat16,), contig=False)
@@ -1212,7 +1212,7 @@ def can_fused_selector_draft_walk(
     checked = _selector_and_requests_ok(weights, requests)
     if checked is None or block_state is None or (active is None) != (limits is None):
         return False
-    if valid_vocabulary is not None and (type(valid_vocabulary) is not int or valid_vocabulary < weights["successor"].shape[0]):
+    if valid_vocabulary is not None and (type(valid_vocabulary) is not int or valid_vocabulary <= 0):
         return False
     if compact and (active is None or limits is None):
         return False
@@ -1252,12 +1252,15 @@ def can_fused_selector_draft_walk(
 def fused_selector_draft_walk(
     weights, features, unary, shortlist_ids, initial_pred,
     requests, slots, generations, live_rows, seed, base_offset, block_state,
-    *, active=None, limits=None, compact: bool = False,
+    *, active=None, limits=None, compact: bool = False, valid_vocabulary: int | None = None,
 ) -> None:
     """Execute the full sequential selector-scoring and conditional sampling walk in one launch."""
     from ignition.components.sampling import RUNNING
 
+    if valid_vocabulary is not None and (type(valid_vocabulary) is not int or valid_vocabulary <= 0):
+        raise ValueError("valid_vocabulary must be a positive integer")
     pred_w, succ_w = weights["predecessor"], weights["successor"]
+    succ_limit = succ_w.shape[0] if valid_vocabulary is None else min(succ_w.shape[0], valid_vocabulary)
     batch, depth, rank_dim = features.shape
     support = unary.shape[2]
     batch_pad = max(2, triton.next_power_of_2(batch))
@@ -1282,7 +1285,7 @@ def fused_selector_draft_walk(
         unary.stride(0), unary.stride(1),
         shortlist_ids.stride(0), shortlist_ids.stride(1),
         requests.histogram.stride(0), requests.grammar_mask.stride(0),
-        pred_w.shape[0], succ_w.shape[0], int(requests.vocab_size),
+        pred_w.shape[0], succ_limit, int(requests.vocab_size),
         int(requests.capacity), batch, batch_pad, depth, d_pad,
         support, k_pad, k_out, rank_dim, block_r,
         RUNNING, has_active_limits, compact,

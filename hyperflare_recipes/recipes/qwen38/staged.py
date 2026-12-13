@@ -133,7 +133,10 @@ def _rebuild_runtime(
         for name in ("row_slot_ids", "row_generations", "live_rows"):
             values[f"input.{name}"] = getattr(inputs, name)
     else:
-        for name in ("row_slot_ids", "row_generations", "live_rows", "query_lengths", "token_ids", "prefill_positions"):
+        input_names = ("row_slot_ids", "row_generations", "live_rows", "query_lengths", "token_ids",
+                       *(("prefill_positions",)
+                         if state.mode == "prefill" and inputs.prefill_positions is not None else ()))
+        for name in input_names:
             values[f"input.{name}"] = getattr(inputs, name)
     return DecoderRuntime(gdn, qsa, ple, values, inputs)
 

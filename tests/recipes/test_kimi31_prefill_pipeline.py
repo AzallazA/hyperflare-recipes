@@ -57,7 +57,7 @@ class _TrackingCollective:
             return output
         return result
 
-    def start(self, *args, dependencies=()):
+    def start(self, *args, dependencies=(), anchors=()):
         self.log.append(("start", self.label, tuple(args[0].shape), len(dependencies)))
         token = SimpleNamespace(output=self.transform(*args), args=args, dependencies=dependencies)
         self.in_flight.append(token)

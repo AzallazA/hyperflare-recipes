@@ -212,10 +212,13 @@ def _make_concurrent(cls, collective, *, workspace, session, parallel_plans, cop
     return cls(collective, **kwargs)
 
 
-def _start_concurrent(collective, source, *, dependencies=(), copy_input: bool = True):
+def _start_concurrent(collective, source, *, dependencies=(), copy_input: bool = True, anchors=()):
+    kwargs = {"dependencies": dependencies}
     if not copy_input and _class_start_supports_copy_input(type(collective)):
-        return collective.start(source, dependencies=dependencies, copy_input=False)
-    return collective.start(source, dependencies=dependencies)
+        kwargs["copy_input"] = False
+    if anchors:
+        kwargs["anchors"] = anchors
+    return collective.start(source, **kwargs)
 
 
 @triton.jit
@@ -541,14 +544,24 @@ class PreparedDecoderBoundary:
                 p_val_a = None
                 if self.cr_val_gather_0 is not None:
                     p_val_a = _start_concurrent(
-                        self.cr_val_gather_0, val_a_sh, dependencies=(val_a_sh,), copy_input=False)
+                        self.cr_val_gather_0,
+                        val_a_sh,
+                        dependencies=(val_a_sh,),
+                        copy_input=False,
+                        anchors=(inc_b[0],),
+                    )
                 attn_mix_b = torch.empty_like(pre_mix_b)
                 r_b, p_b, c_b, norm_b_sh = self.mhc(*inc_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
                 val_b_sh, _ = self.global_kv.compressor.project_shard(norm_b_sh)
                 if p_val_a is not None:
                     val_a = self.cr_val_gather_0.finish(p_val_a, val_b_sh)
                     p_val_b = _start_concurrent(
-                        self.cr_val_gather_1, val_b_sh, dependencies=(val_a,), copy_input=False)
+                        self.cr_val_gather_1,
+                        val_b_sh,
+                        dependencies=(val_a,),
+                        copy_input=False,
+                        anchors=(val_a,),
+                    )
                     latent_a = self.global_kv.run_half(
                         val_a, None, active_indexer, metadata, geometry, half_idx=0, angles=kv_angles)
                     val_b = self.cr_val_gather_1.finish(p_val_b, latent_a)
@@ -1732,15 +1745,19 @@ class PreparedLayer:
         valid_b = (metadata.live_counts[:1] - self.shard_offset_b).clamp(0, s_tok).to(torch.int32)
         ffn_packed = getattr(self, "ffn_packed_gather", False)
 
-        def _start_ffn_gather(half_idx, shard_data, *, dep):
+        def _start_ffn_gather(half_idx, shard_data, *, dep, anchors=()):
             if ffn_packed:
                 cr_packed = self.cr_ffn_packed_0 if half_idx == 0 else self.cr_ffn_packed_1
-                return _start_concurrent(cr_packed, shard_data, dependencies=(dep,), copy_input=False)
+                return _start_concurrent(
+                    cr_packed, shard_data, dependencies=(dep,), copy_input=False, anchors=anchors
+                )
             vals_sh, meta_sh = shard_data
             cr_vals = self.cr_ffn_vals_0 if half_idx == 0 else self.cr_ffn_vals_1
             cr_meta = self.cr_ffn_meta_0 if half_idx == 0 else self.cr_ffn_meta_1
             p_vals = _start_concurrent(cr_vals, vals_sh, dependencies=(dep,), copy_input=False)
-            p_meta = _start_concurrent(cr_meta, meta_sh, dependencies=(p_vals.output,), copy_input=False)
+            p_meta = _start_concurrent(
+                cr_meta, meta_sh, dependencies=(p_vals.output,), copy_input=False, anchors=anchors
+            )
             return p_vals, p_meta
 
         def _finish_ffn_gather(half_idx, pending, dep):
@@ -1802,7 +1819,7 @@ class PreparedLayer:
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
                 ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
                 mlp_b = self.cr_mlp_1.finish(p_mlp_b, _ffn_shard_dep(ffn_a_sh))
-                p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=mlp_b)
+                p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=mlp_b, anchors=(mlp_b,))
                 attn_mix_b = torch.empty_like(pre_mix_b)
                 res_b, post_b, comb_b, norm_b_sh = _run_attn_hc_half_b(
                     mlp_b, prev_res_b, prev_post_b, prev_comb_b, attn_mix_b)
@@ -1840,7 +1857,9 @@ class PreparedLayer:
                     q_a, kv_a_sh, iq_a, iw_a, angles_a = self.attention.run_shard_mla_wo_local(
                         norm_a_sh, indices=indices, shard_rows=self.shard_rows_a, **sh_kw_a)
                     mlp_b = self.cr_mlp_1.finish(p_mlp_b, kv_a_sh)
-                    p_kv_a = _start_concurrent(self.cr_kv_gather_0, kv_a_sh, dependencies=(mlp_b,), copy_input=False)
+                    p_kv_a = _start_concurrent(
+                        self.cr_kv_gather_0, kv_a_sh, dependencies=(mlp_b,), copy_input=False, anchors=(mlp_b,)
+                    )
                     attn_mix_b = torch.empty_like(pre_mix_b)
                     res_b, post_b, comb_b, norm_b_sh = _run_attn_hc_half_b(
                         mlp_b, prev_res_b, prev_post_b, prev_comb_b, attn_mix_b)
@@ -1853,14 +1872,18 @@ class PreparedLayer:
                         src_a, pre_mix=pre_mix_a, pre_out=attn_mix_a)
                     q_a, kv_a_sh, iq_a, iw_a, angles_a = self.attention.run_shard_mla_wo_local(
                         norm_a_sh, indices=indices, shard_rows=self.shard_rows_a, **sh_kw_a)
-                    p_kv_a = _start_concurrent(self.cr_kv_gather_0, kv_a_sh, dependencies=(kv_a_sh,), copy_input=False)
+                    p_kv_a = _start_concurrent(
+                        self.cr_kv_gather_0, kv_a_sh, dependencies=(kv_a_sh,), copy_input=False, anchors=(src_b,)
+                    )
                     attn_mix_b = torch.empty_like(pre_mix_b)
                     res_b, post_b, comb_b, norm_b_sh = self.attention_hc(
                         src_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
                     q_b, kv_b_sh, iq_b, iw_b, angles_b = self.attention.run_shard_mla_wo_local(
                         norm_b_sh, indices=indices, shard_rows=self.shard_rows_b, **sh_kw_b)
                 kv_a_full = self.cr_kv_gather_0.finish(p_kv_a, kv_b_sh)
-                p_kv_b = _start_concurrent(self.cr_kv_gather_1, kv_b_sh, dependencies=(kv_a_full,), copy_input=False)
+                p_kv_b = _start_concurrent(
+                    self.cr_kv_gather_1, kv_b_sh, dependencies=(kv_a_full,), copy_input=False, anchors=(kv_a_full,)
+                )
                 wc = self.attention.init_window_cache(metadata, kv_a_full.device) if window_cache is None else window_cache
                 pending_compress = (
                     self.attention.global_kv.compressor.init_pending(metadata, kv_a_full.device)
@@ -1877,7 +1900,7 @@ class PreparedLayer:
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
                 ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
                 kv_b_full = self.cr_kv_gather_1.finish(p_kv_b, _ffn_shard_dep(ffn_a_sh))
-                p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=kv_b_full)
+                p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=kv_b_full, anchors=(kv_b_full,))
                 att_b, sel_b_sh = self.attention.run_shard_mla_wo_source(
                     q_b, kv_b_full, iq_b, iw_b, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=1, shard_rows=self.shard_rows_b, layer_angles=angles_b,
@@ -1919,7 +1942,7 @@ class PreparedLayer:
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
                 ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
                 mlp_b = self.cr_mlp_1.finish(p_mlp_b, _ffn_shard_dep(ffn_a_sh))
-                p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=mlp_b)
+                p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=mlp_b, anchors=(mlp_b,))
                 attn_mix_b = torch.empty_like(pre_mix_b)
                 res_b, post_b, comb_b, norm_b_sh = _run_attn_hc_half_b(
                     mlp_b, prev_res_b, prev_post_b, prev_comb_b, attn_mix_b)
@@ -1954,7 +1977,9 @@ class PreparedLayer:
                     q_a, wv_a_sh, angles_a = self.attention.run_shard_qkv_q(
                         norm_a_sh, indices=indices, shard_rows=self.shard_rows_a, **sh_kw_a)
                     mlp_b = self.cr_mlp_1.finish(p_mlp_b, wv_a_sh)
-                    p_kv_a = _start_concurrent(self.cr_kv_gather_0, wv_a_sh, dependencies=(mlp_b,), copy_input=False)
+                    p_kv_a = _start_concurrent(
+                        self.cr_kv_gather_0, wv_a_sh, dependencies=(mlp_b,), copy_input=False, anchors=(mlp_b,)
+                    )
                     attn_mix_b = torch.empty_like(pre_mix_b)
                     res_b, post_b, comb_b, norm_b_sh = _run_attn_hc_half_b(
                         mlp_b, prev_res_b, prev_post_b, prev_comb_b, attn_mix_b)
@@ -1967,14 +1992,18 @@ class PreparedLayer:
                         src_a, pre_mix=pre_mix_a, pre_out=attn_mix_a)
                     q_a, wv_a_sh, angles_a = self.attention.run_shard_qkv_q(
                         norm_a_sh, indices=indices, shard_rows=self.shard_rows_a, **sh_kw_a)
-                    p_kv_a = _start_concurrent(self.cr_kv_gather_0, wv_a_sh, dependencies=(wv_a_sh,), copy_input=False)
+                    p_kv_a = _start_concurrent(
+                        self.cr_kv_gather_0, wv_a_sh, dependencies=(wv_a_sh,), copy_input=False, anchors=(src_b,)
+                    )
                     attn_mix_b = torch.empty_like(pre_mix_b)
                     res_b, post_b, comb_b, norm_b_sh = self.attention_hc(
                         src_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
                     q_b, wv_b_sh, angles_b = self.attention.run_shard_qkv_q(
                         norm_b_sh, indices=indices, shard_rows=self.shard_rows_b, **sh_kw_b)
                 wv_a_full = self.cr_kv_gather_0.finish(p_kv_a, wv_b_sh)
-                p_kv_b = _start_concurrent(self.cr_kv_gather_1, wv_b_sh, dependencies=(wv_a_full,), copy_input=False)
+                p_kv_b = _start_concurrent(
+                    self.cr_kv_gather_1, wv_b_sh, dependencies=(wv_a_full,), copy_input=False, anchors=(wv_a_full,)
+                )
                 wc = self.attention.init_window_cache(metadata, wv_a_full.device) if window_cache is None else window_cache
                 att_a = self.attention.run_shard_mla_wo(
                     q_a, wv_a_full, metadata, selection, indices=indices, window_cache=wc,
@@ -1986,7 +2015,7 @@ class PreparedLayer:
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
                 ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
                 wv_b_full = self.cr_kv_gather_1.finish(p_kv_b, _ffn_shard_dep(ffn_a_sh))
-                p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=wv_b_full)
+                p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=wv_b_full, anchors=(wv_b_full,))
                 att_b = self.attention.run_shard_mla_wo(
                     q_b, wv_b_full, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=1, shard_rows=self.shard_rows_b, layer_angles=angles_b, **mla_kw)
@@ -2014,7 +2043,9 @@ class PreparedLayer:
                         mlp_a, prev_res_a, prev_post_a, prev_comb_a, pre_mix=pre_mix_a, pre_out=attn_mix_a)
                 attn_a_sh = self._prepare_attn_shard(norm_a_sh)
                 mlp_b = self.cr_att_0.finish(p_mlp_b, attn_a_sh)
-                p_ag_a = _start_concurrent(self.cr_attn_gather_0, attn_a_sh, dependencies=(mlp_b,), copy_input=False)
+                p_ag_a = _start_concurrent(
+                    self.cr_attn_gather_0, attn_a_sh, dependencies=(mlp_b,), copy_input=False, anchors=(mlp_b,)
+                )
                 attn_mix_b = torch.empty_like(pre_mix_b)
                 res_b, post_b, comb_b, norm_b_sh = _run_attn_hc_half_b(
                     mlp_b, prev_res_b, prev_post_b, prev_comb_b, attn_mix_b)
@@ -2024,20 +2055,26 @@ class PreparedLayer:
                 attn_mix_a = torch.empty_like(pre_mix_a)
                 res_a, post_a, comb_a, norm_a_sh = self.attention_hc(src_a, pre_mix=pre_mix_a, pre_out=attn_mix_a)
                 attn_a_sh = self._prepare_attn_shard(norm_a_sh)
-                p_ag_a = _start_concurrent(self.cr_attn_gather_0, attn_a_sh, dependencies=(attn_a_sh,), copy_input=False)
+                p_ag_a = _start_concurrent(
+                    self.cr_attn_gather_0, attn_a_sh, dependencies=(attn_a_sh,), copy_input=False, anchors=(src_b,)
+                )
                 attn_mix_b = torch.empty_like(pre_mix_b)
                 res_b, post_b, comb_b, norm_b_sh = self.attention_hc(src_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
                 attn_b_sh = self._prepare_attn_shard(norm_b_sh)
             norm_a = self.cr_attn_gather_0.finish(p_ag_a, attn_b_sh)
             if self.pipelined_attn == "full":
-                p_ag_b = _start_concurrent(self.cr_attn_gather_1, attn_b_sh, dependencies=(norm_a,), copy_input=False)
+                p_ag_b = _start_concurrent(
+                    self.cr_attn_gather_1, attn_b_sh, dependencies=(norm_a,), copy_input=False, anchors=(norm_a,)
+                )
                 wc = self.attention.init_window_cache(metadata, norm_a.device) if window_cache is None else window_cache
                 src_a_att, enc_a_att = self._unpack_attn_gathered(norm_a)
                 out_a = self.attention.run_half(
                     src_a_att, metadata, selection, indices=indices, window_cache=wc, half_idx=0,
                     qkv_encoded_bases=enc_a_att)
                 norm_b = self.cr_attn_gather_1.finish(p_ag_b, out_a)
-                p_att_a = _start_concurrent(self.cr_att_0, out_a, dependencies=(norm_b,), copy_input=False)
+                p_att_a = _start_concurrent(
+                    self.cr_att_0, out_a, dependencies=(norm_b,), copy_input=False, anchors=(norm_b,)
+                )
                 src_b_att, enc_b_att = self._unpack_attn_gathered(norm_b)
                 out_b = self.attention.run_half(
                     src_b_att, metadata, selection, indices=indices, window_cache=wc, half_idx=1,
@@ -2067,7 +2104,8 @@ class PreparedLayer:
                         if slice_fn is not None else engram_state["partial"][begin:end]
                     )
                     pending_engram = _start_concurrent(
-                        cr_engram, eng_src, dependencies=(normalized,), copy_input=False)
+                        cr_engram, eng_src, dependencies=(normalized,), copy_input=False, anchors=(normalized,)
+                    )
                 prefix_state = self.attention.run_prefix(normalized, metadata, selection,
                     indices=indices, window_cache=window_cache)
                 _, wc, selection, _, _, kv_records = prefix_state
@@ -2077,14 +2115,19 @@ class PreparedLayer:
                     engram_chunk = cr_engram.finish(pending_engram, out_a)
                     engram_state["chunks"].append(engram_chunk)
                     att0_deps = (engram_chunk,)
-                p_att_a = _start_concurrent(self.cr_att_0, out_a, dependencies=att0_deps, copy_input=False)
+                att0_anchors = (prefix_state[0],) if isinstance(prefix_state[0], torch.Tensor) else ()
+                p_att_a = _start_concurrent(
+                    self.cr_att_0, out_a, dependencies=att0_deps, copy_input=False, anchors=att0_anchors
+                )
                 out_b = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=1)
                 records = (wc, kv_records)
                 if self.attention.mode == "prefill":
                     self.attention.commit(metadata.lengths, records, metadata)
                 att_a = self.cr_att_0.finish(p_att_a, out_b)
 
-            p_att_b = _start_concurrent(self.cr_att_1, out_b, dependencies=(att_a,), copy_input=False)
+            p_att_b = _start_concurrent(
+                self.cr_att_1, out_b, dependencies=(att_a,), copy_input=False, anchors=(att_a,)
+            )
             if steering is not None:
                 att_a = steer_attention(att_a, steering, scale_a_sh)
             next_mix_a = torch.empty_like(attn_mix_a)
@@ -2093,7 +2136,7 @@ class PreparedLayer:
             ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
             att_b = self.cr_att_1.finish(p_att_b, _ffn_shard_dep(ffn_a_sh))
 
-            p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=att_b)
+            p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=att_b, anchors=(att_b,))
             if steering is not None:
                 att_b = steer_attention(att_b, steering, scale_b_sh)
             next_mix_b = torch.empty_like(attn_mix_b)
@@ -2118,11 +2161,18 @@ class PreparedLayer:
                 slice_fn_0(st_e0["partial"], b0, e0)
                 if slice_fn_0 is not None else st_e0["partial"][b0:e0]
             )
-        p_ffn_b = _start_ffn_gather(1, ffn_b_sh, dep=ffn_a_dep)
+        p_ffn_b = _start_ffn_gather(
+            1, ffn_b_sh, dep=ffn_a_dep, anchors=() if ffn_eng_0 is not None else (vals_a_full,)
+        )
         p_eng_0 = None
         if ffn_eng_0 is not None:
             p_eng_0 = _start_concurrent(
-                cr_e0, eng_src_0, dependencies=(_ffn_pending_output(p_ffn_b),), copy_input=False)
+                cr_e0,
+                eng_src_0,
+                dependencies=(_ffn_pending_output(p_ffn_b),),
+                copy_input=False,
+                anchors=(vals_a_full,),
+            )
         partial_a, _ = (
             self._run_ffn_gathered(vals_a_full, meta_a_full, token_scale=scale_a_full)
             if steering is not None else self._run_ffn_gathered(vals_a_full, meta_a_full)
@@ -2147,11 +2197,22 @@ class PreparedLayer:
                 slice_fn_1(st_e1["partial"], b1, e1)
                 if slice_fn_1 is not None else st_e1["partial"][b1:e1]
             )
-        p_mlp_a = _start_concurrent(self.cr_mlp_0, partial_a, dependencies=(mlp0_dep,), copy_input=False)
+        p_mlp_a = _start_concurrent(
+            self.cr_mlp_0,
+            partial_a,
+            dependencies=(mlp0_dep,),
+            copy_input=False,
+            anchors=() if ffn_eng_1 is not None else (vals_b_full,),
+        )
         p_eng_1 = None
         if ffn_eng_1 is not None:
             p_eng_1 = _start_concurrent(
-                cr_e1, eng_src_1, dependencies=(p_mlp_a.output,), copy_input=False)
+                cr_e1,
+                eng_src_1,
+                dependencies=(p_mlp_a.output,),
+                copy_input=False,
+                anchors=(vals_b_full,),
+            )
         partial_b, _ = (
             self._run_ffn_gathered(vals_b_full, meta_b_full, token_scale=scale_b_full)
             if steering is not None else self._run_ffn_gathered(vals_b_full, meta_b_full)
@@ -2163,7 +2224,10 @@ class PreparedLayer:
             st_e1["chunks"].append(eng_chunk_1)
             mlp1_dep = eng_chunk_1
 
-        p_mlp_b = _start_concurrent(self.cr_mlp_1, partial_b, dependencies=(mlp1_dep,), copy_input=False)
+        mlp1_anchors = (mlp_a,) if (self.defer_mlp_b or self.post is not None) else ()
+        p_mlp_b = _start_concurrent(
+            self.cr_mlp_1, partial_b, dependencies=(mlp1_dep,), copy_input=False, anchors=mlp1_anchors
+        )
         if self.defer_mlp_b and self.post is not None:
             out_a = self.post(mlp_a, res_a, post_a, comb_a)
             if engram_project is not None:
@@ -2241,9 +2305,9 @@ class PreparedLayer:
                 local_smma = torch.empty(self.ffn_local_shapes[2], dtype=torch.uint8, device=ffn_norm_sh.device)
                 mxfp8.quantize_dense_rows(ffn_norm_sh, local_vals, local_srows, local_smma, plan=self.ffn_quantizer_plan)
                 vals_sh = local_vals.view(torch.bfloat16)
-                p_vals = self.cr_ffn_vals.start(vals_sh, clone=False)
+                p_vals = self.cr_ffn_vals.start(vals_sh, clone=False, anchors=(ffn_norm_sh,))
             else:
-                p_vals = self.cr_ffn_vals.start(ffn_norm_sh)
+                p_vals = self.cr_ffn_vals.start(ffn_norm_sh, clone=False, anchors=(ffn_norm_sh,))
             logits = self.router_projection(ffn_norm_sh)
             route = self.router(logits, image_mask=mask_sh, num_valid_tokens=valid_sh)
             packed_routes = RouteRecord.empty(route.ids.shape[0], route.ids.shape[1], route.ids.device)
@@ -2271,13 +2335,20 @@ class PreparedLayer:
                         if use_g else prep_e.project(meta_full, metadata).view(-1, 5120)
                     )
             eng_dep = meta_full
-            for _, cr_e, (b_e, e_e), st_e, _ in ffn_engram_overlaps:
+            last_eng = len(ffn_engram_overlaps) - 1
+            for eng_idx, (_, cr_e, (b_e, e_e), st_e, _) in enumerate(ffn_engram_overlaps):
                 slice_fn = getattr(st_e.get("engram"), "slice_exchange_chunk", None)
                 eng_src = (
                     slice_fn(st_e["partial"], b_e, e_e)
                     if slice_fn is not None else st_e["partial"][b_e:e_e]
                 )
-                p_eng = _start_concurrent(cr_e, eng_src, dependencies=(eng_dep,), copy_input=False)
+                p_eng = _start_concurrent(
+                    cr_e,
+                    eng_src,
+                    dependencies=(eng_dep,),
+                    copy_input=False,
+                    anchors=(vals_full,) if eng_idx == last_eng else (),
+                )
                 pending_engrams.append((cr_e, p_eng, st_e))
                 eng_dep = p_eng.output
         partial, _ = (
@@ -2331,7 +2402,7 @@ class PreparedLayer:
                 wc = self.attention.init_window_cache(metadata, norm_a.device) if window_cache is None else window_cache
                 out_a = self.attention.run_half(norm_a, metadata, selection, indices=indices, window_cache=wc, half_idx=0)
                 mlp_b = self.cr_att_0.finish(p_mlp_b, out_a)
-                p_att_a = self.cr_att_0.start(out_a, dependencies=(mlp_b,))
+                p_att_a = self.cr_att_0.start(out_a, dependencies=(mlp_b,), anchors=(mlp_b,))
                 attn_mix_b = torch.empty_like(pre_mix_b)
                 res_b, post_b, comb_b, norm_b = self.attention_hc(
                     mlp_b, prev_res_b, prev_post_b, prev_comb_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
@@ -2342,7 +2413,7 @@ class PreparedLayer:
                 res_a, post_a, comb_a, norm_a = self.attention_hc(src[:h], pre_mix=pre_mix[:h], pre_out=attn_mix_a)
                 wc = self.attention.init_window_cache(metadata, norm_a.device) if window_cache is None else window_cache
                 out_a = self.attention.run_half(norm_a, metadata, selection, indices=indices, window_cache=wc, half_idx=0)
-                p_att_a = self.cr_att_0.start(out_a, dependencies=(out_a,))
+                p_att_a = self.cr_att_0.start(out_a, dependencies=(out_a,), anchors=(src,))
                 attn_mix_b = torch.empty_like(pre_mix[h:])
                 res_b, post_b, comb_b, norm_b = self.attention_hc(src[h:], pre_mix=pre_mix[h:], pre_out=attn_mix_b)
                 out_b = self.attention.run_half(norm_b, metadata, selection, indices=indices, window_cache=wc, half_idx=1)
@@ -2385,7 +2456,8 @@ class PreparedLayer:
                     if slice_fn is not None else engram_state["partial"][begin:end]
                 )
                 pending_engram = _start_concurrent(
-                    cr_engram, eng_src, dependencies=(normalized,), copy_input=False)
+                    cr_engram, eng_src, dependencies=(normalized,), copy_input=False, anchors=(normalized,)
+                )
             prefix_state = self.attention.run_prefix(normalized, metadata, selection,
                 indices=indices, window_cache=window_cache)
             _, wc, selection, _, _, kv_records = prefix_state
@@ -2395,7 +2467,8 @@ class PreparedLayer:
                 engram_chunk = cr_engram.finish(pending_engram, out_a)
                 engram_state["chunks"].append(engram_chunk)
                 att0_deps = (engram_chunk,)
-            p_att_a = self.cr_att_0.start(out_a, dependencies=att0_deps)
+            att0_anchors = (prefix_state[0],) if isinstance(prefix_state[0], torch.Tensor) else ()
+            p_att_a = self.cr_att_0.start(out_a, dependencies=att0_deps, anchors=att0_anchors)
             out_b = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=1)
             records = (wc, kv_records)
             if self.attention.mode == "prefill":
@@ -2428,7 +2501,14 @@ class PreparedLayer:
                         residual, normalized, attn_prequant_v, attn_prequant_s = self.attention_hc.post_y_norm(
                             *incoming, pre_mix=pre_mix)
                     if getattr(self, "ffn_fused_mhc", None) is not None:
-                        pending_attn_hc = self.attention_hc.start_sinkhorn(residual, normalized)
+                        sinkhorn_anchors = (
+                            (attn_prequant_v, attn_prequant_s)
+                            if attn_prequant_v is not None and attn_prequant_s is not None
+                            else ()
+                        )
+                        pending_attn_hc = self.attention_hc.start_sinkhorn(
+                            residual, normalized, anchors=sinkhorn_anchors
+                        )
                     post = comb = attn_mix = None
                 else:
                     attn_mix = torch.empty_like(pre_mix)
@@ -2451,7 +2531,8 @@ class PreparedLayer:
                     if slice_fn is not None else engram_state["partial"][begin:end]
                 )
                 pending_engram = _start_concurrent(
-                    cr_engram, eng_src, dependencies=(normalized,), copy_input=False)
+                    cr_engram, eng_src, dependencies=(normalized,), copy_input=False, anchors=(normalized,)
+                )
             attn_kwargs = {}
             if attn_prequant_v is not None and attn_prequant_s is not None:
                 hidden = normalized.shape[1]
@@ -2487,7 +2568,7 @@ class PreparedLayer:
                     attn_mix_a, attn_mix_b = attn_mix[:h], attn_mix[h:]
                 att_a = self.att_reduce_0(attended[:h], dependencies=att_reduce_deps)
                 out_b = attended[h:]
-            p_att_b = self.cr_att_1.start(out_b, dependencies=(att_a,))
+            p_att_b = self.cr_att_1.start(out_b, dependencies=(att_a,), anchors=(att_a,))
             if steering is not None:
                 att_a = steer_attention(att_a, steering, token_scale[:h])
             next_mix_a = torch.empty_like(attn_mix_a)
@@ -2509,7 +2590,7 @@ class PreparedLayer:
                 partial_a = routed_a + shared_a
             att_b = self.cr_att_1.finish(p_att_b, partial_a)
 
-            p_mlp_a = self.cr_mlp_0.start(partial_a, dependencies=(att_b,))
+            p_mlp_a = self.cr_mlp_0.start(partial_a, dependencies=(att_b,), anchors=(att_b,))
             if steering is not None:
                 att_b = steer_attention(att_b, steering, token_scale[h:])
             next_mix_b = torch.empty_like(attn_mix_b)
@@ -2530,7 +2611,8 @@ class PreparedLayer:
                 partial_b = routed_b + shared_b
             mlp_a = self.cr_mlp_0.finish(p_mlp_a, partial_b)
 
-            p_mlp_b = self.cr_mlp_1.start(partial_b, dependencies=(mlp_a,))
+            mlp1_anchors = (mlp_a,) if (self.defer_mlp_b or self.post is not None) else (res_a,)
+            p_mlp_b = self.cr_mlp_1.start(partial_b, dependencies=(mlp_a,), anchors=mlp1_anchors)
             if self.defer_mlp_b:
                 incoming = (mlp_a, res_a, post_a, comb_a, p_mlp_b, res_b, post_b, comb_b)
                 next_mix = (next_mix_a, next_mix_b)

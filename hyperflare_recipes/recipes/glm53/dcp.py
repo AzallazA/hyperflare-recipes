@@ -202,14 +202,17 @@ def _expand_tokens(Pools, Positions, Output, Counts, TOPK: tl.constexpr, WIDTH: 
 
 
 @triton.jit
-def _pull_context(Addresses, Table, End, Slab, columns, WORLD: tl.constexpr, TOKENS: tl.constexpr,
-                  WORDS: tl.constexpr, WORD_BLOCK: tl.constexpr):
+def _pull_context(Addresses, Table, End, Slab, columns, rows, WORLD: tl.constexpr, TOKENS: tl.constexpr,
+                  WORDS: tl.constexpr, WORD_BLOCK: tl.constexpr, MAX_END: tl.constexpr = 0):
     # Copy the latent records of global positions below End into the slab at their positions, reading
     # each from its owner's cache: this rank's own memory or a peer's through CUDA IPC.
-    first = tl.program_id(0) * TOKENS
-    end = tl.load(End).to(tl.int64)
-    if first < end:
-        word = tl.arange(0, WORD_BLOCK)
+    end = tl.minimum(tl.maximum(tl.load(End).to(tl.int64), 0), rows)
+    if MAX_END > 0:
+        end = tl.where(end <= MAX_END, end, 0)
+    first = tl.program_id(0).to(tl.int64) * TOKENS
+    stride = tl.num_programs(0).to(tl.int64) * TOKENS
+    word = tl.arange(0, WORD_BLOCK)
+    while first < end:
         for offset in tl.range(0, TOKENS):
             token = first + offset
             if token < end:
@@ -220,42 +223,87 @@ def _pull_context(Addresses, Table, End, Slab, columns, WORLD: tl.constexpr, TOK
                 record = (page * 256 + local % 256) * WORDS
                 values = tl.load(source + record + word, mask=word < WORDS)
                 tl.store(Slab + token * WORDS + word, values, mask=word < WORDS)
+        first += stride
 
 
 @triton.jit
-def _pack_records(Cache, Table, End, Records, Rank, columns, first, row_words, WORLD: tl.constexpr,
-                  TOKENS: tl.constexpr, WORDS: tl.constexpr, WORD_BLOCK: tl.constexpr):
-    # Copy this rank's records of local positions from `first`, below End's share, into its row.
-    rank = tl.load(Rank).to(tl.int64)
-    end = tl.load(End).to(tl.int64)
+def _window_limit(end, owner, first, WORLD: tl.constexpr, WINDOW: tl.constexpr):
     span = 4 * WORLD
-    count = (end // span) * 4 + tl.minimum(tl.maximum(end % span - rank * 4, 0), 4)
-    start = tl.program_id(0) * TOKENS
-    if first + start < count:
-        word = tl.arange(0, WORD_BLOCK)
+    owned = (end // span) * 4 + tl.minimum(tl.maximum(end % span - owner * 4, 0), 4)
+    return tl.minimum(tl.maximum(owned - first, 0), WINDOW)
+
+
+@triton.jit
+def _pack_records_body(Cache, Table, end, Records, Rank, columns, first, row_words, WORLD: tl.constexpr,
+                       WINDOW: tl.constexpr, TOKENS: tl.constexpr, WORDS: tl.constexpr,
+                       WORD_BLOCK: tl.constexpr):
+    rank = tl.load(Rank).to(tl.int64)
+    limit = _window_limit(end, rank, first, WORLD, WINDOW)
+    start = tl.program_id(0).to(tl.int64) * TOKENS
+    stride = tl.num_programs(0).to(tl.int64) * TOKENS
+    word = tl.arange(0, WORD_BLOCK)
+    while start < limit:
         for offset in tl.range(0, TOKENS):
-            local = first + start + offset
-            if local < count:
+            idx = start + offset
+            if idx < limit:
+                local = first + idx
                 page = tl.load(Table + tl.minimum(local // 256, columns - 1)).to(tl.int64)
                 values = tl.load(Cache + (page * 256 + local % 256) * WORDS + word, mask=word < WORDS)
-                tl.store(Records + rank * row_words + (start + offset) * WORDS + word, values, mask=word < WORDS)
+                tl.store(Records + rank * row_words + idx * WORDS + word, values, mask=word < WORDS)
+        start += stride
 
 
 @triton.jit
-def _scatter_records(Records, End, Slab, first, row_words, WORLD: tl.constexpr, TOKENS: tl.constexpr,
-                     WORDS: tl.constexpr, WORD_BLOCK: tl.constexpr):
+def _pack_records(Cache, Table, End, Records, Rank, columns, first, row_words, rows, WORLD: tl.constexpr,
+                  WINDOW: tl.constexpr, TOKENS: tl.constexpr, WORDS: tl.constexpr, WORD_BLOCK: tl.constexpr,
+                  MIN_END: tl.constexpr = 0):
+    # Copy this rank's records of local positions from `first`, below End's share, into its row.
+    end = tl.minimum(tl.maximum(tl.load(End).to(tl.int64), 0), rows)
+    if MIN_END > 0:
+        end = tl.where(end > MIN_END, end, 0)
+    _pack_records_body(Cache, Table, end, Records, Rank, columns, first, row_words, WORLD, WINDOW, TOKENS,
+                       WORDS, WORD_BLOCK)
+
+
+@triton.jit
+def _pack_records_with_counts(Cache, Table, End, Records, Counts, Rank, columns, first, row_words, rows,
+                              WORLD: tl.constexpr, WINDOW: tl.constexpr, TOKENS: tl.constexpr,
+                              WORDS: tl.constexpr, WORD_BLOCK: tl.constexpr, COUNT_BLOCK: tl.constexpr,
+                              MIN_END: tl.constexpr = 0):
+    # Pack this rank's records and emit every rank's byte count for this window in one launch.
+    end = tl.minimum(tl.maximum(tl.load(End).to(tl.int64), 0), rows)
+    if MIN_END > 0:
+        end = tl.where(end > MIN_END, end, 0)
+    if tl.program_id(0) == 0:
+        peers = tl.arange(0, COUNT_BLOCK).to(tl.int64)
+        tl.store(Counts + peers, _window_limit(end, peers, first, WORLD, WINDOW) * 528, mask=peers < WORLD)
+    _pack_records_body(Cache, Table, end, Records, Rank, columns, first, row_words, WORLD, WINDOW, TOKENS,
+                       WORDS, WORD_BLOCK)
+
+
+@triton.jit
+def _scatter_records(Records, End, Slab, first, row_words, rows, WORLD: tl.constexpr, WINDOW: tl.constexpr,
+                     TOKENS: tl.constexpr, WORDS: tl.constexpr, WORD_BLOCK: tl.constexpr,
+                     MIN_END: tl.constexpr = 0):
     # Place every rank's records of local positions from `first` at their global positions below End.
     owner = tl.program_id(1).to(tl.int64)
-    start = tl.program_id(0) * TOKENS
-    end = tl.load(End).to(tl.int64)
-    if (first + start) * WORLD < end:
-        word = tl.arange(0, WORD_BLOCK)
+    end = tl.minimum(tl.maximum(tl.load(End).to(tl.int64), 0), rows)
+    if MIN_END > 0:
+        end = tl.where(end > MIN_END, end, 0)
+    span = 4 * WORLD
+    limit = _window_limit(end, owner, first, WORLD, WINDOW)
+    start = tl.program_id(0).to(tl.int64) * TOKENS
+    stride = tl.num_programs(0).to(tl.int64) * TOKENS
+    word = tl.arange(0, WORD_BLOCK)
+    while start < limit:
         for offset in tl.range(0, TOKENS):
-            local = first + start + offset
-            token = (local // 4) * 4 * WORLD + owner * 4 + local % 4
-            if token < end:
-                values = tl.load(Records + owner * row_words + (start + offset) * WORDS + word, mask=word < WORDS)
+            idx = start + offset
+            if idx < limit:
+                local = first + idx
+                token = (local // 4) * span + owner * 4 + local % 4
+                values = tl.load(Records + owner * row_words + idx * WORDS + word, mask=word < WORDS)
                 tl.store(Slab + token * WORDS + word, values, mask=word < WORDS)
+        start += stride
 
 
 @triton.jit
@@ -344,13 +392,30 @@ def expand_tokens(pools, positions, output, counts):
 
 
 _PULL_TOKENS = 16
+# Persistent-stride CTA caps keep short-context empty-window launches within one wave while
+# keeping enough resident warps to saturate HBM3e bandwidth on full 65,536-record windows.
+_MAX_PULL_BLOCKS = 512
+_MAX_WINDOW_BLOCKS = 512
+_MAX_SCATTER_BLOCKS = 128
+
+# Context lengths at or below this global position count use direct peer pull in the "hybrid"
+# transport; longer contexts use the windowed ring gather. Kept near the short-context crossover
+# ("below a few hundred positions") so default 4,096-token prefill chunks never route through pull.
+HYBRID_PULL_THRESHOLD = 256
 
 
-def pull_context(addresses, table, end, slab, shards):
-    """Gather every rank's records of the positions before `end` into the slab, indexed by global position."""
+def pull_context(addresses, table, end, slab, shards, *, max_end=0):
+    """Gather every rank's records of the positions before `end` into the slab, indexed by global position.
+
+    `end` is clamped on device to `[0, slab.shape[0]]` before checking `max_end`.
+    """
+    if max_end < 0:
+        raise ValueError("max_end must be nonnegative")
     rows = slab.shape[0]
-    _launch(_pull_context, (triton.cdiv(rows, _PULL_TOKENS),), (addresses, table, end, slab, table.shape[0]),
-            WORLD=shards.world, TOKENS=_PULL_TOKENS, WORDS=132, WORD_BLOCK=256, num_warps=4)
+    limit = min(rows, max_end) if max_end > 0 else rows
+    blocks = min(triton.cdiv(limit, _PULL_TOKENS), _MAX_PULL_BLOCKS)
+    _launch(_pull_context, (blocks,), (addresses, table, end, slab, table.shape[0], rows),
+            WORLD=shards.world, TOKENS=_PULL_TOKENS, WORDS=132, WORD_BLOCK=256, MAX_END=max_end, num_warps=4)
 
 
 # Latent records each rank contributes per prefill gather window; transport staging scales
@@ -366,25 +431,49 @@ def window_counts(end, world, first, window):
     return (owned - first).clamp(0, window) * 528
 
 
-def pack_records(cache, table, end, records, shards, first):
+def pack_records(cache, table, end, records, shards, first, *, counts=None, min_end=0, rows=None):
     """Copy this rank's records of local positions from `first` into its row of `records` [world, window * 528].
 
     `cache` is this rank's latent cache as [records, 132] int32 words. Rows hold whole records in local order,
-    whatever their element type.
+    whatever their element type. `rows` caps `end` at the global slab capacity (defaulting to the table's
+    addressed global positions). When `counts` is provided, CTA 0 assumes 528-byte (132-word) records and
+    writes every rank's window byte count into contiguous `counts` [world] int64 in the same launch; when
+    `min_end > 0` and clamped `end <= min_end`, packing is skipped and `counts` is zeroed so the following
+    variable-length gather skips staging and barriers.
     """
+    if min_end < 0:
+        raise ValueError("min_end must be nonnegative")
+    capacity = table.shape[0] * 256 * shards.world if rows is None else rows
+    if capacity < 0:
+        raise ValueError("rows must be nonnegative")
     words = records.view(torch.uint8).view(torch.int32)
     window = words.shape[1] // 132
-    _launch(_pack_records, (triton.cdiv(window, _PULL_TOKENS),), (cache, table, end, words, shards.index,
-            table.shape[0], first, words.stride(0)), WORLD=shards.world, TOKENS=_PULL_TOKENS, WORDS=132,
-            WORD_BLOCK=256, num_warps=4)
+    blocks = min(triton.cdiv(window, _PULL_TOKENS), _MAX_WINDOW_BLOCKS)
+    if counts is not None:
+        if (counts.dtype != torch.int64 or counts.ndim != 1 or counts.shape[0] < shards.world
+                or counts.stride(0) != 1 or counts.device != records.device):
+            raise ValueError("counts must be a contiguous 1D int64 tensor on records.device "
+                             "with at least shards.world elements")
+        _launch(_pack_records_with_counts, (max(1, blocks),), (cache, table, end, words, counts, shards.index,
+                table.shape[0], first, words.stride(0), capacity), WORLD=shards.world, WINDOW=window,
+                TOKENS=_PULL_TOKENS, WORDS=132, WORD_BLOCK=256,
+                COUNT_BLOCK=max(4, triton.next_power_of_2(shards.world)), MIN_END=min_end, num_warps=4)
+        return
+    _launch(_pack_records, (blocks,), (cache, table, end, words, shards.index, table.shape[0], first,
+            words.stride(0), capacity), WORLD=shards.world, WINDOW=window, TOKENS=_PULL_TOKENS, WORDS=132,
+            WORD_BLOCK=256, MIN_END=min_end, num_warps=4)
 
 
-def scatter_records(records, end, slab, shards, first):
+def scatter_records(records, end, slab, shards, first, *, min_end=0):
     """Place every rank's gathered records of local positions from `first` into the slab [positions, 132] int32."""
+    if min_end < 0:
+        raise ValueError("min_end must be nonnegative")
     words = records.view(torch.uint8).view(torch.int32)
     window = words.shape[1] // 132
-    _launch(_scatter_records, (triton.cdiv(window, _PULL_TOKENS), shards.world), (words, end, slab, first,
-            words.stride(0)), WORLD=shards.world, TOKENS=_PULL_TOKENS, WORDS=132, WORD_BLOCK=256, num_warps=4)
+    blocks = min(triton.cdiv(window, _PULL_TOKENS), _MAX_SCATTER_BLOCKS)
+    _launch(_scatter_records, (blocks, shards.world), (words, end, slab, first, words.stride(0), slab.shape[0]),
+            WORLD=shards.world, WINDOW=window, TOKENS=_PULL_TOKENS, WORDS=132, WORD_BLOCK=256,
+            MIN_END=min_end, num_warps=4)
 
 
 _POOL_TOKENS = 16
@@ -457,13 +546,14 @@ class PreparedContextGather:
     """Produce the global latent slab of one prefill layer.
 
     `implementation` is "ring" (pack this rank's records, gather them in windows, scatter them into the
-    slab) or "pull" (read every peer's cache directly). Contexts across hosts always use the ring. On one
-    host the implementation is "pull" until preparation's race binds the measured winner with `bind`.
-    The `implementation` argument of `__call__` lets the race trial run either transport on one operation;
-    serving never passes it.
+    slab), "pull" (read every peer's cache directly), or "hybrid" (direct peer pull at or below
+    `HYBRID_PULL_THRESHOLD` global positions and windowed ring gather above it, switched on GPU inside
+    the captured graph). Contexts across hosts always use "ring". On one host the implementation is
+    "pull" until preparation's race binds the measured winner with `bind`. The `implementation` argument
+    of `__call__` lets the race trial run any transport on one operation; serving never passes it.
     """
 
-    IMPLEMENTATIONS = ("pull", "ring")
+    IMPLEMENTATIONS = ("pull", "ring", "hybrid")
 
     def __init__(self, state, scratch, context, *, session, name):
         if context.remote and context.records is None:
@@ -486,17 +576,23 @@ class PreparedContextGather:
     @property
     def uses_records(self):
         """Whether a forward must allocate the records its ring windows pack into."""
-        return self.implementation == "ring"
+        return self.implementation in ("ring", "hybrid")
+
+    def _validate_implementation(self, implementation):
+        if (implementation not in self.IMPLEMENTATIONS
+                or implementation in ("ring", "hybrid") and not self.windows
+                or implementation in ("pull", "hybrid") and self.context.remote):
+            raise ValueError("context gather was not prepared for this implementation")
 
     def bind(self, implementation):
-        """Select the transport of every later call; the ring needs the windows this gather prepared."""
-        if implementation not in self.IMPLEMENTATIONS or implementation == "ring" and not self.windows:
-            raise ValueError("context gather was not prepared for this implementation")
+        """Select the transport of every later call; ring and hybrid need the windows this gather prepared."""
+        self._validate_implementation(implementation)
         self.implementation = implementation
 
     def plans(self, implementation):
-        """The prepared kernel plans the transport runs: one gather per window for the ring, none for peer pull."""
-        return tuple((f"window{first}", gather.plan) for first, gather in self.windows) if implementation == "ring" else ()
+        """The prepared kernel plans the transport runs: one gather per window for ring/hybrid, none for peer pull."""
+        return (tuple((f"window{first}", gather.plan) for first, gather in self.windows)
+                if implementation in ("ring", "hybrid") else ())
 
     def functional(self, *, session):
         for _, gather in self.windows:
@@ -504,16 +600,24 @@ class PreparedContextGather:
 
     def __call__(self, s, table, end, *, implementation=None):
         shards = self.context.shards
-        if (self.implementation if implementation is None else implementation) == "ring":
-            cache = self.state.cache.view(torch.int32).view(-1, 132)
-            for first, gather in self.windows:
-                pack_records(cache, table, end, s.records, shards, first)
-                s.record_counts.copy_(window_counts(end, shards.world, first, self.window))
-                gather(output=s.records, counts=s.record_counts)
-                scatter_records(s.records, end, s.slab.view(torch.int32), shards, first)
-        else:
+        chosen = self.implementation if implementation is None else implementation
+        self._validate_implementation(chosen)
+        slab = s.slab.view(torch.int32)
+        if chosen == "pull":
             # The indexer's candidate gather orders this layer's peer cache writes before these reads.
-            pull_context(self.state.peers, table, end, s.slab.view(torch.int32), shards)
+            pull_context(self.state.peers, table, end, slab, shards)
+            return
+        min_end = 0
+        if chosen == "hybrid":
+            min_end = HYBRID_PULL_THRESHOLD
+            # The indexer's candidate gather orders this layer's peer cache writes before these reads.
+            pull_context(self.state.peers, table, end, slab, shards, max_end=min_end)
+        cache = self.state.cache.view(torch.int32).view(-1, 132)
+        for first, gather in self.windows:
+            pack_records(cache, table, end, s.records, shards, first,
+                         counts=s.record_counts, min_end=min_end, rows=slab.shape[0])
+            gather(output=s.records, counts=s.record_counts)
+            scatter_records(s.records, end, slab, shards, first, min_end=min_end)
 
 
 # Rows per collective slice: bounds exchange staging and gathered-head scratch for chunked prefill.

@@ -359,7 +359,7 @@ def test_row_sharded_prefill_matches_serial_decoder_bit_exact_across_all_ranks(
                 def __init__(self, fn):
                     self.fn = fn
 
-                def start(self, x, *, dependencies=(), clone=True):
+                def start(self, x, *, dependencies=(), clone=True, anchors=()):
                     out = self.fn(x)
                     return SimpleNamespace(output=out)
 
@@ -370,7 +370,7 @@ def test_row_sharded_prefill_matches_serial_decoder_bit_exact_across_all_ranks(
                     return self.fn(x)
 
             class FakeRG:
-                def start(self, down, logits, *, dependencies=()):
+                def start(self, down, logits, *, dependencies=(), anchors=()):
                     return cluster_rg(rank, down, logits)
 
                 def finish(self, pending, dep):

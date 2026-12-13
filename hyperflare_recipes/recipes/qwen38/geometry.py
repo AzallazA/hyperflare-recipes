@@ -45,6 +45,7 @@ class QwenGeometry:
     norm_weight_dtypes: tuple[str, ...] = ("F32",)
     strict_frontend_hashes: bool = True
     dflash_capture_mixed_input: bool = False
+    valid_vocab_size: int = 248077
 
     @property
     def residual_width(self) -> int:

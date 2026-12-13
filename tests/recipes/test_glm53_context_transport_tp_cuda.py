@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1"
                               reason="requires four explicitly assigned CUDA devices")
 
 
-def _worker(rank, rendezvous):
+def _worker(rank, rendezvous, cache_dir):
     from ignition import runtime_patches
     runtime_patches.apply()
     import torch.distributed as dist
@@ -60,10 +60,10 @@ def _worker(rank, rendezvous):
             signatures = {kind: GraphSignature("prefill", 1, 8192) for kind in fixture.forwards}
             graphs, _ = capture_forwards(fixture.forwards, signatures, session=session, device=device,
                 stream=torch.cuda.Stream(device=device), pool=torch.cuda.graph_pool_handle(),
-                coordinator=coordinator, report_catalog=False)
-            # Both transports must reproduce the exact bytes, whichever one the race selected.
+                coordinator=coordinator, report_catalog=False, cache_root=Path(cache_dir))
+            # Every transport must reproduce the exact bytes, whichever one the race selected.
             for kind in fixture.forwards:
-                for length in (0, 1, 37, 2049, 8191, 8192):
+                for length in (0, 1, 5, 37, 64, 256, 257, 2049, 4096, 8191, 8192):
                     fixture.lengths = (length,)
                     fixture.produce(0)
                     torch.cuda.synchronize(device)
@@ -85,7 +85,7 @@ def _worker(rank, rendezvous):
 def test_prepared_context_transport_tp4(tmp_path):
     import torch.multiprocessing as mp
 
-    mp.spawn(_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=4, join=True)
+    mp.spawn(_worker, args=((tmp_path / "gloo").as_uri(), str(tmp_path / "forward-cache")), nprocs=4, join=True)
 
 
 # The model-path test below attends over a context of four ranks' interleaved records. The local cache holds
@@ -174,7 +174,7 @@ def _oracle_slab(caches, table, end):
     return slab
 
 
-def _model_worker(rank, rendezvous, snapshot, indexer_selects=False):
+def _model_worker(rank, rendezvous, snapshot, indexer_selects=False, cache_dir=None):
     from dataclasses import replace
 
     from b12x.attention._shared.mla.reference import pack_mla_kv_cache_reference
@@ -191,7 +191,7 @@ def _model_worker(rank, rendezvous, snapshot, indexer_selects=False):
     from ignition.preparation.execution import GraphSignature
     from ignition.preparation.scratch import ScratchArena
     from ignition.preparation.tuning import RecordedPreparationSession
-    from hyperflare_recipes.recipes.glm53.dcp import ContextParallel, ContextShards, window_counts
+    from hyperflare_recipes.recipes.glm53.dcp import (HYBRID_PULL_THRESHOLD, ContextParallel, ContextShards, window_counts)
     from hyperflare_recipes.recipes.glm53.indexer import IndexMetadata
     from hyperflare_recipes.recipes.glm53.mla import MLAScratch, MLAState, PreparedGlmMLA
     from hyperflare_recipes.recipes.glm53.model import create_model_tree
@@ -248,18 +248,19 @@ def _model_worker(rank, rendezvous, snapshot, indexer_selects=False):
                 workload_schema="tp4-dcp4-glm-mla-prefill", numerical_policy="exact-cache-bytes",
                 coordinator=coordinator, compile_workers=4) as session:
             session.register_scratch(arena)
-            for kind in ("pull", "ring"):
-                # As in preparation: peer pull has no records runtime and no record scratch; the ring has both.
+            for kind in ("pull", "ring", "hybrid"):
+                uses_records = kind in ("ring", "hybrid")
+                # Peer pull has no records runtime or record scratch; ring and hybrid prepare both.
                 context = ContextParallel(shards, heads=None, candidates=candidates, coordinator=coordinator,
-                                          records=records if kind == "ring" else None)
+                                          records=records if uses_records else None)
                 scratch = MLAScratch.allocate(ROWS, 16, PAGES, "prefill", device, context_ranks=4,
-                                              gather_context=kind == "ring")
+                                              gather_context=uses_records)
                 attention = PreparedGlmMLA(module, weights, source, scratch, state, metadata, mode="prefill",
                     session=session, name=f"mla.{kind}", workspace=arena, context=context)
-                if kind == "ring":
-                    attention.context_gather.bind("ring")
+                if uses_records:
+                    attention.context_gather.bind(kind)
                 assert attention.context_gather.implementation == kind
-                assert attention.context_gather.uses_records == (kind == "ring")
+                assert attention.context_gather.uses_records == uses_records
                 if not indexer_selects:
                     attention.attend_gathered_context = _FixedSelection(attention, physical, lengths)
                 attention.functional(session=session)
@@ -268,9 +269,10 @@ def _model_worker(rank, rendezvous, snapshot, indexer_selects=False):
             arena.release_preparation()
             graphs, _ = capture_forwards(forwards, {kind: GraphSignature("prefill", 1, ROWS) for kind in forwards},
                 session=session, device=device, stream=torch.cuda.Stream(device=device),
-                pool=torch.cuda.graph_pool_handle(), coordinator=coordinator, report_catalog=False)
+                pool=torch.cuda.graph_pool_handle(), coordinator=coordinator, report_catalog=False,
+                cache_root=None if cache_dir is None else Path(cache_dir))
             results = {}
-            for kind in ("pull", "ring"):
+            for kind in ("pull", "ring", "hybrid"):
                 for repeat in range(2):
                     for tensor in (forwards[kind].expanded, forwards[kind].output, forwards[kind].slab,
                                    forwards[kind].records):
@@ -287,6 +289,29 @@ def _model_worker(rank, rendezvous, snapshot, indexer_selects=False):
                                                           "selected_lengths", "pools")}
             caches = [torch.empty(PAGES * 256 * 528, dtype=torch.uint8) for _ in range(4)]
             dist.all_gather(caches, shared.tensor.cpu())
+            boundary_results = {}
+            if indexer_selects:
+                # Replay both sides of HYBRID_PULL_THRESHOLD while session owns the captured graphs.
+                boundary_names = ("slab", "expanded", "output", "selected", "selected_lengths", "pools")
+                for boundary_end in (HYBRID_PULL_THRESHOLD, HYBRID_PULL_THRESHOLD + 1):
+                    metadata.positions.copy_(torch.arange(boundary_end - ROWS, boundary_end, device=device))
+                    metadata.token_slots.copy_(
+                        shards.token_slots(metadata.positions, metadata.block_table[0].expand(ROWS, -1))
+                    )
+                    boundary_results[boundary_end] = {}
+                    for kind in ("pull", "hybrid"):
+                        for tensor in (forwards[kind].expanded, forwards[kind].output, forwards[kind].slab,
+                                       forwards[kind].records):
+                            tensor.zero_()
+                        state.index.cache.copy_(saved[0])
+                        state.index.tail.copy_(saved[1])
+                        torch.cuda.synchronize(device)
+                        coordinator.barrier(f"{kind} boundary {boundary_end}", coordinator.ranks)
+                        graphs[kind].replay()
+                        torch.cuda.synchronize(device)
+                        boundary_results[boundary_end][kind] = {
+                            name: getattr(forwards[kind], name).cpu() for name in boundary_names
+                        }
 
         end = START + ROWS
         expected = _oracle_slab(caches, table.cpu(), end)
@@ -300,12 +325,12 @@ def _model_worker(rank, rendezvous, snapshot, indexer_selects=False):
             assert covered == {(owner, window) for owner in range(4) for window in range(2)}, covered
         last_window = max(range(0, PAGES * 256, WINDOW))
         last_counts = window_counts(torch.tensor(end), 4, last_window, WINDOW).tolist()
-        for kind in ("pull", "ring"):
+        for kind in ("pull", "ring", "hybrid"):
             first, again = results[kind, 0], results[kind, 1]
             # The gathered slab holds the owners' bytes at every position of the context.
             assert torch.equal(first["slab"][:end], expected[:end]), f"{kind} slab differs from the owners' records"
             assert torch.equal(first["slab"][:end], again["slab"][:end]), f"{kind} slab differs between replays"
-            if kind == "ring":
+            if kind in ("ring", "hybrid"):
                 for owner, count in enumerate(last_counts):
                     assert torch.equal(first["records"][owner, :count], again["records"][owner, :count]), (
                         f"{kind} records row {owner} differs between replays"
@@ -322,16 +347,25 @@ def _model_worker(rank, rendezvous, snapshot, indexer_selects=False):
             results["ring", 0]["records"][owner, :count].any() for owner, count in enumerate(last_counts)
         )
         names = ("slab", "expanded", "output") + (("selected", "selected_lengths", "pools") if indexer_selects else ())
-        differing = {}
-        for name in names:
-            a, b = results["pull", 0][name], results["ring", 0][name]
-            if name == "slab":
-                a, b = a[:end], b[:end]
-            if not torch.equal(a, b):
-                differing[name] = int((a != b).sum())
+        for kind in ("ring", "hybrid"):
+            differing = {}
+            for name in names:
+                a, b = results["pull", 0][name], results[kind, 0][name]
+                if name == "slab":
+                    a, b = a[:end], b[:end]
+                if not torch.equal(a, b):
+                    differing[name] = int((a != b).sum())
+            if indexer_selects:
+                print(f"rank {rank}: {kind} differs from pull in {differing or 'nothing'}", flush=True)
+            assert not differing, f"{kind} differs from pull in {differing}"
         if indexer_selects:
-            print(f"rank {rank}: ring differs from pull in {differing or 'nothing'}", flush=True)
-        assert not differing, f"ring differs from pull in {differing}"
+            # Verify hybrid matches peer pull on both sides of HYBRID_PULL_THRESHOLD in the compiled model path.
+            for boundary_end, boundary in boundary_results.items():
+                for name in names:
+                    a, b = boundary["pull"][name], boundary["hybrid"][name]
+                    if name == "slab":
+                        a, b = a[:boundary_end], b[:boundary_end]
+                    assert torch.equal(a, b), f"hybrid differs from pull at end={boundary_end} in {name}"
     finally:
         for graph in graphs.values():
             graph.reset()
@@ -350,4 +384,133 @@ def test_glm_mla_prefill_ring_matches_peer_pull_tp4(tmp_path, indexer_selects):
 
     snapshot = Path(os.environ.get("FLARE_GLM53_SNAPSHOT",
         "/data/checkpoint-releases/GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD"))
-    mp.spawn(_model_worker, args=((tmp_path / "gloo").as_uri(), snapshot, indexer_selects), nprocs=4, join=True)
+    if not snapshot.exists():
+        pytest.skip(f"GLM-5.3 checkpoint snapshot not present: {snapshot}")
+    mp.spawn(_model_worker, args=((tmp_path / "gloo").as_uri(), snapshot, indexer_selects, str(tmp_path / "forward-cache")), nprocs=4, join=True)
+
+
+def _latency_worker(rank, rendezvous, positions, cache_dir):
+    from ignition import runtime_patches
+    runtime_patches.apply()
+    import torch.distributed as dist
+    from ignition.preparation.capture import capture_forwards
+    from ignition.preparation.collectives import CollectivePreparation
+    from hyperflare_recipes.components.collectives import create_varlen_gather_runtime
+    from ignition.preparation.execution import GraphSignature
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.recipes.glm53.dcp import ContextParallel, ContextShards, WINDOW_RECORDS
+    from hyperflare_recipes.recipes.glm53.selection_tuning import _Fixture
+
+    if positions < 8192:
+        raise ValueError("FLARE_GLM53_BENCH_POSITIONS must be at least 8192")
+
+    torch.set_num_threads(2)
+    torch.set_grad_enabled(False)
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4,
+                            timeout=timedelta(minutes=10))
+    runtime, fixture, graphs = None, None, {}
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+        runtime = create_varlen_gather_runtime(dist.group.WORLD, device)
+        context = ContextParallel(ContextShards.on(rank, 4, device), heads=None, candidates=None,
+                                  records=runtime, coordinator=coordinator)
+        with RecordedPreparationSession(device=device, checkpoint="context-transport-latency",
+                workload_schema="tp4-dcp4-context", numerical_policy="exact-cache-bytes",
+                coordinator=coordinator, compile_workers=4) as session:
+            fixture = _Fixture(positions, WINDOW_RECORDS, context, session)
+            session.tune(show_progress=False)
+            fixture.produce(0)
+            signatures = {kind: GraphSignature("prefill", 1, positions) for kind in fixture.forwards}
+            graphs, _ = capture_forwards(fixture.forwards, signatures, session=session, device=device,
+                stream=torch.cuda.Stream(device=device), pool=torch.cuda.graph_pool_handle(),
+                coordinator=coordinator, report_catalog=False, cache_root=Path(cache_dir))
+
+            from hyperflare_recipes.recipes.glm53.dcp import HYBRID_PULL_THRESHOLD
+
+            # Verify exact bytes across the hybrid threshold and full slab before timing.
+            for kind in ("pull", "ring", "hybrid"):
+                for length in (0, 5, 37, 64, HYBRID_PULL_THRESHOLD, HYBRID_PULL_THRESHOLD + 1, 4096, 8191, positions):
+                    fixture.lengths = (length,)
+                    fixture.produce(0)
+                    torch.cuda.synchronize(device)
+                    coordinator.barrier(f"verify {kind} {length}", coordinator.ranks)
+                    fixture.reset()
+                    graphs[kind].replay()
+                    torch.cuda.synchronize(device)
+                    fixture.validate()
+
+            # Time each transport across short, crossover, and long context lengths.
+            # GLM-5.3 Flash has 11 target MLA (indexed_attention) layers per prefill chunk.
+            # Aggregate slowest-rank wall time across TP4.
+            mla_layers = 11
+            warmup, iters = 8, 32
+            sweep_lengths = tuple(dict.fromkeys((5, 64, HYBRID_PULL_THRESHOLD, 512, 1024, 4096, 8191, positions)))
+            timings = {}
+            for length in sweep_lengths:
+                fixture.lengths = (length,)
+                fixture.produce(0)
+                timings[length] = {}
+                for kind in ("pull", "ring", "hybrid"):
+                    torch.cuda.synchronize(device)
+                    coordinator.barrier(f"time {kind} {length}", coordinator.ranks)
+                    for _ in range(warmup):
+                        graphs[kind].replay()
+                    torch.cuda.synchronize(device)
+                    coordinator.barrier(f"measure {kind} {length}", coordinator.ranks)
+                    start = torch.cuda.Event(enable_timing=True)
+                    stop = torch.cuda.Event(enable_timing=True)
+                    start.record()
+                    for _ in range(iters):
+                        graphs[kind].replay()
+                    stop.record()
+                    torch.cuda.synchronize(device)
+                    local_ms = start.elapsed_time(stop) / iters
+                    all_ms = [0.0] * 4
+                    dist.all_gather_object(all_ms, local_ms)
+                    slowest_ms = max(all_ms)
+                    timings[length][kind] = dict(layer_ms=round(slowest_ms, 5),
+                                                 chunk_11_ms=round(slowest_ms * mla_layers, 4))
+            if rank == 0:
+                print("glm53 context transport latency (positions=" + str(positions) + "): "
+                      + json.dumps(timings), flush=True)
+            for short_len in (5, 64):
+                delta_ms = timings[short_len]["hybrid"]["chunk_11_ms"] - timings[short_len]["pull"]["chunk_11_ms"]
+                assert delta_ms <= 0.2, (
+                    f"hybrid short-context chunk latency exceeded 0.2 ms target at len={short_len}: "
+                    f"hybrid={timings[short_len]['hybrid']['chunk_11_ms']} ms, "
+                    f"pull={timings[short_len]['pull']['chunk_11_ms']} ms (delta={delta_ms:.4f} ms)"
+                )
+            for long_len in (4096, 8191, positions):
+                hybrid_ms = timings[long_len]["hybrid"]["layer_ms"]
+                ring_ms = timings[long_len]["ring"]["layer_ms"]
+                assert hybrid_ms <= ring_ms * 1.15 + 0.02, (
+                    f"hybrid failed to track ring at long context len={long_len}: "
+                    f"hybrid={hybrid_ms} ms/L, ring={ring_ms} ms/L"
+                )
+    finally:
+        for graph in graphs.values():
+            graph.reset()
+        if fixture is not None:
+            fixture.shared.close()
+        if runtime is not None:
+            runtime.close()
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_TP_CUDA_BENCHMARKS") != "1",
+                    reason="requires explicit TP4 SM120 qualification benchmark opt-in")
+def test_context_transport_short_vs_long_latency_tp4(tmp_path):
+    """Qualification benchmark for pull, ring, and hybrid on a 1,048,576-position TP4 SM120 slab.
+
+    Asserts hybrid short-context 11-layer chunk parity within 0.2 ms of peer pull at 5 and 64
+    positions, verifies hybrid tracks ring on long contexts (8,191 and full slab), and logs
+    slowest-rank crossover timings across (5, 64, 256, 512, 1024, 4096, 8191, positions).
+    """
+    import torch.multiprocessing as mp
+
+    positions = int(os.environ.get("FLARE_GLM53_BENCH_POSITIONS", 1_048_576))
+    if positions < 8192 or positions % 1024 != 0:
+        raise ValueError(f"FLARE_GLM53_BENCH_POSITIONS must be >= 8192 and 1024-aligned, got {positions}")
+    mp.spawn(_latency_worker, args=((tmp_path / "gloo").as_uri(), positions, str(tmp_path / "forward-cache")), nprocs=4, join=True)

@@ -12,7 +12,7 @@ import triton.language as tl
 
 from hyperflare_recipes.components.speculation import SpeculativeRngState
 
-from hyperflare_recipes.components.collectives import PreparedAllGather
+from hyperflare_recipes.components.collectives import PreparedAllGather, order_barrier
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -508,7 +508,7 @@ class PreparedContext:
         """True when the local sharded ``main_proj`` GEMM can overlap without touching any collective."""
         return self._main_overlap_supported
 
-    def start_prepare(self, auxiliary, metadata):
+    def start_prepare(self, auxiliary, metadata, *, anchors=()):
         """Launch context projection, gather, RMSNorm, and RoPE on the auxiliary stream."""
         if not self._overlap_supported:
             raise RuntimeError("overlapped DSpark context preparation is not enabled for this configuration")
@@ -530,9 +530,11 @@ class PreparedContext:
             gather_handles, self._gather_starts, self._gather_ends,
             buffers, workspace_buf, normalized_all, self.stream_handle,
         )
+        for anchor in anchors:
+            order_barrier(anchor, [normalized_all])
         return auxiliary, metadata.positions, buffers, workspace_buf, normalized_all
 
-    def start_prepare_main(self, auxiliary):
+    def start_prepare_main(self, auxiliary, *, anchors=()):
         """Launch only the local sharded ``main_proj`` GEMM on the auxiliary stream.
 
         Because no collective runs on the auxiliary stream, single-channel RoCE
@@ -550,6 +552,8 @@ class PreparedContext:
             self._main_scale_kind, self.plans[0],
             local_projected, workspace_buf, self.stream_handle,
         )
+        for anchor in anchors:
+            order_barrier(anchor, [local_projected])
         return auxiliary, local_projected, workspace_buf
 
     def _commit_kv(self, kv, positions, slots):
