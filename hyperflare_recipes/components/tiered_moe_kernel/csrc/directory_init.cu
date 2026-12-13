@@ -439,7 +439,8 @@ __global__ void tiered_moe_init_unpack_w4a8_kernel(
     CanonicalAtomConfig atom_cfg,
     int32_t hidden_size,
     int32_t i_atom,
-    int32_t n64_repack
+    int32_t n64_repack,
+    int32_t canonical_presplit
 ) {
     if (dir_meta[0] <= 0 || *status_out != 0) return;
     const int64_t total_vram = dir_meta[3];
@@ -458,7 +459,7 @@ __global__ void tiered_moe_init_unpack_w4a8_kernel(
             slot_ptr, scratch_w1, scratch_w2,
             static_cast<int64_t>(threadIdx.x), static_cast<int64_t>(blockDim.x),
             atom_cfg.atoms_per_expert, atom_cfg.atom_bytes,
-            hidden_size, i_atom, n64_repack, b_w1, b_w2);
+            hidden_size, i_atom, n64_repack, b_w1, b_w2, canonical_presplit);
         __syncthreads();
         uint4* dst_w1 = reinterpret_cast<uint4*>(slot_ptr);
         uint4* dst_w2 = reinterpret_cast<uint4*>(slot_ptr + b_w1);
@@ -496,7 +497,8 @@ void tiered_moe_init(
     c10::optional<torch::Tensor> stg_w2,
     int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
     int64_t b_w1, int64_t b_w2, int hidden_size, int i_atom, int n64_repack,
-    c10::optional<torch::Tensor> comp_slot_expected
+    c10::optional<torch::Tensor> comp_slot_expected,
+    int canonical_presplit
 ) {
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
         atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_init");
@@ -571,7 +573,7 @@ void tiered_moe_init(
             reinterpret_cast<uint8_t*>(stg_w1->data_ptr()),
             reinterpret_cast<uint8_t*>(stg_w2->data_ptr()),
             v_unpk_ptr,
-            slab_bytes, b_w1, b_w2, atom_cfg, hidden_size, i_atom, n64_repack);
+            slab_bytes, b_w1, b_w2, atom_cfg, hidden_size, i_atom, n64_repack, canonical_presplit);
     }
 }
 

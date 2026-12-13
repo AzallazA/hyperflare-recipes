@@ -20,7 +20,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   TP3 splits 2,304-wide experts cleanly into 768-wide shards, pads 8 attention
   output groups to 9 (zero query/output weights on rank 2's extra group), and
   shards vocabulary into 43,136-row slices (excluding 128 padded logits before
-  sampling).
+  sampling). On SM120/SM121, multi-TP resident MXFP4 exports (`lcm_shards > 1`,
+  for example `--tp 4,6`, `--tp 3,6`, or `--tp 3,4`) automatically share
+  2-tensor canonical logical FP4 routed-expert atoms across deployments while
+  preserving per-TP CSF block scales and repacking weights in place at startup
+  via `w4a8_resident_repack` (pre-encoded `mxfp4_csf` checkpoints using
+  `w13_layout="w31"` fall back cleanly to unshared resident weights; remaining
+  multi-GPU topologies and `--enable-offload` coexistence smoke are tracked in
+  `docs/TODO.txt`).
 - **Engram tables:** 188.8 GiB stored once in the core in checkpoint row order
   (each host holds the full table; local ranks share reader/cache; TP4 assigns
   2 bigram, 2 trigram, and 2 four-gram heads round-robin per rank; TP3 divides

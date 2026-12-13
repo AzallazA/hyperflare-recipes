@@ -1402,6 +1402,11 @@ def _kv_gather_runtime(config, group, device, *, coordinator, core_storage):
         columns=512 * world, ipc=core_storage.peer_storage)
 
 
+def _w4a8_resident_repack_chunk_experts(world_size: int) -> int:
+    """Use a 2-expert repack scratch chunk (7.5 MiB) on tight-VRAM TP=3, 16 experts elsewhere."""
+    return 2 if world_size == 3 else 16
+
+
 def _capture_w4a8_resident_repack(
     layers,
     *,
@@ -1444,6 +1449,12 @@ def _capture_w4a8_resident_repack(
         if impl is None or rep_val is None or not hasattr(rep_val, "w13_rp") or not hasattr(rep_val, "w2_rp"):
             raise ValueError(f"resident layer {layer_idx} does not expose b12x W4A8 repacked weights")
         n64_repack = bool(getattr(rep_val, "n64_repack", False))
+        weight_pack = str(getattr(rep_val, "weight_pack", "standard")).strip().lower()
+        if weight_pack not in ("standard", "canonical_presplit"):
+            raise ValueError(
+                f"resident layer {layer_idx} unsupported W4A8 weight_pack {weight_pack!r}"
+            )
+        canonical_presplit = int(weight_pack == "canonical_presplit")
         w13_layout = str(getattr(getattr(impl, "plan", None), "w13_layout", "w13")).lower()
         if w13_layout != "w13":
             raise ValueError(
@@ -1467,11 +1478,11 @@ def _capture_w4a8_resident_repack(
             raise ValueError(
                 f"resident layer {layer_idx} W4A8 rp repack requires 256/128-aligned geometry without tail padding"
             )
-        layer_specs.append((w13_i32, w2_i32, num_experts, n64_repack))
+        layer_specs.append((w13_i32, w2_i32, num_experts, n64_repack, canonical_presplit))
 
     if not layer_specs:
         raise ValueError("W4A8 resident repack requires at least one expert layer")
-    max_chunk = max(min(chunk_experts, num_experts) for _, _, num_experts, _ in layer_specs)
+    max_chunk = max(min(chunk_experts, num_experts) for _, _, num_experts, _, _ in layer_specs)
     max_words = max(w13_words, w2_words)
 
     cache_dir = (
@@ -1498,7 +1509,7 @@ def _capture_w4a8_resident_repack(
             warm_needed = torch.zeros((1,), dtype=torch.int32, device=device)
             warm_ready = torch.zeros((1,), dtype=torch.int32, device=device)
             warm_status = torch.zeros((1,), dtype=torch.int32, device=device)
-            first_w13, first_w2, _, first_n64 = layer_specs[0]
+            first_w13, first_w2, _, first_n64, first_canonical_presplit = layer_specs[0]
             mod.tiered_moe_repack_w4a8_resident(
                 first_w13,
                 first_w2,
@@ -1508,13 +1519,14 @@ def _capture_w4a8_resident_repack(
                 intermediate_size,
                 int(first_n64),
                 warm_needed,
+                int(first_canonical_presplit),
             )
             mod.tiered_moe_finish_w4a8_repack(warm_needed, warm_ready, warm_status)
         stream.synchronize()
         del warm_needed, warm_ready, warm_status
 
     def _record_all():
-        for w13_i32, w2_i32, _, n64_repack in layer_specs:
+        for w13_i32, w2_i32, _, n64_repack, canonical_presplit in layer_specs:
             mod.tiered_moe_repack_w4a8_resident(
                 w13_i32,
                 w2_i32,
@@ -1524,6 +1536,7 @@ def _capture_w4a8_resident_repack(
                 intermediate_size,
                 int(n64_repack),
                 repack_needed,
+                int(canonical_presplit),
             )
         mod.tiered_moe_finish_w4a8_repack(repack_needed, repack_ready, repack_status)
 
@@ -2058,6 +2071,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 graph_pool=graph_pool,
                 core_storage=core_storage,
                 serving_graph_names=tuple(graphs.keys()),
+                chunk_experts=_w4a8_resident_repack_chunk_experts(shard.world_size),
                 kernel_cache=config.kernel_cache,
             )
             repack_needed = repack_buffers["w4a8_repack_needed"]

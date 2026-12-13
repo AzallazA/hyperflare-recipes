@@ -174,7 +174,8 @@ jobs:
             tests/components/test_external_stream_anchoring.py \
             tests/components/test_side_streams.py \
             tests/components/test_dense_epilogues_wiring.py \
-            tests/components/test_sm120_shared_components_fixes.py
+            tests/components/test_sm120_shared_components_fixes.py \
+            tests/components/test_tiered_moe_canonical_atoms.py
       - name: Run CPU preparation pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""
@@ -197,7 +198,7 @@ jobs:
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[muse_spark/chat_template.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[nemotron_h/chat_template.super.patch.json]" \
             -q -ra
-      - name: Run CPU collective channel sizing contracts
+      - name: Run CPU recipe contract tests
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
@@ -206,7 +207,8 @@ jobs:
             tests/recipes/test_oneshot_allreduce_channel_sizing.py \
             tests/recipes/test_deepseek4_hosts.py \
             tests/recipes/test_steering_sidecar.py \
-            tests/recipes/test_glm53_steering_sidecar.py
+            tests/recipes/test_glm53_steering_sidecar.py \
+            tests/recipes/test_deepseek41_canonical_resident_csf.py
       - name: Run CPU external draft snapshot contracts
         env:
           CUDA_VISIBLE_DEVICES: ""

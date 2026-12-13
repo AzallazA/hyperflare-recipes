@@ -32,7 +32,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
         py::arg("b_w1") = int64_t{0}, py::arg("b_w2") = int64_t{0},
         py::arg("hidden_size") = 0, py::arg("i_atom") = 0, py::arg("n64_repack") = 0,
-        py::arg("comp_slot_expected") = c10::nullopt);
+        py::arg("comp_slot_expected") = c10::nullopt,
+        py::arg("canonical_presplit") = 0);
 
     m.def(
         "tiered_moe_init_varrate", &tiered_moe::tiered_moe_init_varrate,
@@ -281,7 +282,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("vram_slot_needs_unpack") = c10::nullopt,
         py::arg("wait_n_cmds") = c10::nullopt,
         py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
-        py::arg("hidden_size") = 0, py::arg("i_atom") = 0, py::arg("n64_repack") = 0);
+        py::arg("hidden_size") = 0, py::arg("i_atom") = 0, py::arg("n64_repack") = 0,
+        py::arg("canonical_presplit") = 0);
 
     m.def(
         "tiered_moe_wait_only", &tiered_moe::tiered_moe_wait_only,
@@ -403,13 +405,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "tiered_moe_unpack_w4a8_from_atoms", &tiered_moe::tiered_moe_unpack_w4a8_from_atoms,
         py::arg("raw_slabs"), py::arg("dst_w1"), py::arg("dst_w2"),
         py::arg("slab_bytes"), py::arg("atoms_per_expert"), py::arg("atom_bytes"),
-        py::arg("hidden_size"), py::arg("i_atom"), py::arg("n64_repack"));
+        py::arg("hidden_size"), py::arg("i_atom"), py::arg("n64_repack"),
+        py::arg("canonical_presplit") = 0);
 
     m.def(
         "tiered_moe_repack_w4a8_resident", &tiered_moe::tiered_moe_repack_w4a8_resident,
         py::arg("w13_rp"), py::arg("w2_rp"), py::arg("scratch_w13"), py::arg("scratch_w2"),
         py::arg("hidden_size"), py::arg("intermediate_size"), py::arg("n64_repack"),
-        py::arg("repack_needed") = c10::nullopt);
+        py::arg("repack_needed") = c10::nullopt,
+        py::arg("canonical_presplit") = 0);
 
     m.def(
         "tiered_moe_finish_w4a8_repack", &tiered_moe::tiered_moe_finish_w4a8_repack,

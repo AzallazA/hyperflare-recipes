@@ -254,6 +254,7 @@ class TieredMoeRuntime:
         self.sfb_bytes = int(getattr(self.layout, "sfb_aligned_bytes", 0))
         self.i_atom = int(getattr(self.layout, "i_atom", 0))
         self.n64_repack = int(bool(getattr(self.layout, "n64_repack", False)))
+        self.canonical_presplit = int(getattr(self.layout, "weight_pack", "standard") == "canonical_presplit")
         self.control_bytes = (
             async_transfer.HEADER_BYTES
             + config.ring_capacity * async_transfer.COMMAND_BYTES
@@ -875,6 +876,7 @@ class TieredMoeRuntime:
         sfb_bytes = self.sfb_bytes
         i_atom = self.i_atom
         n64_repack = self.n64_repack
+        canonical_presplit = self.canonical_presplit
 
         def _launch():
             if self.is_trellis_p8:
@@ -922,7 +924,7 @@ class TieredMoeRuntime:
                     atoms_per_expert, atom_bytes, sfb_bytes,
                     self.layout.b_w1, self.layout.b_w2,
                     self.config.hidden_size, i_atom, n64_repack,
-                    self.comp_slot_expected,
+                    self.comp_slot_expected, canonical_presplit,
                 )
 
         with torch.cuda.stream(stream):
@@ -1603,6 +1605,9 @@ class TieredMoeAttachment:
             fields["tiered_moe_atom_bytes"] = str(int(layout.atom_bytes))
             fields["tiered_moe_sfb_bytes"] = str(int(layout.sfb_aligned_bytes))
             fields["tiered_moe_n64_repack"] = str(int(bool(layout.n64_repack)))
+            weight_pack = str(getattr(layout, "weight_pack", "standard"))
+            if weight_pack != "standard":
+                fields["tiered_moe_weight_pack"] = weight_pack
         else:
             trellis_layout = self.trellis_layout
             if trellis_layout is not None:
@@ -1645,6 +1650,31 @@ class TieredMoeAttachment:
                     raise ValueError(
                         f"expected {self.config.num_layers} resident MoE layers in weights, found {len(resident)}"
                     )
+                if (
+                    self.slab_packer.lcm_shards is not None
+                    and self.slab_packer.lcm_shards > 1
+                    and resident
+                ):
+                    from .packer import _is_mxfp4_layer, _is_w4a8_mxfp4_layer, _trellismx_p8_runtime
+
+                    def _is_non_canonical_mxfp4_csf(experts: fused_moe.PreparedExperts) -> bool:
+                        if _trellismx_p8_runtime(experts) is not None:
+                            return False
+                        impl = getattr(experts, "_impl", None)
+                        return (
+                            impl is not None
+                            and getattr(impl, "nvfp4_csf", None) is not None
+                            and _is_mxfp4_layer(impl)
+                            and not _is_w4a8_mxfp4_layer(impl, allow_missing_sfb=True)
+                        )
+
+                    if any(_is_non_canonical_mxfp4_csf(experts) for experts in resident):
+                        # Pre-encoded MXFP4 CSF checkpoints (for example w13_layout="w31")
+                        # cannot share canonical w13 MXFP4 atoms; fall back cleanly to unshared
+                        # resident weights rather than failing after loading all layers.
+                        self.slab_packer.close()
+                        self.slab_packer = None
+                        return None
                 for layer_idx, experts in enumerate(resident):
                     self.slab_packer.attach_resident_layer(layer_idx, experts)
                 self.slab_packer.finalize()

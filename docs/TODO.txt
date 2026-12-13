@@ -530,3 +530,11 @@
     relative-attention (`hyperflare_recipes/recipes/inkling2/attention.py`)
     path against `local-inference-lab/flashinfer` `main`. Close when a
     single-host SM120 export passes `tests/server/test_inkling2.py`.
+
+[ ] Qualify remaining multi-TP canonical MXFP4 CSF topologies in `deepseek41`
+    (`--enable-offload --tp 1,2,4` / `--tp 2,4` multi-GPU offload coexistence
+    smoke, plus `--tp 4,6` / `--tp 3,6` on SM120 and `--tp 3,4` on SM121).
+    Unified `TP=3 + TP=4` (`LCM=12`) SM120 canonical resident export and live
+    `flare run` Gate A parity/throughput qualification completed; close once
+    multi-GPU `--enable-offload` coexistence smoke and remaining target
+    topologies pass exported-core serving.
