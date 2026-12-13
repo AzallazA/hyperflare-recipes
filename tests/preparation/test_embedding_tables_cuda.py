@@ -92,7 +92,7 @@ def _rank(rank, sockets, root):
             buffers = dict(tables.buffers(), output=output, live_count=count, frame_index=frame,
                 submission_sequence=sequence, completion_records=records)
             # These independent rank lookups do not capture an all-rank readiness reduction.
-            buffers.pop("readiness_timestamps")
+            buffers.pop("readiness_timestamps", None)
             execution = PreparedExecution(device=rank, graphs={"decode": graph}, buffers=buffers,
                 signatures={"decode": GraphSignature("decode", 4, 1, ("engram_1_hashes", "live_count"))},
                 max_active=4, resources=(tables, lookup, compiled, session), export_events=tables.events())
