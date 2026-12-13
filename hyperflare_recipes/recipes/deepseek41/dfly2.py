@@ -497,6 +497,7 @@ class PreparedDFly2Draft:
             if persistent_workspace is not None
             else (PersistentMoeWorkspace(device=device) if persistent_moe_decode else None)
         )
+        self.persistent_workspace = persistent_workspace
         self.layers = tuple(
             PreparedLayer(
                 i, layer, None, scratch, metadata, pool, rotary,

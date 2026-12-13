@@ -235,9 +235,14 @@ class PersistentMoeWorkspace:
         if nbytes is not None:
             self.reserve_workspace(nbytes)
         required = max(1, self.workspace_nbytes)
-        if self.workspace is None or self.workspace.numel() < required:
+        if self.workspace is None:
             self.workspace = persistent_zeros((required,), torch.uint8, self.device)
             record_numeric_tensor(self.workspace)
+        elif self.workspace.numel() < required:
+            raise RuntimeError(
+                f"PersistentMoeWorkspace.workspace already allocated with {self.workspace.numel()} bytes, "
+                f"cannot grow to {required} bytes after finalization"
+            )
         return self.workspace
 
     def ensure_p8_scratch(self, nbytes: int | None = None) -> torch.Tensor:
@@ -249,9 +254,14 @@ class PersistentMoeWorkspace:
         if nbytes is not None:
             self.reserve_p8_scratch(nbytes)
         required = max(1, self.p8_scratch_nbytes)
-        if self.p8_scratch is None or self.p8_scratch.numel() < required:
+        if self.p8_scratch is None:
             self.p8_scratch = persistent_zeros((required,), torch.uint8, self.device)
             record_numeric_tensor(self.p8_scratch)
+        elif self.p8_scratch.numel() < required:
+            raise RuntimeError(
+                f"PersistentMoeWorkspace.p8_scratch already allocated with {self.p8_scratch.numel()} bytes, "
+                f"cannot grow to {required} bytes after finalization"
+            )
         return self.p8_scratch
 
     def reset(self) -> None:
@@ -533,11 +543,9 @@ class PreparedPersistentMoeLayer:
             self.persistent_workspace.register_p8_plan(self.p8_plan)
             self.ws: torch.Tensor | None = None
             self.p8_scratch: torch.Tensor | None = None
-            self._topk_ids = torch.zeros((tokens, top_k), dtype=torch.int32, device=device)
-            self._topk_weights = torch.full(
-                (tokens, top_k), 1.0 / top_k, dtype=torch.float32, device=device
-            )
-            self._shared_out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+            self._topk_ids: torch.Tensor | None = None
+            self._topk_weights: torch.Tensor | None = None
+            self._shared_out: torch.Tensor | None = None
 
             def _prepare_p8(state):
                 scratch = torch.zeros(
@@ -557,6 +565,8 @@ class PreparedPersistentMoeLayer:
                     owners=prime_owners(workspace, scratch, binding),
                 )
 
+            # pre_plan and post_plan materialize kernels on plan setup;
+            # dependencies=(f"{name}.p8",) orders P8 benchmarking before post-plan sizing.
             def _prepare_pre(state):
                 del state
                 return PreparedCall(run=lambda: None, owners=prime_owners(workspace))
@@ -965,7 +975,13 @@ class PreparedPersistentMoeLayer:
                 topk_weights = torch.empty((self.tokens, self.top_k), dtype=torch.float32, device=self.device)
                 shared_out = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
             else:
-                assert self._topk_ids is not None and self._topk_weights is not None and self._shared_out is not None
+                if self._topk_ids is None:
+                    self._topk_ids = torch.zeros((self.tokens, self.top_k), dtype=torch.int32, device=self.device)
+                    self._topk_weights = torch.full(
+                        (self.tokens, self.top_k), 1.0 / self.top_k, dtype=torch.float32, device=self.device
+                    )
+                    self._shared_out = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
+                assert self._topk_weights is not None and self._shared_out is not None
                 topk_ids = self._topk_ids
                 topk_weights = self._topk_weights
                 shared_out = self._shared_out

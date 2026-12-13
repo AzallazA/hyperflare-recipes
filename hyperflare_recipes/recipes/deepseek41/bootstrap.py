@@ -69,6 +69,7 @@ from hyperflare_recipes.components.packed_prefill import (
     packed_prefill_shapes as _packed_prefill_shapes,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.persistent_moe import PersistentMoeWorkspace
 from .recipe import DeepSeek41Parameters, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
@@ -1293,8 +1294,6 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             feature_pool.materialize()
     session.freeze()
     pool.clear_for_preparation()
-    if persistent_workspace is not None:
-        persistent_workspace.reset()
     torch.cuda.synchronize(device)
     for stager in expert_stagers.values():
         stager.decision.zero_()
@@ -1591,6 +1590,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         EmbeddingHeadPartition.resolve_lcm_shards(24, shard.world_size, lcm_shards)
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
+    if config.persistent_moe_decode and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        raise ValueError("DeepSeek V4.1 --persistent-moe-decode requires SM120 or SM121 GPUs")
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
     metadata_path = manifest.metadata_path
@@ -2099,8 +2100,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             feature_pool.materialize()
     session.freeze()
     pool.clear_for_preparation()
-    if persistent_workspace is not None:
-        persistent_workspace.reset()
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     release_unused()

@@ -345,3 +345,76 @@ def test_persistent_moe_workspace_reserves_max_bytes_and_resets():
     ws.reset()
     assert int(buf.sum().item()) == 0
     assert int(p8_a.sum().item()) == 0
+
+    # Growing after allocation fails closed instead of silently orphaning finalized buffers.
+    with pytest.raises(RuntimeError, match="already allocated"):
+        ws.ensure_workspace(8192)
+    with pytest.raises(RuntimeError, match="already allocated"):
+        ws.ensure_p8_scratch(16384)
+
+
+def test_prepare_rank_rejects_non_sm120_when_persistent_moe_decode_enabled(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
+
+    assert ds_bootstrap.PersistentMoeWorkspace is PersistentMoeWorkspace
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _dev: None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (9, 0))
+    params = replace(ds41_recipe.RECIPE.parameters, persistent_moe_decode=True)
+    cfg = PreparationConfig(devices=(0, 1, 2, 3), parameters=params)
+    with pytest.raises(ValueError, match="requires SM120 or SM121"):
+        ds_bootstrap.prepare_rank(
+            "/nonexistent-snapshot",
+            cfg,
+            rank=0,
+            group=None,
+            core_storage=SimpleNamespace(),
+        )
+
+
+def test_shared_mxfp8_planes_validation_on_cpu(monkeypatch):
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.quantization import mxfp8
+    import hyperflare_recipes.components.persistent_moe as pm
+
+    monkeypatch.setattr(mxfp8, "dense_scale_storage", lambda t: t.view(torch.uint8))
+    cpu = torch.device("cpu")
+    hidden, inter = 5120, 576
+    gu_scale_rows = torch.empty((2 * inter, hidden // 32), dtype=torch.float8_e8m0fnu, device=cpu)
+    gu_scale_mma = torch.empty((1, 1, 1, 1, 2 * inter, hidden // 32), dtype=torch.float8_e8m0fnu, device=cpu)
+    gu_rows = mxfp8.MXFP8Rows(
+        values=torch.empty((2 * inter, hidden), dtype=torch.float8_e4m3fn, device=cpu),
+        scale_rows=gu_scale_rows,
+        scale_mma=gu_scale_mma,
+    )
+    dn_scale_rows = torch.empty((hidden, 640 // 32), dtype=torch.float8_e8m0fnu, device=cpu)
+    dn_scale_mma = torch.empty((1, 1, 1, 1, hidden, 640 // 32), dtype=torch.float8_e8m0fnu, device=cpu)
+    dn_rows = mxfp8.MXFP8Rows(
+        values=torch.empty((hidden, 640), dtype=torch.float8_e4m3fn, device=cpu),
+        scale_rows=dn_scale_rows,
+        scale_mma=dn_scale_mma,
+    )
+    shared = MLPWeights(
+        gate_up=MXFP8LinearWeight(gu_rows, in_features=hidden, out_features=2 * inter, padded_in_features=hidden),
+        down=MXFP8LinearWeight(dn_rows, in_features=inter, out_features=hidden, padded_in_features=640),
+    )
+    planes = pm._shared_mxfp8_planes(shared, hidden=hidden, intermediate=inter, device=cpu)
+    assert planes is not None
+    gu_v, gu_s, dn_v, dn_s = planes
+    assert gu_v.shape == (2 * inter, hidden)
+    assert dn_v.shape == (hidden, 640)
+    assert gu_s.dtype == torch.uint8 and dn_s.dtype == torch.uint8
+
+    # Unsupported padded down K-stride is rejected.
+    bad_dn_scale_rows = torch.empty((hidden, 704 // 32), dtype=torch.float8_e8m0fnu, device=cpu)
+    bad_dn_scale_mma = torch.empty((1, 1, 1, 1, hidden, 704 // 32), dtype=torch.float8_e8m0fnu, device=cpu)
+    bad_dn_rows = mxfp8.MXFP8Rows(
+        values=torch.empty((hidden, 704), dtype=torch.float8_e4m3fn, device=cpu),
+        scale_rows=bad_dn_scale_rows,
+        scale_mma=bad_dn_scale_mma,
+    )
+    bad_shared = MLPWeights(
+        gate_up=MXFP8LinearWeight(gu_rows, in_features=hidden, out_features=2 * inter, padded_in_features=hidden),
+        down=MXFP8LinearWeight(bad_dn_rows, in_features=inter, out_features=hidden, padded_in_features=704),
+    )
+    assert pm._shared_mxfp8_planes(bad_shared, hidden=hidden, intermediate=inter, device=cpu) is None

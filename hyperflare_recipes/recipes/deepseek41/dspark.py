@@ -50,6 +50,7 @@ class PreparedDraft:
                     if persistent_moe_decode else None
                 )
             )
+            self.persistent_workspace = persistent_workspace
             self.layers = tuple(PreparedLayer(i, layer, None, scratch, metadata, pool, rotary,
                 shard=weights.shard, mode="draft", runtime=runtime, coordinator=coordinator,
                 session=session, name=f"{name}.layer{i}", workspace=workspace, carry=i > 0,

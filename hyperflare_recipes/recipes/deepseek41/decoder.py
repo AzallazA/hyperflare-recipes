@@ -1503,32 +1503,6 @@ class PreparedLayer:
                     workspace=workspace,
                     persistent_workspace=persistent_workspace,
                 )
-                if self.split_mhc:
-                    ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
-                    self.ffn_hc = SplitLaggedMHC(
-                        (s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
-                        ffn_weights,
-                        session=session, workspace=workspace,
-                        experts=None,
-                        compile_post_y=not use_ffn_fused_mhc,
-                        **options)
-                    if use_ffn_fused_mhc:
-                        self.ffn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
-                            (s.attention.output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
-                            ffn_weights,
-                            runtime=runtime, session=session, norm_eps=text["rms_norm_eps"],
-                            has_addend=False, release_dependents=True, experts=None,
-                        )
-                        self.attention_reduce = self.ffn_fused_mhc
-                        # Keep fused_mhc_runtime=None so link_fused_mhc_layers never sets defer_mlp_reduce.
-                else:
-                    self.ffn_hc = PreparedMHC((s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
-                        _mhc_weights(weights, "ffn", "ffn_norm"), s.ffn_hc, session=session, name=name + ".ffn_hc", workspace=workspace,
-                        pre_mix=s.attn_mix, pre_out=s.pre_mix, **options)
-                self.mlp_reduce = PreparedAllReduce(s.mlp_partial, s.mlp_output, runtime=runtime,
-                    coordinator=coordinator, session=session, name=name + ".mlp_reduce", has_addend=False)
-                self.post = None if defer_post else PreparedMHCPost(s.mlp_output, s.ffn_hc.residual,
-                    s.ffn_hc.post, s.ffn_hc.comb, s.residual, session=session, name=name + ".post")
             else:
                 self.router_projection = UnquantizedProjection(s.ffn_hc.normalized, weights.experts.router, s.router_logits,
                     session=session, name=name + ".router")
@@ -1541,28 +1515,6 @@ class PreparedLayer:
                 self.experts = PreparedRoutedExperts(s.ffn_hc.normalized, weights.experts.experts, s.router.ids,
                     s.router.weights, s.routed, session=session, name=name + ".experts", workspace=workspace,
                     router_plan=self.router.plan)
-                if self.split_mhc:
-                    ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
-                    self.ffn_hc = SplitLaggedMHC(
-                        (s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
-                        ffn_weights,
-                        session=session, workspace=workspace,
-                        experts=None if use_ffn_fused_mhc else self.experts,
-                        compile_post_y=not use_ffn_fused_mhc,
-                        **options)
-                    if use_ffn_fused_mhc:
-                        self.ffn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
-                            (s.attention.output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
-                            ffn_weights,
-                            runtime=runtime, session=session, norm_eps=text["rms_norm_eps"],
-                            has_addend=False, release_dependents=True, experts=self.experts,
-                        )
-                        self.attention_reduce = self.ffn_fused_mhc
-                        self.fused_mhc_runtime = runtime
-                else:
-                    self.ffn_hc = PreparedMHC((s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
-                        _mhc_weights(weights, "ffn", "ffn_norm"), s.ffn_hc, session=session, name=name + ".ffn_hc", workspace=workspace,
-                        pre_mix=s.attn_mix, pre_out=s.pre_mix, **options)
                 self.shared = PreparedMLP(s.ffn_hc.normalized, weights.experts.shared, s.shared.gate_up,
                     s.shared.intermediate, s.shared.output, session=session, name=name + ".shared", workspace=workspace,
                     swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto")
@@ -1573,10 +1525,35 @@ class PreparedLayer:
                         parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
                         session=session, workspace=workspace,
                         defer_launch=(rows <= 4) or (rows > 64))
-                self.mlp_reduce = PreparedAllReduce(s.mlp_partial, s.mlp_output, runtime=runtime,
-                    coordinator=coordinator, session=session, name=name + ".mlp_reduce", has_addend=True)
-                self.post = None if defer_post else PreparedMHCPost(s.mlp_output, s.ffn_hc.residual,
-                    s.ffn_hc.post, s.ffn_hc.comb, s.residual, session=session, name=name + ".post")
+            if self.split_mhc:
+                ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
+                ffn_experts = None if use_persistent_moe else self.experts
+                self.ffn_hc = SplitLaggedMHC(
+                    (s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
+                    ffn_weights,
+                    session=session, workspace=workspace,
+                    experts=None if use_ffn_fused_mhc else ffn_experts,
+                    compile_post_y=not use_ffn_fused_mhc,
+                    **options)
+                if use_ffn_fused_mhc:
+                    self.ffn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
+                        (s.attention.output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
+                        ffn_weights,
+                        runtime=runtime, session=session, norm_eps=text["rms_norm_eps"],
+                        has_addend=False, release_dependents=True, experts=ffn_experts,
+                    )
+                    self.attention_reduce = self.ffn_fused_mhc
+                    if not use_persistent_moe:
+                        # Keep fused_mhc_runtime=None for persistent MoE so link_fused_mhc_layers never sets defer_mlp_reduce.
+                        self.fused_mhc_runtime = runtime
+            else:
+                self.ffn_hc = PreparedMHC((s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
+                    _mhc_weights(weights, "ffn", "ffn_norm"), s.ffn_hc, session=session, name=name + ".ffn_hc", workspace=workspace,
+                    pre_mix=s.attn_mix, pre_out=s.pre_mix, **options)
+            self.mlp_reduce = PreparedAllReduce(s.mlp_partial, s.mlp_output, runtime=runtime,
+                coordinator=coordinator, session=session, name=name + ".mlp_reduce", has_addend=not use_persistent_moe)
+            self.post = None if defer_post else PreparedMHCPost(s.mlp_output, s.ffn_hc.residual,
+                s.ffn_hc.post, s.ffn_hc.comb, s.residual, session=session, name=name + ".post")
 
         if self.attention_hc is not None:
             self.attention_hc.functional()
@@ -3129,6 +3106,7 @@ class PreparedDecoder:
                 else None
             )
         )
+        self.persistent_workspace = persistent_workspace
         self.engram_overlaps = {}
         self.ffn_engram_overlaps = {}
         self.engram_consumers = {}
