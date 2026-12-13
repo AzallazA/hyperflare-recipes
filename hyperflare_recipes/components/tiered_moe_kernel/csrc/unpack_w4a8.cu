@@ -22,7 +22,8 @@ __global__ void unpack_w4a8_from_atoms_kernel(
     int32_t i_atom,
     int32_t n64_repack,
     int64_t b_w1,
-    int64_t b_w2
+    int64_t b_w2,
+    int32_t canonical_presplit
 ) {
     if (count <= 0) return;
     const int tiles_per_exp = max(1, (static_cast<int>(gridDim.x) + count - 1) / count);
@@ -38,7 +39,7 @@ __global__ void unpack_w4a8_from_atoms_kernel(
             dst_w2 + static_cast<int64_t>(e) * b_w2,
             start, stride,
             atoms_per_expert, atom_bytes, hidden_size, i_atom, n64_repack,
-            b_w1, b_w2);
+            b_w1, b_w2, canonical_presplit);
     }
 }
 
@@ -54,7 +55,8 @@ __global__ void repack_w4a8_chunk_to_scratch_kernel(
     int32_t group_rows,
     int32_t k_dim,
     int32_t n64_repack,
-    int64_t expert_bytes
+    int64_t expert_bytes,
+    int32_t canonical_presplit
 ) {
     if (count <= 0) return;
     if (repack_needed != nullptr && *repack_needed == 0) return;
@@ -72,7 +74,7 @@ __global__ void repack_w4a8_chunk_to_scratch_kernel(
             scratch_raw + static_cast<int64_t>(e) * expert_bytes);
         repack_logical_matrix_w4a8_range(
             src_words, dst_words, start, stride,
-            rows, group_rows, k_dim, n64_repack, word_count);
+            rows, group_rows, k_dim, n64_repack, word_count, canonical_presplit);
     }
 }
 
@@ -136,7 +138,8 @@ void tiered_moe_unpack_w4a8_from_atoms(
     int64_t atom_bytes,
     int hidden_size,
     int i_atom,
-    int n64_repack
+    int n64_repack,
+    int canonical_presplit
 ) {
     TORCH_CHECK(raw_slabs.is_cuda() && dst_w1.is_cuda() && dst_w2.is_cuda(), "tensors must be on CUDA");
     TORCH_CHECK(raw_slabs.is_contiguous() && dst_w1.is_contiguous() && dst_w2.is_contiguous(), "tensors must be contiguous");
@@ -163,7 +166,7 @@ void tiered_moe_unpack_w4a8_from_atoms(
         reinterpret_cast<uint8_t*>(dst_w2.data_ptr()),
         count, slab_bytes,
         atoms_per_expert, static_cast<uint32_t>(atom_bytes),
-        hidden_size, i_atom, n64_repack, b_w1, b_w2);
+        hidden_size, i_atom, n64_repack, b_w1, b_w2, canonical_presplit);
 }
 
 void tiered_moe_repack_w4a8_resident(
@@ -174,7 +177,8 @@ void tiered_moe_repack_w4a8_resident(
     int hidden_size,
     int intermediate_size,
     int n64_repack,
-    c10::optional<torch::Tensor> repack_needed
+    c10::optional<torch::Tensor> repack_needed,
+    int canonical_presplit
 ) {
     TORCH_CHECK(
         w13_rp.is_cuda() && w2_rp.is_cuda() && scratch_w13.is_cuda() && scratch_w2.is_cuda(),
@@ -222,7 +226,8 @@ void tiered_moe_repack_w4a8_resident(
         uint8_t* dst_chunk = w1_base + static_cast<int64_t>(e0) * b_w1;
         repack_w4a8_chunk_to_scratch_kernel<<<752, 256, 0, stream>>>(
             dst_chunk, s1_base, flag_ptr, cnt,
-            2 * intermediate_size, intermediate_size, hidden_size, n64_repack, b_w1);
+            2 * intermediate_size, intermediate_size, hidden_size, n64_repack, b_w1,
+            canonical_presplit);
         copy_w4a8_chunk_back_kernel<<<752, 256, 0, stream>>>(
             dst_chunk, s1_base, flag_ptr, static_cast<int64_t>(cnt) * b_w1);
     }
@@ -231,7 +236,8 @@ void tiered_moe_repack_w4a8_resident(
         uint8_t* dst_chunk = w2_base + static_cast<int64_t>(e0) * b_w2;
         repack_w4a8_chunk_to_scratch_kernel<<<752, 256, 0, stream>>>(
             dst_chunk, s2_base, flag_ptr, cnt,
-            hidden_size, hidden_size, intermediate_size, n64_repack, b_w2);
+            hidden_size, hidden_size, intermediate_size, n64_repack, b_w2,
+            canonical_presplit);
         copy_w4a8_chunk_back_kernel<<<752, 256, 0, stream>>>(
             dst_chunk, s2_base, flag_ptr, static_cast<int64_t>(cnt) * b_w2);
     }

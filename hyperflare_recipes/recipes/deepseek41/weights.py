@@ -316,10 +316,15 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     logical_loader=lambda: self.load_logical_experts(expert_prefixes, interval),
                 )
         else:
+            # Single-slab (non-canonical) shared extents pack uncompressed 4-tensor slabs
+            # and therefore bypass CSF scale compression; canonical LCM resident sharing
+            # (lcm_shards > 1) packs 2-tensor FP4 atoms and keeps per-TP CSF scales.
+            is_canonical_lcm = self.lcm_shards is not None and self.lcm_shards > 1
+            bypass_scale_compression = not draft and self.share_expert_slabs and not is_canonical_lcm
             experts = self.load_experts(
                 [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
                 interval,
-                scale_compression=None if (not draft and self.share_expert_slabs) else ...,
+                scale_compression=None if bypass_scale_compression else ...,
                 layer=layer,
                 draft=draft,
             )

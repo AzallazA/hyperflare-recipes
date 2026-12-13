@@ -522,10 +522,11 @@ def test_cuda_unpack_w4a8_kernels_bit_exact_vs_b12x(
     raw_slabs_gpu = raw_slabs.to(device)
 
     # 1. Direct tiered_moe_unpack_w4a8_from_atoms matches b12x bit-for-bit.
+    expect_presplit = int(getattr(layout, "weight_pack", "standard") == "canonical_presplit")
     out_w1 = torch.empty((E, b_w1), dtype=torch.uint8, device=device)
     out_w2 = torch.empty((E, b_w2), dtype=torch.uint8, device=device)
     mod.tiered_moe_unpack_w4a8_from_atoms(
-        raw_slabs_gpu, out_w1, out_w2, slab_bytes, C, atom_bytes, H, layout.i_atom, int(expect_n64),
+        raw_slabs_gpu, out_w1, out_w2, slab_bytes, C, atom_bytes, H, layout.i_atom, int(expect_n64), expect_presplit,
     )
     torch.cuda.synchronize(device)
     assert torch.equal(out_w1, ref_w1)
@@ -556,7 +557,7 @@ def test_cuda_unpack_w4a8_kernels_bit_exact_vs_b12x(
             *staging, *layer_scales,
             0, E, slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
             state[22], state[23], state[24], state[25], state[27], active[5],
-            C, atom_bytes, sfb_bytes, H, layout.i_atom, int(expect_n64),
+            C, atom_bytes, sfb_bytes, H, layout.i_atom, int(expect_n64), expect_presplit,
         )
         torch.cuda.synchronize(device)
 
@@ -582,7 +583,7 @@ def test_cuda_unpack_w4a8_kernels_bit_exact_vs_b12x(
             *staging, *layer_scales,
             0, E, slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
             state[22], state[23], state[24], state[25], state[27], active[5],
-            C, atom_bytes, sfb_bytes, H, layout.i_atom, int(expect_n64),
+            C, atom_bytes, sfb_bytes, H, layout.i_atom, int(expect_n64), expect_presplit,
         )
         torch.cuda.synchronize(device)
         assert torch.equal(staging[0], ref_w1)
@@ -609,6 +610,7 @@ def test_cuda_unpack_w4a8_kernels_bit_exact_vs_b12x(
                     state[22], state[23], state[24], state[25], state[26], state[27],
                     device_pool, staging[0], staging[1],
                     C, atom_bytes, sfb_bytes, b_w1, b_w2, H, layout.i_atom, int(expect_n64),
+                    None, expect_presplit,
                 )
             compute_stream.synchronize()
             assert int(status_out.item()) == 0
@@ -632,7 +634,7 @@ def test_cuda_unpack_w4a8_kernels_bit_exact_vs_b12x(
 
     # Flag == 0 must leave tensors 100% untouched.
     mod.tiered_moe_repack_w4a8_resident(
-        w1_work, w2_work, scratch, scratch, H, intermediate_size, int(expect_n64), flag_needed,
+        w1_work, w2_work, scratch, scratch, H, intermediate_size, int(expect_n64), flag_needed, expect_presplit,
     )
     torch.cuda.synchronize(device)
     assert torch.equal(w1_work, w13_logical.reshape(E, b_w1))
@@ -641,7 +643,7 @@ def test_cuda_unpack_w4a8_kernels_bit_exact_vs_b12x(
     # Flag == 1 repacks bit-for-bit to match b12x, then finish_w4a8_repack clears flag_needed -> 0.
     flag_needed.fill_(1)
     mod.tiered_moe_repack_w4a8_resident(
-        w1_work, w2_work, scratch, scratch, H, intermediate_size, int(expect_n64), flag_needed,
+        w1_work, w2_work, scratch, scratch, H, intermediate_size, int(expect_n64), flag_needed, expect_presplit,
     )
     mod.tiered_moe_finish_w4a8_repack(flag_needed, flag_ready, flag_status)
     torch.cuda.synchronize(device)
@@ -653,7 +655,7 @@ def test_cuda_unpack_w4a8_kernels_bit_exact_vs_b12x(
 
     # Second replay with flag_needed == 0 must be strictly idempotent.
     mod.tiered_moe_repack_w4a8_resident(
-        w1_work, w2_work, scratch, scratch, H, intermediate_size, int(expect_n64), flag_needed,
+        w1_work, w2_work, scratch, scratch, H, intermediate_size, int(expect_n64), flag_needed, expect_presplit,
     )
     torch.cuda.synchronize(device)
     assert torch.equal(w1_work, ref_w1)
@@ -670,7 +672,7 @@ def test_cuda_unpack_w4a8_kernels_bit_exact_vs_b12x(
         w2_unaligned.copy_(w2_logical.reshape(E, b_w2))
         flag_needed.fill_(1)
         mod.tiered_moe_repack_w4a8_resident(
-            w1_unaligned, w2_unaligned, scratch, scratch, H, intermediate_size, int(expect_n64), flag_needed,
+            w1_unaligned, w2_unaligned, scratch, scratch, H, intermediate_size, int(expect_n64), flag_needed, expect_presplit,
         )
         torch.cuda.synchronize(device)
         assert torch.equal(w1_unaligned, ref_w1)
