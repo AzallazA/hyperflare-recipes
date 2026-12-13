@@ -27,15 +27,18 @@ class PreparedWindowIndices:
     """
 
     def __init__(self, metadata, *, mode, tokens, page_size, width, visible=None,
-                 replay_start=None, buffers=None):
+                 replay_start=None, buffers=None, compact_slots=False):
         if mode not in ("decode", "verify", "prefill", "draft"):
             raise ValueError("window indices require a supported attention mode")
         if tokens != metadata.positions.numel() or page_size < 128 or width < 128:
             raise ValueError("window indices must match the packed rows and cache extent")
         if mode == "decode" and page_size != 128:
             raise ValueError("decode window indices require 128-token cache pages")
+        if compact_slots and (mode not in ("verify", "draft") or page_size <= 128):
+            raise ValueError("compact SWA write slots require verify/draft mode with page_size > 128")
         self.metadata, self.mode, self.visible = metadata, mode, visible
         self.replay_start, self.window_page_size = replay_start, page_size
+        self.compact_slots = bool(compact_slots)
         self.width = width
         self.offsets = torch.arange(width, device=metadata.positions.device)
         if buffers is None:
@@ -74,7 +77,11 @@ class PreparedWindowIndices:
             indices = rows[:, None] * 128 + positions % 128
         else:
             base = m.requests * self.window_page_size
-            slots = base + 128 + position - starts
+            if self.compact_slots:
+                staging_tokens = self.window_page_size - 128
+                slots = m.requests * staging_tokens + (position - starts)
+            else:
+                slots = base + 128 + position - starts
             indices = torch.where(
                 positions < starts[:, None], positions % 128, 128 + positions - starts[:, None])
             indices = indices + base[:, None]

@@ -14,6 +14,7 @@ import torch
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.mhc import MHCWeights
+from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
@@ -190,6 +191,18 @@ def _allreduce_cluster_size_for_tokens(tokens: int) -> int:
     return _cluster_size_for_tokens(tokens)
 
 
+def supports_readonly_fn_fused_m18() -> bool:
+    """Return True when the active b12x build exposes single-kernel ``ReadOnlyFnFusedM18``."""
+    try:
+        from b12x.norm import mhc as _split_lagged
+    except ImportError:
+        return False
+    return bool(
+        getattr(_split_lagged, "MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18", False)
+        or callable(getattr(_split_lagged, "readonly_fn_fused_m18_grid_ctas", None))
+    )
+
+
 def _fn_sinkhorn_bucket(tokens: int) -> int | None:
     from b12x.norm import mhc as _split_lagged
 
@@ -199,6 +212,15 @@ def _fn_sinkhorn_bucket(tokens: int) -> int | None:
     return 8 if int(tokens) <= 8 else limit
 
 
+def _compile_readonly_fn_supports_wait_pdl(fn=None) -> bool:
+    if fn is None:
+        from b12x.norm.mhc import compile_readonly_fn_sinkhorn as fn
+    try:
+        return "wait_pdl" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _compile_fn_sinkhorn(
     ordinal: int,
     hidden: int,
@@ -206,17 +228,22 @@ def _compile_fn_sinkhorn(
     hc_eps: float,
     sinkhorn_iters: int,
     tokens: int,
+    *,
+    wait_pdl: bool = True,
 ):
     from b12x.norm.mhc import compile_readonly_fn_sinkhorn
 
     bucket = _fn_sinkhorn_bucket(tokens)
+    extra: dict[str, object] = {}
+    if not wait_pdl and _compile_readonly_fn_supports_wait_pdl(compile_readonly_fn_sinkhorn):
+        extra["wait_pdl"] = False
     if bucket is None:
         return compile_readonly_fn_sinkhorn(
-            ordinal, hidden, rms_eps, hc_eps, sinkhorn_iters
+            ordinal, hidden, rms_eps, hc_eps, sinkhorn_iters, **extra
         ), None
     return (
         compile_readonly_fn_sinkhorn(
-            ordinal, hidden, rms_eps, hc_eps, sinkhorn_iters, max_tokens=bucket
+            ordinal, hidden, rms_eps, hc_eps, sinkhorn_iters, max_tokens=bucket, **extra
         ),
         bucket,
     )
@@ -329,8 +356,77 @@ def _fake_mhc_cluster_post_y_norm_mxfp8(
 
 
 @torch.library.custom_op(
+    "flare::mhc_cluster_post_y_norm_mxfp8_dense",
+    mutates_args=("out", "y", "a_values", "a_scales", "a_scales_mma"),
+)
+def _mhc_cluster_post_y_norm_mxfp8_dense(
+    x: torch.Tensor | None,
+    residual: torch.Tensor,
+    prev_post: torch.Tensor | None,
+    prev_comb: torch.Tensor | None,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    out: torch.Tensor,
+    y: torch.Tensor,
+    a_values: torch.Tensor,
+    a_scales: torch.Tensor,
+    a_scales_mma: torch.Tensor,
+    pre_only: bool,
+    norm_eps: float,
+    min_amax: float,
+) -> None:
+    from b12x.norm.mhc import compile_cluster_post_y_norm
+
+    runner = compile_cluster_post_y_norm(
+        int(residual.device.index or 0),
+        int(residual.shape[-1]),
+        pre_only,
+        norm_eps,
+        norm_weight.dtype,
+        cluster_size=_cluster_size_for_tokens(int(residual.shape[0])),
+        emit_mxfp8=True,
+        emit_mxfp8_dense=True,
+        min_amax=min_amax,
+    )
+    runner(
+        x,
+        residual,
+        prev_post,
+        prev_comb,
+        pre_mix,
+        norm_weight,
+        out,
+        y,
+        a_values=a_values,
+        a_scales=a_scales,
+        a_scales_mma=a_scales_mma,
+        stream=torch.cuda.current_stream(residual.device),
+    )
+
+
+@_mhc_cluster_post_y_norm_mxfp8_dense.register_fake
+def _fake_mhc_cluster_post_y_norm_mxfp8_dense(
+    x,
+    residual,
+    prev_post,
+    prev_comb,
+    pre_mix,
+    norm_weight,
+    out,
+    y,
+    a_values,
+    a_scales,
+    a_scales_mma,
+    pre_only,
+    norm_eps,
+    min_amax,
+):
+    pass
+
+
+@torch.library.custom_op(
     "flare::start_mhc_fn_sinkhorn",
-    mutates_args=("partials", "pre_out", "post_out", "comb_out"),
+    mutates_args=("partials", "pre_out", "post_out", "comb_out", "arrive_counter"),
 )
 def _start_mhc_fn_sinkhorn(
     residual_out: torch.Tensor,
@@ -347,6 +443,8 @@ def _start_mhc_fn_sinkhorn(
     hc_eps: float,
     sinkhorn_iters: int,
     stream: int,
+    arrive_counter: torch.Tensor | None = None,
+    wait_pdl: bool = True,
 ) -> None:
     main = torch.cuda.current_stream(residual_out.device)
     auxiliary = torch.cuda.ExternalStream(stream, device=residual_out.device)
@@ -358,7 +456,16 @@ def _start_mhc_fn_sinkhorn(
         hc_eps,
         sinkhorn_iters,
         int(residual_out.shape[0]),
+        wait_pdl=wait_pdl,
     )
+    run_kw: dict[str, object] = {"stream": auxiliary}
+    if arrive_counter is not None:
+        try:
+            params = inspect.signature(runner).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "arrive_counter" in params:
+            run_kw["arrive_counter"] = arrive_counter
     with torch.cuda.stream(auxiliary):
         runner(
             residual_out,
@@ -369,7 +476,7 @@ def _start_mhc_fn_sinkhorn(
             pre_out,
             post_out,
             comb_out,
-            stream=auxiliary,
+            **run_kw,
         )
 
 
@@ -389,6 +496,8 @@ def _fake_start_mhc_fn_sinkhorn(
     hc_eps,
     sinkhorn_iters,
     stream,
+    arrive_counter=None,
+    wait_pdl=True,
 ):
     pass
 
@@ -497,6 +606,11 @@ class SplitLaggedMHC:
     sublayer's tensor-parallel AllReduce.
     """
 
+    dense_projection = None
+    emit_mxfp8_dense = False
+    mxfp8_min_amax = 0.0
+    dense_encoded_layout = None
+
     def __init__(
         self,
         inputs,
@@ -558,12 +672,32 @@ class SplitLaggedMHC:
         self.hc_eps = float(hc_eps)
         self.sinkhorn_iters = int(sinkhorn_iters)
         self.norm_eps = float(norm_eps)
+        from hyperflare_recipes.components.side_streams import side_stream
+
         self.partials_shape = split_lagged_partials_shape(self.tokens, self.hidden)
-        self.stream = workspace.auxiliary_stream
-        self.stream_handle = self.stream.cuda_stream
+        self.stream = (
+            side_stream(self.device, "mhc")
+            if self.device.type == "cuda"
+            else workspace.auxiliary_stream
+        )
+        self.stream_handle = int(self.stream.cuda_stream)
         self.experts = experts
+        self.dense_projection = None
         self.emit_mxfp8 = bool(emit_mxfp8)
+        self.emit_mxfp8_dense = False
+        self.mxfp8_min_amax = 0.0
+        self.dense_encoded_layout = None
         self.compile_post_y = bool(compile_post_y)
+        from b12x.norm import mhc as _split_lagged_mod
+
+        fused_m18_max = int(getattr(_split_lagged_mod, "SPLIT_LAGGED_FUSED_MAX_TOKENS", 8))
+        self._fused_m18_max_tokens = fused_m18_max
+        if self.tokens <= fused_m18_max and supports_readonly_fn_fused_m18():
+            counter = persistent_copy(torch.zeros((1,), dtype=torch.int32, device=self.device))
+            record_numeric_tensor(counter)
+            self.arrive_counter: torch.Tensor | None = counter
+        else:
+            self.arrive_counter = None
         register_finalizer(session, self._finalize)
 
     def functional(self):
@@ -582,9 +716,27 @@ class SplitLaggedMHC:
                 or supports_prequant_mxfp8(self.experts.plan, self.tokens)
             )
         self.experts = None
+        if (
+            self.dense_projection is not None
+            and getattr(self.dense_projection, "quantizer_plan", None) is not None
+            and getattr(self.dense_projection, "encoded_layout", None) is not None
+        ):
+            self.emit_mxfp8_dense = True
+            self.emit_mxfp8 = False
+            self.mxfp8_min_amax = float(
+                getattr(self.dense_projection, "mxfp8_min_amax", None) or 0.0
+            )
+            self.dense_encoded_layout = self.dense_projection.encoded_layout
+        self.dense_projection = None
         ordinal = int(self.device.index or 0)
         if self.compile_post_y:
             cluster_size = _cluster_size_for_tokens(self.tokens)
+            emit_any_mxfp8 = self.emit_mxfp8 or self.emit_mxfp8_dense
+            dense_kw = (
+                {"emit_mxfp8_dense": True, "min_amax": self.mxfp8_min_amax}
+                if self.emit_mxfp8_dense
+                else {}
+            )
             post_y = compile_cluster_post_y_norm(
                 ordinal,
                 self.hidden,
@@ -592,7 +744,8 @@ class SplitLaggedMHC:
                 self.norm_eps,
                 self.weights.norm.dtype,
                 cluster_size=cluster_size,
-                emit_mxfp8=self.emit_mxfp8,
+                emit_mxfp8=emit_any_mxfp8,
+                **dense_kw,
             )
             load_programs(post_y)
             _SPLIT_MHC_RUNNERS[
@@ -604,7 +757,9 @@ class SplitLaggedMHC:
                     self.norm_eps,
                     self.weights.norm.dtype,
                     cluster_size,
-                    self.emit_mxfp8,
+                    emit_any_mxfp8,
+                    self.emit_mxfp8_dense,
+                    self.mxfp8_min_amax,
                 )
             ] = post_y
         fn_sink, bucket = _compile_fn_sinkhorn(
@@ -627,8 +782,31 @@ class SplitLaggedMHC:
                 bucket,
             )
         ] = fn_sink
+        if _compile_readonly_fn_supports_wait_pdl():
+            fn_sink_nopdl, bucket_nopdl = _compile_fn_sinkhorn(
+                ordinal,
+                self.hidden,
+                self.rms_eps,
+                self.hc_eps,
+                self.sinkhorn_iters,
+                self.tokens,
+                wait_pdl=False,
+            )
+            load_programs(fn_sink_nopdl)
+            _SPLIT_MHC_RUNNERS[
+                (
+                    "fn_sink",
+                    ordinal,
+                    self.hidden,
+                    self.rms_eps,
+                    self.hc_eps,
+                    self.sinkhorn_iters,
+                    bucket_nopdl,
+                    False,
+                )
+            ] = fn_sink_nopdl
 
-    def post_y_norm(self, *inputs, pre_mix: torch.Tensor):
+    def post_y_norm(self, *inputs, pre_mix: torch.Tensor, mma_pads=None):
         if self.pre_only:
             (residual,) = inputs
             x = prev_post = prev_comb = None
@@ -638,6 +816,29 @@ class SplitLaggedMHC:
         device = residual.device
         out = torch.empty((tokens, 4, hidden), dtype=residual.dtype, device=device)
         y = torch.empty((tokens, hidden), dtype=residual.dtype, device=device)
+        if self.emit_mxfp8_dense:
+            from hyperflare_recipes.components.mla_norm_quant import dense_bases_with_pads
+
+            a_values, a_scales, a_scales_mma = dense_bases_with_pads(
+                self.dense_encoded_layout, device, mma_pads
+            )
+            _mhc_cluster_post_y_norm_mxfp8_dense(
+                x,
+                residual,
+                prev_post,
+                prev_comb,
+                pre_mix,
+                self.weights.norm,
+                out,
+                y,
+                a_values,
+                a_scales,
+                a_scales_mma,
+                self.pre_only,
+                self.norm_eps,
+                self.mxfp8_min_amax,
+            )
+            return out, y, (a_values, a_scales, a_scales_mma), None
         if self.emit_mxfp8:
             a_values = torch.empty((tokens, hidden), dtype=torch.uint8, device=device)
             a_scales = torch.empty(
@@ -679,6 +880,7 @@ class SplitLaggedMHC:
         trigger2: torch.Tensor | None = None,
         *,
         anchors=(),
+        wait_pdl: bool = True,
     ) -> PendingMHCSinkhorn:
         tokens = residual_out.shape[0]
         device = residual_out.device
@@ -686,22 +888,46 @@ class SplitLaggedMHC:
         pre_out = torch.empty((tokens, 4), dtype=torch.float32, device=device)
         post_out = torch.empty((tokens, 4), dtype=torch.float32, device=device)
         comb_out = torch.empty((tokens, 4, 4), dtype=torch.float32, device=device)
-        _start_mhc_fn_sinkhorn(
-            residual_out,
-            trigger,
-            trigger2,
-            self.weights.fn,
-            self.weights.scale,
-            self.weights.base,
-            partials,
-            pre_out,
-            post_out,
-            comb_out,
-            self.rms_eps,
-            self.hc_eps,
-            self.sinkhorn_iters,
-            self.stream_handle,
-        )
+        arrive_counter = getattr(self, "arrive_counter", None)
+        if arrive_counter is not None and tokens > getattr(self, "_fused_m18_max_tokens", 8):
+            arrive_counter = None
+        if wait_pdl:
+            _start_mhc_fn_sinkhorn(
+                residual_out,
+                trigger,
+                trigger2,
+                self.weights.fn,
+                self.weights.scale,
+                self.weights.base,
+                partials,
+                pre_out,
+                post_out,
+                comb_out,
+                self.rms_eps,
+                self.hc_eps,
+                self.sinkhorn_iters,
+                self.stream_handle,
+                arrive_counter,
+            )
+        else:
+            _start_mhc_fn_sinkhorn(
+                residual_out,
+                trigger,
+                trigger2,
+                self.weights.fn,
+                self.weights.scale,
+                self.weights.base,
+                partials,
+                pre_out,
+                post_out,
+                comb_out,
+                self.rms_eps,
+                self.hc_eps,
+                self.sinkhorn_iters,
+                self.stream_handle,
+                arrive_counter,
+                False,
+            )
         order_barrier(trigger, [pre_out])
         if trigger2 is not None:
             order_barrier(trigger2, [pre_out])
@@ -795,6 +1021,7 @@ class PreparedFusedMhcAllReducePostYNorm:
         has_addend: bool = False,
         emit_mxfp8: bool = False,
         release_dependents: bool = True,
+        early_release_dependents: bool = False,
         experts=None,
     ):
         if len(inputs) != 4:
@@ -851,6 +1078,7 @@ class PreparedFusedMhcAllReducePostYNorm:
         self.emit_mxfp8 = bool(emit_mxfp8)
         self.release_dependents = bool(release_dependents)
         self.experts = experts
+        self.dense_projection = None
         self._runners: dict[tuple[bool, int], object] = {}
         self.handle = next(_FUSED_MHC_AR_HANDLES)
         _FUSED_MHC_AR_OWNERS[self.handle] = self
@@ -914,6 +1142,13 @@ class PreparedFusedMhcAllReducePostYNorm:
                 or supports_prequant_mxfp8(self.experts.plan, self.tokens)
             )
         self.experts = None
+        if (
+            not self.emit_mxfp8
+            and self.dense_projection is not None
+            and getattr(self.dense_projection, "encoded_layout", None) is not None
+        ):
+            self.emit_mxfp8 = True
+        self.dense_projection = None
         ordinal = int(self.device.index or 0)
         cluster_size = _allreduce_cluster_size_for_tokens(self.tokens)
         transport = self._transport()
@@ -1215,14 +1450,22 @@ class PreparedFusedMhcAllReducePostYNorm:
 def link_fused_mhc_layers(layers) -> None:
     """Defer FFN AllReduce into the following layer's fused AllReduce+mHC when both fit."""
     for prev_layer, next_layer in zip(layers, layers[1:]):
+        prev_mega = (
+            getattr(prev_layer, "cute_megakernel", None) is not None
+            and not getattr(prev_layer, "cute_megakernel_full_layer", False)
+        ) or getattr(prev_layer, "ffn_megakernel", None) is not None
+        next_attn = getattr(next_layer, "attn_fused_mhc", None)
         if (
             getattr(prev_layer, "split_mhc", False)
             and prev_layer.post is None
+            and not getattr(prev_layer, "cute_megakernel_full_layer", False)
             and getattr(next_layer, "split_mhc", False)
             and next_layer.carry
             and next_layer.engram is None
-            and getattr(next_layer, "attn_fused_mhc", None) is not None
-            and getattr(prev_layer, "fused_mhc_runtime", None)
-            is next_layer.attn_fused_mhc.runtime
+            and next_attn is not None
+            and getattr(prev_layer, "fused_mhc_runtime", None) is next_attn.runtime
+            and (prev_mega == (not getattr(next_attn, "has_addend", True)))
         ):
             prev_layer.defer_mlp_reduce = True
+            if prev_mega:
+                next_layer.attn_fused_mhc_deferred_mega = True

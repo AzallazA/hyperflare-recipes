@@ -10,7 +10,9 @@ from b12x.norm import hyperconnection
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components.dense_epilogues import (
+    PreparedFusedMXFP8SwiGLUUpQuant,
     PreparedFusedSwiGLUDown,
+    supports_fused_mxfp8_swiglu_up_down,
     supports_fused_swiglu_down,
 )
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
@@ -49,7 +51,8 @@ class PreparedMLP:
     def __init__(self, source, weights: MLPWeights, gate_up, intermediate, output, *,
                  session, name, workspace, swiglu_limit=float("inf"), round_silu=True,
                  activation_mode="auto", gate_up_bias=None, down_bias=None, clamp_after_silu=False,
-                 swiglu_alpha=1., swiglu_beta=0., encoded=None):
+                 swiglu_alpha=1., swiglu_beta=0., encoded=None, strided_a: bool = False,
+                 fused_swiglu_up_quant: bool = False, shdn_dp_tactics: bool = False):
         self.gate_up, self.intermediate, self.output = gate_up, intermediate, output
         self.swiglu_limit, self.round_silu = swiglu_limit, round_silu
         if source.ndim != 2 or intermediate.ndim != 2:
@@ -62,7 +65,7 @@ class PreparedMLP:
                     or tensor.device != source.device or not tensor.is_contiguous()):
                 raise ValueError("MLP buffers require contiguous BF16 storage with matching geometry and device")
 
-        def projection(input, weight, out, suffix, bias, *, preencoded=None):
+        def projection(input, weight, out, suffix, bias, *, preencoded=None, allow_strided_a=False):
             from hyperflare_recipes.components.block_fp8 import BlockFP8Projection, BlockFP8Weight
 
             if isinstance(weight, BlockFP8Weight):
@@ -75,36 +78,66 @@ class PreparedMLP:
                 return UnquantizedProjection(input, weight, out, session=session, name=f"{name}.{suffix}", bias=bias)
             return QuantizedProjection(input, weight, out, session=session,
                                        name=f"{name}.{suffix}", workspace=workspace,
-                                       activation_mode=activation_mode, bias=bias, encoded=preencoded)
+                                       activation_mode=activation_mode, bias=bias, encoded=preencoded,
+                                       **({"strided_a": True} if allow_strided_a else {}))
 
-        self.up_projection = projection(source, weights.gate_up, gate_up, "gate_up", gate_up_bias, preencoded=encoded)
-        if supports_fused_swiglu_down(
-            intermediate, weights.down, output,
-            activation_mode=activation_mode, down_bias=down_bias, session=session,
+        if supports_fused_mxfp8_swiglu_up_down(
+            source, weights.gate_up, weights.down, intermediate, output,
+            activation_mode=activation_mode, gate_up_bias=gate_up_bias,
+            down_bias=down_bias, session=session, enabled=fused_swiglu_up_quant,
         ):
-            self.fused_swiglu_down = PreparedFusedSwiGLUDown(
-                gate_up, weights.down, output, session=session, name=f"{name}.down",
+            self.fused_swiglu_up_quant = PreparedFusedMXFP8SwiGLUUpQuant(
+                source, weights.gate_up, gate_up, width,
+                session=session, name=f"{name}.gate_up",
                 workspace=workspace,
                 limit=swiglu_limit, round_silu=round_silu,
                 clamp_after_silu=clamp_after_silu,
                 swiglu_alpha=swiglu_alpha, swiglu_beta=swiglu_beta,
+                encoded=encoded, strided_a=strided_a,
             )
-            self.down_projection = self.fused_swiglu_down
+            self.up_projection = self.fused_swiglu_up_quant
+            self.fused_swiglu_down = None
+            self.down_projection = QuantizedProjection(
+                intermediate, weights.down, output,
+                session=session, name=f"{name}.down",
+                workspace=workspace, activation_mode="quantized",
+                bias=down_bias, encoded=self.fused_swiglu_up_quant.output_encoded,
+            )
             self.activation_plan = None
         else:
-            self.fused_swiglu_down = None
-            self.down_projection = projection(intermediate, weights.down, output, "down", down_bias)
-            self.activation_plan = hyperconnection.plan(
-                hyperconnection.Caps(device=source.device, max_tokens=tokens, hidden_size=width),
-                invocation={"operation": "swiglu", "limit": swiglu_limit, "round_silu": round_silu,
-                            "clamp_after_silu": clamp_after_silu,
-                            "swiglu_alpha": swiglu_alpha, "swiglu_beta": swiglu_beta},
+            self.fused_swiglu_up_quant = None
+            self.up_projection = projection(
+                source, weights.gate_up, gate_up, "gate_up", gate_up_bias,
+                preencoded=encoded, allow_strided_a=strided_a,
             )
-            declare(session, (self.activation_plan.request(
-                name=f"{name}.swiglu", prepare_call=lambda state: PreparedCall(
-                    run=lambda: state.launch(gate_up, gate_up, intermediate),
-                ),
-            ),))
+            if supports_fused_swiglu_down(
+                intermediate, weights.down, output,
+                activation_mode=activation_mode, down_bias=down_bias, session=session,
+            ):
+                self.fused_swiglu_down = PreparedFusedSwiGLUDown(
+                    gate_up, weights.down, output, session=session, name=f"{name}.down",
+                    workspace=workspace,
+                    limit=swiglu_limit, round_silu=round_silu,
+                    clamp_after_silu=clamp_after_silu,
+                    swiglu_alpha=swiglu_alpha, swiglu_beta=swiglu_beta,
+                    shdn_dp_tactics=shdn_dp_tactics,
+                )
+                self.down_projection = self.fused_swiglu_down
+                self.activation_plan = None
+            else:
+                self.fused_swiglu_down = None
+                self.down_projection = projection(intermediate, weights.down, output, "down", down_bias)
+                self.activation_plan = hyperconnection.plan(
+                    hyperconnection.Caps(device=source.device, max_tokens=tokens, hidden_size=width),
+                    invocation={"operation": "swiglu", "limit": swiglu_limit, "round_silu": round_silu,
+                                "clamp_after_silu": clamp_after_silu,
+                                "swiglu_alpha": swiglu_alpha, "swiglu_beta": swiglu_beta},
+                )
+                declare(session, (self.activation_plan.request(
+                    name=f"{name}.swiglu", prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.launch(gate_up, gate_up, intermediate),
+                    ),
+                ),))
         self._functional_layout = None
 
     @property
@@ -126,6 +159,10 @@ class PreparedMLP:
 
     def __call__(self, source, *, encoded_bases=None, residual=None):
         up_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases}
+        if self.fused_swiglu_up_quant is not None:
+            mid_bases = self.fused_swiglu_up_quant(source, **up_kwargs)
+            result = self.down_projection(source, encoded_bases=mid_bases)
+            return result if residual is None else result + residual
         if self.fused_swiglu_down is not None:
             if self._functional_layout is not None:
                 gate_up = self.up_projection(source, **up_kwargs)

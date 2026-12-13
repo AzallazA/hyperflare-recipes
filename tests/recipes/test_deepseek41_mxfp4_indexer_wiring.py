@@ -243,8 +243,11 @@ def test_mxfp4_indexer_validates_request_ids_and_fixture_bind_arguments(monkeypa
     assert plain_args["page_table"].shape == (rows, blocks)
 
     # Capped cache budget still guarantees zero cross-request page collisions at every column.
-    monkeypatch.setattr(mxfp4_fixture, "_MAX_BENCHMARK_CACHE_BYTES", blocks * 64 * 68)
-    capped_inputs = mxfp4_fixture.Inputs(fake_state, original)
+    cap_bytes = blocks * 64 * 68
+    capped_inputs = mxfp4_fixture.Inputs(fake_state, original, max_cache_bytes=cap_bytes)
+    assert mxfp4_fixture.resolve_benchmark_cache_bytes(
+        SimpleNamespace(indexer_bench_cap_bytes=cap_bytes)
+    ) == cap_bytes
     cpt = capped_inputs.arguments["page_table"]
     pool_pages = capped_inputs.arguments["index_k_cache"].shape[0]
     assert pool_pages == blocks
@@ -675,6 +678,7 @@ def test_mxfp4_select_zero_alloc_error_and_fallback_cuda():
         mxfp4_indexer._select(
             packed, scales, weights, cache, token_pt, lengths, active, output, scratch,
             None, None, None, None, None, selector.plan.handle,
+            None, selector.merge_state,
         )
         torch.cuda.synchronize()
 
@@ -684,6 +688,7 @@ def test_mxfp4_select_zero_alloc_error_and_fallback_cuda():
         mxfp4_indexer._select(
             packed, scales, weights, cache, token_pt, lengths, active, output, scratch,
             None, None, None, None, None, selector.plan.handle,
+            None, selector.merge_state,
         )
         torch.cuda.synchronize()
         assert torch.cuda.memory_allocated(device) == before_alloc
@@ -697,6 +702,7 @@ def test_mxfp4_select_zero_alloc_error_and_fallback_cuda():
             mxfp4_indexer._select(
                 packed, scales, weights, cache, compact_pt, lengths, active, output, scratch,
                 None, None, None, None, req_ids, selector.plan.handle,
+                None, selector.merge_state,
             )
         torch.cuda.synchronize()
         assert torch.cuda.memory_allocated(device) == before_err_alloc
@@ -927,6 +933,7 @@ def test_mxfp4_sm120_parity_and_scratch_accounting_cuda():
             mxfp4_indexer._select(
                 packed, scales, mq_w, mq_cache, mq_compact_pt, mq_len, mq_act, mq_out, scratch,
                 None, None, None, None, mq_req_ids, mq_dense_sel.plan.handle,
+                None, mq_dense_sel.merge_state,
             )
             torch.cuda.synchronize()
             before_alloc = torch.cuda.memory_allocated(device)
@@ -934,6 +941,7 @@ def test_mxfp4_sm120_parity_and_scratch_accounting_cuda():
             mxfp4_indexer._select(
                 packed, scales, mq_w, mq_cache, mq_compact_pt, mq_len, mq_act, mq_out, scratch,
                 None, None, None, None, mq_req_ids, mq_dense_sel.plan.handle,
+                None, mq_dense_sel.merge_state,
             )
             torch.cuda.synchronize()
             assert torch.cuda.memory_allocated(device) == before_alloc

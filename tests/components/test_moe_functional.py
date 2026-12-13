@@ -319,3 +319,122 @@ def test_standalone_experts_release_refreshed_arena_binding(sm103):
     arena.release_preparation()
     assert owner.binding is owner.scratch is owner.preparation_arena is None
     assert arena.nbytes == 0
+
+
+def test_concurrent_shared_fused_up_quant_shrinks_unused_outputs_and_splits_down_stream(monkeypatch):
+    class Arena(expert_overlap.ScratchArena):
+        def __init__(self):
+            pass
+
+        @property
+        def auxiliary_stream(self):
+            return SimpleNamespace(cuda_stream=101)
+
+        def register_parallel(self, *plans):
+            pass
+
+        def views(self, *layouts):
+            return tuple(torch.empty(shape, dtype=dtype) for shape, dtype in layouts)
+
+    class FusedUpProjection:
+        is_fused_swiglu_up_quant = True
+        bias = None
+        quantizer_plan = None
+        streamk_nbytes = 128
+
+        def __init__(self):
+            self.parts = (torch.empty((8, 8), dtype=torch.uint8), torch.empty((8,), dtype=torch.uint8), None)
+            self.output = torch.empty((9216, 1536), dtype=torch.bfloat16)
+            self.plan = SimpleNamespace(handle=11, memory_requirements=lambda: SimpleNamespace(scratch_nbytes=64))
+
+        def functional(self, *, session):
+            self.output = None
+            return self
+
+    class DownProjection:
+        bias = None
+
+        def __init__(self):
+            self.parts = (torch.empty((8, 8), dtype=torch.uint8), torch.empty((8,), dtype=torch.uint8), None)
+            self.encoded_bases = [
+                torch.empty((4, 8), dtype=torch.float8_e4m3fn),
+                torch.empty((1, 4, 1), dtype=torch.uint8),
+                torch.empty((1, 1, 1), dtype=torch.uint8),
+            ]
+            self.encoded_layout = (
+                ((4, 8), torch.float8_e4m3fn),
+                ((1, 4, 1), torch.uint8),
+                ((1, 1, 1), torch.uint8),
+            )
+            self.output = torch.empty((4, 8), dtype=torch.bfloat16)
+            self.plan = SimpleNamespace(handle=12, memory_requirements=lambda: SimpleNamespace(scratch_nbytes=64))
+
+        def functional(self, *, session):
+            self.output = None
+            return self
+
+    callbacks = []
+    monkeypatch.setattr(
+        expert_overlap,
+        "register_finalizer",
+        lambda session, callback, **kwargs: callbacks.append(callback),
+    )
+    mlp_owner = SimpleNamespace(
+        up_projection=FusedUpProjection(),
+        down_projection=DownProjection(),
+        intermediate=torch.empty((9216, 768), dtype=torch.bfloat16),
+        activation_plan=None,
+        functional=lambda **kwargs: None,
+    )
+    down_stream = SimpleNamespace(cuda_stream=202)
+    owner = expert_overlap.ConcurrentSharedExpert(
+        mlp_owner,
+        session=None,
+        parallel_plans=(mlp_owner.up_projection.plan,),
+        workspace=Arena(),
+        down_stream=down_stream,
+        accept_external_encoded=True,
+    ).functional(session=None)
+    for callback in callbacks:
+        callback()
+
+    # Unused BF16 gate_up and intermediate buffers shrink to (1, 1) when fused_swiglu_up_quant is active.
+    assert owner.output_layouts[0][0] == (1, 1)
+    assert owner.output_layouts[1][0] == (1, 1)
+    assert owner.output_layouts[2][0] == (4, 8)
+    assert owner.stream_handle == 101
+    assert owner.down_stream_handle == 202
+
+    events = []
+    monkeypatch.setattr(
+        expert_overlap,
+        "_start_shared_expert_up_preencoded",
+        lambda *args: events.append(("up", args[10])),
+    )
+    monkeypatch.setattr(
+        expert_overlap,
+        "_start_shared_expert_down",
+        lambda *args: events.append(("down", args[1], args[13], args[14])),
+    )
+    monkeypatch.setattr(
+        expert_overlap,
+        "order_barrier",
+        lambda anchor, deps: events.append(("barrier", anchor)),
+    )
+
+    src = torch.empty((4, 8), dtype=torch.float8_e4m3fn)
+    enc = (src, torch.empty((1, 4, 1), dtype=torch.uint8), torch.empty((1, 1, 1), dtype=torch.uint8))
+    anchor_csf = torch.empty((1,), dtype=torch.uint8)
+    pending = owner.start_up(src, encoded_bases=enc, anchors=())
+    assert pending.outputs[0].shape == (1, 1)
+    assert pending.outputs[1].shape == (1, 1)
+    assert pending.outputs[2].shape == (4, 8)
+    owner.start_down(pending, anchor=anchor_csf)
+    owner.start_down(pending, anchor=anchor_csf, use_up_stream=True)
+
+    assert events[0] == ("up", 101)
+    assert events[1] == ("barrier", src)
+    assert events[2] == ("down", anchor_csf, 101, 202)
+    assert events[3] == ("down", anchor_csf, 101, 101)
+    assert len(events) == 4
+

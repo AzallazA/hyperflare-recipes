@@ -1087,7 +1087,7 @@ def test_parallel_draft_actual_caller_anchors_dspark_context_before_target_run(m
     ctx.norm.weight = torch.zeros((4,), dtype=torch.float32)
     ctx.norm.eps = 1e-6
     ctx.norm.zero_centered = False
-    ctx._commit_kv = lambda kv, positions, slots: None
+    ctx._commit_kv = lambda *args, **kwargs: None
 
     b, w = 1, 2
     logits = torch.zeros((b * w, 8), dtype=torch.bfloat16)

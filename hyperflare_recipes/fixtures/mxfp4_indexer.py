@@ -4,6 +4,7 @@
 """Populated short/full-context MXFP4 indexer workloads for kernel selection."""
 
 from functools import partial
+import weakref
 
 import torch
 from b12x.preparation import PreparedCall
@@ -12,12 +13,44 @@ from ignition.preparation.scratch import planned_scratch
 from ignition.preparation.tuning import benchmark_resource
 
 
-_MAX_BENCHMARK_CACHE_BYTES = 96 * 1024 * 1024
+DEFAULT_BENCHMARK_CACHE_BYTES = 96 * 1024 * 1024
 _KEYS_CHUNK_BYTES = 16 * 1024 * 1024
+_SESSION_BENCHMARK_CACHE_BYTES: weakref.WeakKeyDictionary[object, int] = weakref.WeakKeyDictionary()
+
+
+def set_benchmark_cache_bytes(session, cap_bytes: int | None) -> None:
+    """Configure the MXFP4 indexer benchmark cache cap in bytes, scoped to ``session``."""
+    if session is None:
+        return
+    if cap_bytes is None:
+        _SESSION_BENCHMARK_CACHE_BYTES.pop(session, None)
+        return
+    if type(cap_bytes) is not int or cap_bytes <= 0:
+        raise ValueError(f"indexer benchmark cache cap must be a positive integer, got {cap_bytes!r}")
+    _SESSION_BENCHMARK_CACHE_BYTES[session] = cap_bytes
+
+
+def resolve_benchmark_cache_bytes(session=None) -> int:
+    """Return the MXFP4 indexer benchmark cache cap in bytes, scoped to ``session``."""
+    cap = None
+    if session is not None:
+        try:
+            cap = _SESSION_BENCHMARK_CACHE_BYTES.get(session)
+        except TypeError:
+            cap = None
+        if cap is None:
+            cap = getattr(session, "indexer_bench_cap_bytes", None)
+    if cap is None:
+        return DEFAULT_BENCHMARK_CACHE_BYTES
+    if type(cap) is not int or cap <= 0:
+        raise ValueError(f"session.indexer_bench_cap_bytes must be a positive integer, got {cap!r}")
+    return cap
 
 
 class Inputs:
-    def __init__(self, state, original):
+    def __init__(self, state, original, *, max_cache_bytes: int = DEFAULT_BENCHMARK_CACHE_BYTES):
+        if type(max_cache_bytes) is not int or max_cache_bytes <= 0:
+            raise ValueError(f"indexer benchmark cache cap must be a positive integer, got {max_cache_bytes!r}")
         caps = state.caps
         pages, page_size = caps.max_page_table_width, caps.page_size
         self.arguments = {name: None if value is None else torch.empty_like(value)
@@ -33,7 +66,7 @@ class Inputs:
         num_requests = int(a["page_table"].shape[0])
         distinct_request_pages = a.get("request_ids") is not None and num_requests > 1
         if distinct_request_pages:
-            max_pool_pages = max(pages, num_requests, _MAX_BENCHMARK_CACHE_BYTES // page_bytes)
+            max_pool_pages = max(pages, num_requests, max_cache_bytes // page_bytes)
             pool_pages = min(num_requests * pages, max_pool_pages)
         else:
             pool_pages = pages
@@ -93,15 +126,54 @@ class Inputs:
 
 
 def acquire_inputs(state, arguments, session):
-    key = tuple((name, None if value is None else
-        (value.shape if name != "index_k_cache" else value.shape[1:], value.dtype, value.device))
-        for name, value in arguments.items())
-    return benchmark_resource(session, ("mxfp4_indexer", key), lambda: Inputs(state, arguments))
+    cap_bytes = resolve_benchmark_cache_bytes(session)
+    caps = state.caps
+    key = (
+        caps.max_page_table_width,
+        caps.page_size,
+        int(getattr(caps, "max_kv_len", 0) or 0),
+        tuple((name, None if value is None else
+            (value.shape if name != "index_k_cache" else value.shape[1:], value.dtype, value.device))
+            for name, value in arguments.items()),
+    )
+    return benchmark_resource(
+        session,
+        ("mxfp4_indexer", key, cap_bytes),
+        lambda: Inputs(state, arguments, max_cache_bytes=cap_bytes),
+    )
 
 
 def benchmark_call(state, *, arguments, session, workspace):
     inputs = acquire_inputs(state, arguments, session)
-    scratch = planned_scratch(state.layout.scratch_specs(), workspace)
-    binding = state.bind(scratch=scratch, **inputs.bind_arguments(state))
+    operands = getattr(getattr(state, "query", None), "operands", None)
+    needs_pms = bool(
+        (isinstance(operands, dict) or hasattr(operands, "get"))
+        and operands.get("persistent_merge_state") is not None
+    )
+    from hyperflare_recipes.components.mxfp4_indexer import (
+        _indexer_scratch_specs,
+        _layout_merge_state_elements,
+    )
+
+    merge_state = None
+    if needs_pms:
+        need_elems = _layout_merge_state_elements(getattr(state, "layout", None), state=state)
+        if need_elems > 0:
+            merge_state = torch.zeros(
+                (need_elems,), dtype=torch.int32, device=inputs.query.device
+            )
+    scratch = planned_scratch(
+        _indexer_scratch_specs(state.layout, persistent_merge_state=merge_state is not None),
+        workspace,
+    )
+    bind_kwargs = dict(inputs.bind_arguments(state))
+    if merge_state is not None:
+        bind_kwargs["persistent_merge_state"] = merge_state
+    binding = state.bind(scratch=scratch, **bind_kwargs)
+    owners = (
+        (inputs, scratch, binding)
+        if merge_state is None
+        else (inputs, scratch, binding, merge_state)
+    )
     return PreparedCall(run=lambda: state.run(binding), produce=inputs.producers[0],
-        benchmark_producers=inputs.producers, owners=(inputs, scratch, binding))
+        benchmark_producers=inputs.producers, owners=owners)

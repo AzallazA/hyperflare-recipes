@@ -10,12 +10,14 @@ import triton.language as tl
 from ignition.preparation.triton import launch_triton, prepare_triton
 from ignition.preparation.persistent import persistent_copy
 
+from hyperflare_recipes.components import collectives
 from hyperflare_recipes.components.collectives import PreparedAllGather
 from ignition.components.completion import (
     LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS, MAX_LOGPROB_TOKEN_IDS,
     MAX_TOP_LOGPROBS, validate_completion_buffers,
 )
 from ignition.components.logprobs import _position, _sort_key, _sort_pair
+from . import side_streams
 
 _STAT_TILE = 4096
 _CANDIDATE_TILE = 512
@@ -56,11 +58,69 @@ def _merge_chunk_keys(Keys, index, CHUNKS: tl.constexpr, CANDIDATES: tl.constexp
 
 
 @triton.jit
+def _raw_tile_statistics(x):
+    maximum = tl.max(x, 0)
+    mass = tl.sum(tl.exp(x - tl.where(maximum == -float("inf"), 0., maximum)), 0)
+    return maximum, mass
+
+
+@triton.jit
+def _raw_local_statistics(Stats, distribution, TILES: tl.constexpr, BLOCK: tl.constexpr):
+    tiles = tl.arange(0, BLOCK)
+    base = (distribution * TILES + tiles) * 2
+    maxima = tl.load(Stats + base, tiles < TILES, other=-float("inf"))
+    masses = tl.load(Stats + base + 1, tiles < TILES, other=0.)
+    maximum = tl.max(maxima, 0)
+    mass = tl.sum(masses * tl.exp(maxima - tl.where(maximum == -float("inf"), 0., maximum)), 0)
+    return maximum, mass
+
+
+@triton.jit
+def _raw_global_lse(Gathered, distribution, WORLD: tl.constexpr, BLOCK: tl.constexpr,
+                    WORDS: tl.constexpr, AT: tl.constexpr):
+    ranks = tl.arange(0, BLOCK)
+    base = (distribution * WORLD + ranks) * WORDS + AT
+    maxima = tl.load(Gathered + base, ranks < WORLD, other=-float("inf"))
+    masses = tl.load(Gathered + base + 1, ranks < WORLD, other=0.)
+    maximum = tl.max(maxima, 0)
+    return maximum + tl.log(tl.sum(masses * tl.exp(maxima - maximum), 0))
+
+
+@triton.jit
 def _check_requested(Requested, Slots, Live, Gate,
                      BATCH: tl.constexpr, SLOTS: tl.constexpr, PAD: tl.constexpr):
     live = tl.load(Live)
     rows = tl.arange(0, PAD)
     in_bounds = (rows < BATCH) & (rows < live)
+    slot = tl.load(Slots + rows, in_bounds, other=-1)
+    valid = in_bounds & (slot >= 0) & (slot < SLOTS)
+    req = tl.load(Requested + slot, valid, other=0) != 0
+    any_req = tl.sum(req.to(tl.int32), 0) > 0
+    tl.store(Gate, any_req.to(tl.int32))
+
+
+@triton.jit
+def _verify_valid_and_logprobs_gate_kernel(
+    AcceptanceValid,
+    ProposalValid,
+    Requested,
+    Slots,
+    Live,
+    Gate,
+    BATCH: tl.constexpr,
+    SLOTS: tl.constexpr,
+    PAD: tl.constexpr,
+    HAS_PROPOSAL_VALID: tl.constexpr,
+):
+    """Single-warp fusion of ``acceptance.valid &= proposal_valid`` and ``_check_requested``."""
+    rows = tl.arange(0, PAD)
+    in_b = rows < BATCH
+    if HAS_PROPOSAL_VALID:
+        acc_v = tl.load(AcceptanceValid + rows, mask=in_b, other=0) != 0
+        prop_v = tl.load(ProposalValid + rows, mask=in_b, other=0) != 0
+        tl.store(AcceptanceValid + rows, acc_v & prop_v, mask=in_b)
+    live = tl.load(Live)
+    in_bounds = in_b & (rows < live)
     slot = tl.load(Slots + rows, in_bounds, other=-1)
     valid = in_bounds & (slot >= 0) & (slot < SLOTS)
     req = tl.load(Requested + slot, valid, other=0) != 0
@@ -347,13 +407,35 @@ def _finish(Records, Frame, Requested, Slots, Epochs, Live, Counts, TokenIds, Ga
             tl.store(out + (1 + k) * PAIR_FIELDS + 1, values.to(tl.int32, bitcast=True), k < TOP)
 
 
+def _validate_raw_lse(raw_lse, batch, width, device):
+    if (not isinstance(raw_lse, torch.Tensor) or raw_lse.shape != (batch, width)
+            or raw_lse.dtype != torch.float32 or raw_lse.device != device or not raw_lse.is_contiguous()):
+        raise ValueError("raw log normalizers require contiguous FP32 [batch, width] on the logits device")
+
+
 class PreparedVocabularyParallelLogprobs:
     """Exchange raw normalizers and requested scores while retaining vocabulary shards."""
 
     def __init__(self, logits, completion, slots, epochs, live, frame, *, vocabulary,
-                 offset, runtime, session, coordinator, name, sample_indices=None, batch=None, width=None):
-        validate_completion_buffers(completion.buffers(), completion.records.shape[1])
+                 offset, runtime, session, coordinator, name, raw_lse=None,
+                 sample_indices=None, batch=None, width=None, overlap_logprobs=False):
+        self.external_normalization = raw_lse is not None
         self.has_indices = sample_indices is not None
+        self.inert = completion.logprobs is None
+        self.operations = ()
+        self._side_task = None
+        self._armed_external_gate = None
+        self._overlap_armed = False
+        self._pending_overlap = None
+        self.overlap_enabled = False
+        if self.inert:
+            self._preparation = ()
+            return
+        self.completion_records = completion.records
+        self.completion_logprobs = completion.logprobs
+        self.completion_requested = completion.requested
+        self.slot_capacity = completion.records.shape[1]
+        validate_completion_buffers(completion.buffers(), completion.records.shape[1])
         if self.has_indices:
             if (logits.ndim != 2 or not logits.is_contiguous()
                     or logits.dtype not in (torch.bfloat16, torch.float32)):
@@ -370,6 +452,7 @@ class PreparedVocabularyParallelLogprobs:
             if logits.ndim != 3 or not logits.is_contiguous() or logits.dtype not in (torch.bfloat16, torch.float32):
                 raise ValueError("vocabulary-sharded raw logits require contiguous BF16 or FP32 rows")
             batch, width, local = logits.shape
+        self.batch, self.width = batch, width
         world = 1 if runtime is None else runtime.world_size
         if (min(batch, width, local, vocabulary) <= 0 or width > completion.token_capacity
                 or offset < 0 or offset % local
@@ -383,9 +466,19 @@ class PreparedVocabularyParallelLogprobs:
         chunks = min(stat_tiles, _MAX_CHUNKS, max(1, _TARGET_CTAS // (batch * width)))
         merge_block = min(triton.next_power_of_2(chunks * _CANDIDATES), _MERGE_BLOCK)
         self.single = world == 1
+        self.overlap_enabled = (
+            bool(overlap_logprobs)
+            and not self.single
+            and not (runtime is not None and collectives._roce(runtime))
+        )
         self.offset = persistent_copy(torch.tensor([offset], dtype=torch.int32, device=logits.device))
-        self.stats = torch.zeros((batch, width, chunks, 2), dtype=torch.float32, device=logits.device)
-        self.lse = torch.zeros((batch, width), dtype=torch.float32, device=logits.device)
+        if self.external_normalization:
+            _validate_raw_lse(raw_lse, batch, width, logits.device)
+            self.stats = None
+            self.lse = raw_lse
+        else:
+            self.stats = torch.zeros((batch, width, chunks, 2), dtype=torch.float32, device=logits.device)
+            self.lse = torch.zeros((batch, width), dtype=torch.float32, device=logits.device)
         self.keys = torch.zeros((batch, width, chunks, _CANDIDATES), dtype=torch.uint64, device=logits.device)
         if self.single:
             self.summary = self.gathered = self.gate = None
@@ -439,7 +532,8 @@ class PreparedVocabularyParallelLogprobs:
                  LOGPROB_PAIR_FIELDS, self.has_indices),
                 rows, 4,
             )
-            self._preparation = (stats_op, norm_op, cand_op, finish_op)
+            norm_ops = () if self.external_normalization else (stats_op, norm_op)
+            self._preparation = (*norm_ops, cand_op, finish_op)
         else:
             check_op = (
                 _check_requested,
@@ -471,24 +565,96 @@ class PreparedVocabularyParallelLogprobs:
                  LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS),
                 rows, 4,
             )
-            self._preparation = (check_op, stats_op, norm_op, global_op, cand_op, pack_op, finish_op)
+            norm_ops = () if self.external_normalization else (stats_op, norm_op, global_op)
+            self._preparation = (check_op, *norm_ops, cand_op, pack_op, finish_op)
         self.operations = ()
 
+    @property
+    def _exchange_before(self):
+        if self.single:
+            return ()
+        return (3,) if self.external_normalization else (3, 6)
+
     def prepare(self):
+        if self.inert:
+            return
         if not self.operations:
             self.operations = tuple(prepare_triton(kernel, args, grid, num_warps=warps)
                                     for kernel, args, grid, warps in self._preparation)
             self._preparation = ()
+        if self.overlap_enabled and self._side_task is None and self.logits is not None and self.logits.is_cuda:
+            self._side_task = side_streams.register(
+                self._run_side_stream_pipeline,
+                "ds41-logprobs",
+                self.logits.device,
+            )
+
+    def _run_side_stream_pipeline(self, inputs, outputs):
+        idx = 0
+        logits = inputs[idx]; idx += 1
+        slots = inputs[idx]; idx += 1
+        generations = inputs[idx]; idx += 1
+        live_rows = inputs[idx]; idx += 1
+        gate = inputs[idx]; idx += 1
+        local = {
+            "logits": logits,
+            "slots": slots,
+            "generations": generations,
+            "live_rows": live_rows,
+            "gate": gate,
+        }
+        if self.has_indices:
+            local["sample_indices"] = inputs[idx]; idx += 1
+        if self.external_normalization:
+            local["lse"] = inputs[idx]; idx += 1
+        oidx = 1  # outputs[0] is completion_logprobs anchor
+        local["summary"] = outputs[oidx]; oidx += 1
+        local["gathered"] = outputs[oidx]; oidx += 1
+        local["keys"] = outputs[oidx]; oidx += 1
+        if not self.external_normalization:
+            local["stats"] = outputs[oidx]; oidx += 1
+            local["lse"] = outputs[oidx]; oidx += 1
+        for op_index, operation in enumerate(self.operations):
+            if op_index == 0:
+                continue
+            if op_index in self._exchange_before:
+                self.exchange(
+                    local["summary"].view(torch.bfloat16),
+                    output=local["gathered"].view(torch.bfloat16),
+                    gate=local["gate"],
+                )
+            args = list(operation.args)
+            for slot, name in operation.local_slots:
+                args[slot] = local[name]
+            launch_triton(operation.kernel, operation.compiled, tuple(args), operation.grid, **operation.options)
+
+    def can_overlap(self) -> bool:
+        return bool(not self.inert and self.overlap_enabled and self._side_task is not None)
+
+    def arm_overlap(self, external_gate: torch.Tensor | None = None) -> None:
+        self._overlap_armed = True
+        self._armed_external_gate = external_gate
+        self._pending_overlap = None
+
+    def join_overlap(self, dependency: torch.Tensor) -> None:
+        pending = self._pending_overlap
+        self._overlap_armed = False
+        self._armed_external_gate = None
+        self._pending_overlap = None
+        if pending is not None:
+            inputs, outputs = pending
+            self._side_task.join(dependency, inputs, outputs)
 
     def functional(self, *, session, dynamic_inputs=False):
+        if self.inert:
+            return self
         if not self.operations:
             raise RuntimeError("vocabulary logprobs require preparation before functional conversion")
-        tracked = ("logits", "stats", "lse", "keys")
-        if not self.single:
-            tracked += ("summary", "gathered", "gate")
-        values = {name: getattr(self, name) for name in tracked}
-        if self.has_indices:
-            values["sample_indices"] = self.sample_indices
+        values = {
+            name: value
+            for name in ("logits", "sample_indices", "stats", "lse", "keys", "summary", "gathered", "gate")
+            if (value := getattr(self, name)) is not None
+        }
         self.local_layout = {name: (tuple(value.shape), value.dtype) for name, value in values.items()}
         names = {id(value): name for name, value in {**values, **self.row_inputs}.items()}
         for operation in self.operations:
@@ -503,22 +669,64 @@ class PreparedVocabularyParallelLogprobs:
             setattr(self, name, None)
         return self
 
-    def run(self, logits, *, slots=None, generations=None, live_rows=None, sample_indices=None):
+    def run(self, logits, *, slots=None, generations=None, live_rows=None, raw_lse=None, sample_indices=None):
+        if self.inert:
+            return
         if (sample_indices is not None) != self.has_indices:
             raise ValueError("vocabulary logprobs sample_indices must match the prepared contract")
-        if not self.has_indices and logits.ndim == 2:
-            logits = logits[:, None, :]
-        local = {name: torch.empty(shape, dtype=dtype, device=logits.device)
-                 for name, (shape, dtype) in self.local_layout.items() if name not in ("logits", "sample_indices")}
-        local["logits"] = logits
         if self.has_indices:
-            local["sample_indices"] = sample_indices
+            if (logits.ndim != 2 or not logits.is_contiguous()
+                    or logits.dtype not in (torch.bfloat16, torch.float32)):
+                raise ValueError("indexed vocabulary-sharded raw logits require contiguous 2D BF16 or FP32 rows")
+            if (sample_indices.shape != (self.batch * self.width,) or sample_indices.dtype != torch.int64
+                    or sample_indices.device != logits.device or not sample_indices.is_contiguous()):
+                raise ValueError("indexed vocabulary logprobs require contiguous int64 sample_indices of shape (batch * width,)")
+        elif logits.ndim == 2:
+            logits = logits[:, None, :]
+        supplied = {"logits": logits}
+        if self.has_indices:
+            supplied["sample_indices"] = sample_indices
+        if self.external_normalization:
+            _validate_raw_lse(raw_lse, self.batch, self.width, logits.device)
+            supplied["lse"] = raw_lse
+        elif raw_lse is not None:
+            raise ValueError("raw log normalizers require preparation with an example normalizer")
+        external_gate = self._armed_external_gate
+        overlap_armed = self._overlap_armed
+        self._armed_external_gate = None
+        self._overlap_armed = False
+        if external_gate is not None:
+            supplied["gate"] = external_gate
+        local = {name: torch.empty(shape, dtype=dtype, device=logits.device)
+                 for name, (shape, dtype) in self.local_layout.items() if name not in supplied}
+        local.update(supplied)
         for name, value in (("slots", slots), ("generations", generations), ("live_rows", live_rows)):
             local[name] = self.row_inputs[name] if value is None else value
             if local[name] is None:
                 raise ValueError("vocabulary logprobs require runtime row operands")
+        if overlap_armed and self._side_task is not None and logits.is_cuda:
+            if external_gate is None:
+                op0 = self.operations[0]
+                args0 = list(op0.args)
+                for slot, name in op0.local_slots:
+                    args0[slot] = local[name]
+                launch_triton(op0.kernel, op0.compiled, tuple(args0), op0.grid, **op0.options)
+            task_inputs = [local["logits"], local["slots"], local["generations"], local["live_rows"], local["gate"]]
+            if self.has_indices:
+                task_inputs.append(local["sample_indices"])
+            if self.external_normalization:
+                task_inputs.append(local["lse"])
+            task_outputs = [self.completion_logprobs, local["summary"], local["gathered"], local["keys"]]
+            if not self.external_normalization:
+                task_outputs.append(local["stats"])
+                task_outputs.append(local["lse"])
+            self._side_task.launch(self.completion_records, task_inputs, task_outputs)
+            self._pending_overlap = (task_inputs, task_outputs)
+            return
         for index, operation in enumerate(self.operations):
-            if not self.single and index in (3, 6):
+            if external_gate is not None and index == 0:
+                continue
+            if index in self._exchange_before:
                 local["gathered"] = self.exchange(local["summary"].view(torch.bfloat16), gate=local["gate"]).view(torch.float32)
             args = list(operation.args)
             for slot, name in operation.local_slots:
@@ -526,19 +734,11 @@ class PreparedVocabularyParallelLogprobs:
             launch_triton(operation.kernel, operation.compiled, tuple(args), operation.grid, **operation.options)
 
     def __call__(self):
+        if self.inert:
+            return
         if not self.operations:
             raise RuntimeError("vocabulary-parallel logprob preparation must finish before capture")
-        if self.single:
-            for operation in self.operations:
-                operation()
-            return
-        check, stats, local, global_lse, candidates, pack, finish = self.operations
-        check()
-        stats()
-        local()
-        self.exchange(self.summary_bits, gate=self.gate)
-        global_lse()
-        candidates()
-        pack()
-        self.exchange(self.summary_bits, gate=self.gate)
-        finish()
+        for index, operation in enumerate(self.operations):
+            if index in self._exchange_before:
+                self.exchange(self.summary_bits, gate=self.gate)
+            operation()
