@@ -10,7 +10,7 @@ into transient forward-local buffers reused across layers via Inductor's flat me
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import inspect
 import itertools
 import weakref
@@ -45,6 +45,9 @@ class WeightGatherPolicy:
     wg_decouple_wob: bool = True
     wob_double_buf: bool = True
     vec_unpack_views3: bool = True
+    direct_dst_wg: bool = False
+    precompact_wob_mode: str = "off"
+    unpack_evict_first: bool = False
 
     @classmethod
     def from_policy(cls, policy=None) -> "WeightGatherPolicy":
@@ -65,7 +68,29 @@ class WeightGatherPolicy:
             wg_decouple_wob=bool(getattr(prefill, "wg_decouple_wob", True)),
             wob_double_buf=bool(getattr(prefill, "wob_double_buf", True)),
             vec_unpack_views3=bool(getattr(prefill, "vec_unpack_views3", True)),
+            direct_dst_wg=bool(getattr(prefill, "direct_dst_wg", False)),
+            precompact_wob_mode=str(getattr(prefill, "precompact_wob_mode", "off")),
+            unpack_evict_first=bool(getattr(prefill, "unpack_evict_first", False)),
         )
+
+
+def _precompact_wob_config(mode: str, n_layers: int) -> tuple[frozenset[int], bool]:
+    """Resolve ``precompact_wob_mode`` into ``(static_precompact_layers, hiprio_compact_fallback)``."""
+    raw = str(mode).strip().lower()
+    if raw in ("", "off"):
+        return frozenset(), False
+    if raw == "l0":
+        return (frozenset({0}) if n_layers > 0 else frozenset()), True
+    if raw == "hiprio":
+        return frozenset(), True
+    if raw == "all":
+        return frozenset(range(max(0, int(n_layers)))), False
+    raise ValueError(f"invalid precompact_wob_mode: {mode!r}")
+
+
+def _runtime_supports_direct_dst_targets(runtime) -> bool:
+    """Return True if ``runtime`` exposes zero-SM multi-target ``all_gather_to_dst_targets``."""
+    return bool(runtime is not None and callable(getattr(runtime, "all_gather_to_dst_targets", None)))
 
 
 _VEC_UNPACK_VIEWS3: bool = True
@@ -136,6 +161,10 @@ class _WeightGatherOp:
         compact_buf: torch.Tensor | None = None,
         use_segmented_dma: bool = False,
         use_all_gather_to_dst: bool = False,
+        precompacted_src: torch.Tensor | None = None,
+        hiprio_compact: bool = False,
+        direct_dst_wg: bool = False,
+        unpack_evict_first: bool = False,
     ):
         self.gather = gather
         self.src_shape = src_shape
@@ -147,6 +176,13 @@ class _WeightGatherOp:
             use_segmented_dma and compact_spec is not None and compact_spec[0] == "pair_prefix"
         )
         self.use_all_gather_to_dst = bool(use_all_gather_to_dst)
+        self.precompacted_src = precompacted_src
+        self.hiprio_compact = bool(hiprio_compact)
+        self.direct_dst_wg = bool(direct_dst_wg)
+        self.unpack_evict_first = bool(unpack_evict_first)
+        self._compact_in_ev = None
+        self._compact_done_ev = None
+        self._pending_dma_views = None
         self.handle = next(_WEIGHT_OP_HANDLES)
         _WEIGHT_OPS[self.handle] = self
 
@@ -284,6 +320,47 @@ def _compact_last_rank_source(
     return dst_u8[:src_nbytes]
 
 
+def _precompact_wob_last_rank(source: torch.Tensor, compact_spec: tuple) -> torch.Tensor:
+    """Statically pre-compact frozen Rank-(W-1) ``wo_b`` values+scales into exact live byte prefix."""
+    if compact_spec[0] != "wob":
+        raise ValueError(f"expected 'wob' compact_spec, got {compact_spec[0]!r}")
+    _, hidden_size, _, last_o_cols, wo_b_m_tiles, _, last_k_tiles = compact_spec
+    last_bytes = hidden_size * last_o_cols + wo_b_m_tiles * last_k_tiles * 512
+    dst_u8 = torch.empty((last_bytes,), dtype=torch.uint8, device=source.device)
+    _compact_last_rank_source(source, dst_u8, compact_spec)
+    return dst_u8
+
+
+def _compact_last_rank_source_for_op(
+    op: _WeightGatherOp,
+    source: torch.Tensor,
+    compact_buf: torch.Tensor,
+    compact_spec: tuple,
+) -> torch.Tensor:
+    """Run last-rank compaction, optionally dispatching on high-priority ``ds41-wgather-unpack`` stream."""
+    if op.hiprio_compact and source.is_cuda:
+        from hyperflare_recipes.components import side_streams as _side_streams
+
+        cur = torch.cuda.current_stream(source.device)
+        hiprio = _side_streams.side_stream(
+            source.device,
+            "ds41-wgather-unpack",
+            high_priority=True,
+        )
+        if hiprio != cur:
+            if op._compact_in_ev is None:
+                op._compact_in_ev = torch.cuda.Event()
+                op._compact_done_ev = torch.cuda.Event()
+            op._compact_in_ev.record(cur)
+            hiprio.wait_event(op._compact_in_ev)
+            with torch.cuda.stream(hiprio):
+                compacted = _compact_last_rank_source(source, compact_buf, compact_spec)
+                op._compact_done_ev.record(hiprio)
+            cur.wait_event(op._compact_done_ev)
+            return compacted
+    return _compact_last_rank_source(source, compact_buf, compact_spec)
+
+
 def _slice_dst_for_op(op: _WeightGatherOp, dst: torch.Tensor) -> torch.Tensor:
     dst_n = 1
     for d in op.dst_shape:
@@ -305,10 +382,12 @@ def _pair_prefix_segments(source: torch.Tensor, compact_spec: tuple) -> tuple[to
 
 def _exec_gather(op: _WeightGatherOp, source: torch.Tensor, dst: torch.Tensor) -> None:
     segments = None
-    if op.use_segmented_dma and op.compact_spec is not None:
+    if op.precompacted_src is not None:
+        segments = (op.precompacted_src,)
+    elif op.use_segmented_dma and op.compact_spec is not None:
         segments = _pair_prefix_segments(source, op.compact_spec)
     elif op.compact_spec is not None and op.compact_buf is not None:
-        source = _compact_last_rank_source(source, op.compact_buf, op.compact_spec)
+        source = _compact_last_rank_source_for_op(op, source, op.compact_buf, op.compact_spec)
     src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
     dst_bf16 = _slice_dst_for_op(op, dst)
     g = op.gather
@@ -331,8 +410,8 @@ def _exec_gather(op: _WeightGatherOp, source: torch.Tensor, dst: torch.Tensor) -
 def _exec_gather_with_compact(
     op: _WeightGatherOp, source: torch.Tensor, dst: torch.Tensor, compact_buf: torch.Tensor
 ) -> None:
-    if op.compact_spec is not None and not op.use_segmented_dma:
-        source = _compact_last_rank_source(source, compact_buf, op.compact_spec)
+    if op.precompacted_src is None and op.compact_spec is not None and not op.use_segmented_dma:
+        source = _compact_last_rank_source_for_op(op, source, compact_buf, op.compact_spec)
     _exec_gather(op, source, _slice_dst_for_op(op, dst))
 
 
@@ -340,6 +419,15 @@ def _exec_gather_to_scratch(
     op: _WeightGatherOp, source: torch.Tensor, compact_buf: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, ...]:
     g = op.gather
+    if op.precompacted_src is not None:
+        return g.runtime.all_gather_segments_to_scratch(
+            (op.precompacted_src,),
+            shard_shape=op.src_shape,
+            dtype=torch.bfloat16,
+            plan=g.plan,
+            shard_bytes_per_rank=op.shard_bytes_per_rank,
+            local_view=op.precompacted_src,
+        )
     if op.use_segmented_dma and op.compact_spec is not None:
         segs = _pair_prefix_segments(source, op.compact_spec)
         src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
@@ -355,7 +443,7 @@ def _exec_gather_to_scratch(
         cbuf = compact_buf if compact_buf is not None else op.compact_buf
         if cbuf is None:
             raise RuntimeError("asymmetric scratch-views weight gather requires compact_buf on last rank")
-        source = _compact_last_rank_source(source, cbuf, op.compact_spec)
+        source = _compact_last_rank_source_for_op(op, source, cbuf, op.compact_spec)
     src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
     ag_kw = {} if op.shard_bytes_per_rank is None else {"shard_bytes_per_rank": op.shard_bytes_per_rank}
     return g.runtime.all_gather_to_scratch(src_bf16, plan=g.plan, **ag_kw)
@@ -363,6 +451,156 @@ def _exec_gather_to_scratch(
 
 def _release_gather_scratch(op: _WeightGatherOp) -> None:
     op.gather.runtime.release_all_gather_scratch(plan=op.gather.plan)
+
+
+def _qb_direct_dst_targets(
+    qb_vals_out: torch.Tensor,
+    qb_sc_out: torch.Tensor,
+    *,
+    world: int,
+    full_q_rows: int,
+    local_q_rows: int,
+    q_lora_rank: int,
+    full_q_m_tiles: int,
+    local_q_m_tiles: int,
+    q_k_tiles: int,
+    asym_last_rank: bool = False,
+) -> tuple[
+    tuple[torch.Tensor, tuple[int, ...], tuple[int, ...], tuple[int, ...]],
+    tuple[torch.Tensor, tuple[int, ...], tuple[int, ...], tuple[int, ...]],
+]:
+    """Compute 2-target ``(vals, scales)`` direct-dst specs for ``qb`` (zero transpose)."""
+    v_bytes = local_q_rows * q_lora_rank
+    last_q_rows = max(0, full_q_rows - (world - 1) * local_q_rows)
+    last_q_m_tiles = max(0, full_q_m_tiles - (world - 1) * local_q_m_tiles)
+    last_v_bytes = (last_q_rows * q_lora_rank) if asym_last_rank else v_bytes
+    v_src_offs: list[int] = []
+    v_dst_offs: list[int] = []
+    v_nbytes: list[int] = []
+    s_src_offs: list[int] = []
+    s_dst_offs: list[int] = []
+    s_nbytes: list[int] = []
+    for r in range(world):
+        is_last = asym_last_rank and (r == world - 1)
+        rv_rows = last_q_rows if is_last else local_q_rows
+        rt_tiles = last_q_m_tiles if is_last else local_q_m_tiles
+        r0 = r * local_q_rows
+        r1 = min(r0 + rv_rows, full_q_rows)
+        t0 = r * local_q_m_tiles
+        t1 = min(t0 + rt_tiles, full_q_m_tiles)
+        v_src_offs.append(0)
+        v_dst_offs.append(r0 * q_lora_rank)
+        v_nbytes.append(max(0, r1 - r0) * q_lora_rank)
+        s_src_offs.append(last_v_bytes if is_last else v_bytes)
+        s_dst_offs.append(t0 * q_k_tiles * 512)
+        s_nbytes.append(max(0, t1 - t0) * q_k_tiles * 512)
+    return (
+        (qb_vals_out, tuple(v_src_offs), tuple(v_dst_offs), tuple(v_nbytes)),
+        (qb_sc_out, tuple(s_src_offs), tuple(s_dst_offs), tuple(s_nbytes)),
+    )
+
+
+def _woa_direct_dst_targets(
+    woa_vals_out: torch.Tensor,
+    woa_sc_out: torch.Tensor,
+    *,
+    world: int,
+    o_groups: int,
+    local_groups: int,
+    o_lora_rank: int,
+    group_width: int,
+    wo_a_m_tiles: int,
+    wo_a_k_tiles: int,
+    asym_last_rank: bool = False,
+) -> tuple[
+    tuple[torch.Tensor, tuple[int, ...], tuple[int, ...], tuple[int, ...]],
+    tuple[torch.Tensor, tuple[int, ...], tuple[int, ...], tuple[int, ...]],
+]:
+    """Compute 2-target ``(vals, scales)`` direct-dst specs for ``woa`` (zero transpose)."""
+    g_v_bytes = o_lora_rank * group_width
+    g_s_bytes = wo_a_m_tiles * wo_a_k_tiles * 512
+    v_bytes = local_groups * g_v_bytes
+    last_groups = max(0, o_groups - (world - 1) * local_groups)
+    last_v_bytes = (last_groups * g_v_bytes) if asym_last_rank else v_bytes
+    v_src_offs: list[int] = []
+    v_dst_offs: list[int] = []
+    v_nbytes: list[int] = []
+    s_src_offs: list[int] = []
+    s_dst_offs: list[int] = []
+    s_nbytes: list[int] = []
+    for r in range(world):
+        is_last = asym_last_rank and (r == world - 1)
+        r_groups = last_groups if is_last else local_groups
+        g0 = r * local_groups
+        g1 = min(g0 + r_groups, o_groups)
+        rg = max(0, g1 - g0)
+        v_src_offs.append(0)
+        v_dst_offs.append(g0 * g_v_bytes)
+        v_nbytes.append(rg * g_v_bytes)
+        s_src_offs.append(last_v_bytes if is_last else v_bytes)
+        s_dst_offs.append(g0 * g_s_bytes)
+        s_nbytes.append(rg * g_s_bytes)
+    return (
+        (woa_vals_out, tuple(v_src_offs), tuple(v_dst_offs), tuple(v_nbytes)),
+        (woa_sc_out, tuple(s_src_offs), tuple(s_dst_offs), tuple(s_nbytes)),
+    )
+
+
+def _exec_gather_direct_dst_targets(
+    op: _WeightGatherOp,
+    source: torch.Tensor,
+    compact_buf: torch.Tensor | None,
+    dst_targets,
+) -> None:
+    g = op.gather
+    if op.use_segmented_dma and op.compact_spec is not None:
+        segs = _pair_prefix_segments(source, op.compact_spec)
+        g.runtime.all_gather_to_dst_targets(
+            None,
+            dst_targets,
+            plan=g.plan,
+            shard_bytes_per_rank=op.shard_bytes_per_rank,
+            segments=segs,
+            shard_shape=op.src_shape,
+            dtype=torch.bfloat16,
+        )
+        return
+    if op.compact_spec is not None:
+        cbuf = compact_buf if compact_buf is not None else op.compact_buf
+        if cbuf is None:
+            raise RuntimeError("asymmetric direct-dst weight gather requires compact_buf on last rank")
+        source = _compact_last_rank_source_for_op(op, source, cbuf, op.compact_spec)
+    src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
+    g.runtime.all_gather_to_dst_targets(
+        src_bf16,
+        dst_targets,
+        plan=g.plan,
+        shard_bytes_per_rank=op.shard_bytes_per_rank,
+    )
+
+
+def _run_on_aux_direct_dst_targets(
+    op: _WeightGatherOp,
+    source: torch.Tensor,
+    compact_buf: torch.Tensor | None,
+    dst_targets,
+    stream_handle: int,
+    handoff_ev: int,
+    done_ev: int,
+) -> None:
+    if not source.is_cuda or stream_handle == 0:
+        _exec_gather_direct_dst_targets(op, source, compact_buf, dst_targets)
+        return
+    main = torch.cuda.current_stream(source.device)
+    aux = torch.cuda.ExternalStream(stream_handle, device=source.device)
+    if handoff_ev >= 0:
+        ev = _WEIGHT_EVENTS[handoff_ev].get()
+        ev.record(main)
+        aux.wait_event(ev)
+    with torch.cuda.stream(aux):
+        _exec_gather_direct_dst_targets(op, source, compact_buf, dst_targets)
+        if done_ev >= 0:
+            _WEIGHT_EVENTS[done_ev].get().record(aux)
 
 
 @torch.library.custom_op("flare::weight_gather_slice", mutates_args=("output", "channel_token"))
@@ -803,8 +1041,10 @@ def _fused_unpack_qb_views3_kernel(
     LAST_VALS_I32: tl.constexpr,
     ROWS_PER_CTA: tl.constexpr,
     BLOCK_I32: tl.constexpr,
+    EVICT_FIRST: tl.constexpr = False,
 ):
     """Unpack ``wq_b`` directly from 3 non-adjacent DMA scratch views."""
+    EVICT: tl.constexpr = "evict_first" if EVICT_FIRST else ""
     pid = tl.program_id(0).to(tl.int64)
     vals_ctas: tl.constexpr = FULL_Q_ROWS // ROWS_PER_CTA
     if pid < vals_ctas:
@@ -821,31 +1061,31 @@ def _fused_unpack_qb_views3_kernel(
                 for off in tl.static_range(0, total_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     if total_i32 % BLOCK_I32 == 0:
-                        v = tl.load(V0 + src_base + idx)
+                        v = tl.load(V0 + src_base + idx, eviction_policy=EVICT)
                         tl.store(DST_VALS + dst_base + idx, v)
                     else:
                         mask = idx < total_i32
-                        v = tl.load(V0 + src_base + idx, mask=mask)
+                        v = tl.load(V0 + src_base + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_VALS + dst_base + idx, v, mask=mask)
             elif rank == 1:
                 for off in tl.static_range(0, total_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     if total_i32 % BLOCK_I32 == 0:
-                        v = tl.load(V1 + src_base + idx)
+                        v = tl.load(V1 + src_base + idx, eviction_policy=EVICT)
                         tl.store(DST_VALS + dst_base + idx, v)
                     else:
                         mask = idx < total_i32
-                        v = tl.load(V1 + src_base + idx, mask=mask)
+                        v = tl.load(V1 + src_base + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_VALS + dst_base + idx, v, mask=mask)
             else:
                 for off in tl.static_range(0, total_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     if total_i32 % BLOCK_I32 == 0:
-                        v = tl.load(V2 + src_base + idx)
+                        v = tl.load(V2 + src_base + idx, eviction_policy=EVICT)
                         tl.store(DST_VALS + dst_base + idx, v)
                     else:
                         mask = idx < total_i32
-                        v = tl.load(V2 + src_base + idx, mask=mask)
+                        v = tl.load(V2 + src_base + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_VALS + dst_base + idx, v, mask=mask)
         else:
             for dr in tl.static_range(ROWS_PER_CTA):
@@ -858,19 +1098,19 @@ def _fused_unpack_qb_views3_kernel(
                     for off in tl.static_range(0, Q_K_I32, BLOCK_I32):
                         idx = off + tl.arange(0, BLOCK_I32)
                         mask = idx < Q_K_I32
-                        v = tl.load(V0 + src_off + idx, mask=mask)
+                        v = tl.load(V0 + src_off + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_VALS + dst_base + idx, v, mask=mask)
                 elif rank == 1:
                     for off in tl.static_range(0, Q_K_I32, BLOCK_I32):
                         idx = off + tl.arange(0, BLOCK_I32)
                         mask = idx < Q_K_I32
-                        v = tl.load(V1 + src_off + idx, mask=mask)
+                        v = tl.load(V1 + src_off + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_VALS + dst_base + idx, v, mask=mask)
                 else:
                     for off in tl.static_range(0, Q_K_I32, BLOCK_I32):
                         idx = off + tl.arange(0, BLOCK_I32)
                         mask = idx < Q_K_I32
-                        v = tl.load(V2 + src_off + idx, mask=mask)
+                        v = tl.load(V2 + src_off + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_VALS + dst_base + idx, v, mask=mask)
     else:
         mt = pid - vals_ctas
@@ -883,31 +1123,31 @@ def _fused_unpack_qb_views3_kernel(
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     if tile_i32 % BLOCK_I32 == 0:
-                        v = tl.load(V0 + VALS_I32_PER_RANK + lmt * tile_i32 + idx)
+                        v = tl.load(V0 + VALS_I32_PER_RANK + lmt * tile_i32 + idx, eviction_policy=EVICT)
                         tl.store(DST_SC + dst_base + idx, v)
                     else:
                         mask = idx < tile_i32
-                        v = tl.load(V0 + VALS_I32_PER_RANK + lmt * tile_i32 + idx, mask=mask)
+                        v = tl.load(V0 + VALS_I32_PER_RANK + lmt * tile_i32 + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_SC + dst_base + idx, v, mask=mask)
             elif rank == 1:
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     if tile_i32 % BLOCK_I32 == 0:
-                        v = tl.load(V1 + VALS_I32_PER_RANK + lmt * tile_i32 + idx)
+                        v = tl.load(V1 + VALS_I32_PER_RANK + lmt * tile_i32 + idx, eviction_policy=EVICT)
                         tl.store(DST_SC + dst_base + idx, v)
                     else:
                         mask = idx < tile_i32
-                        v = tl.load(V1 + VALS_I32_PER_RANK + lmt * tile_i32 + idx, mask=mask)
+                        v = tl.load(V1 + VALS_I32_PER_RANK + lmt * tile_i32 + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_SC + dst_base + idx, v, mask=mask)
             else:
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     if tile_i32 % BLOCK_I32 == 0:
-                        v = tl.load(V2 + LAST_VALS_I32 + lmt * tile_i32 + idx)
+                        v = tl.load(V2 + LAST_VALS_I32 + lmt * tile_i32 + idx, eviction_policy=EVICT)
                         tl.store(DST_SC + dst_base + idx, v)
                     else:
                         mask = idx < tile_i32
-                        v = tl.load(V2 + LAST_VALS_I32 + lmt * tile_i32 + idx, mask=mask)
+                        v = tl.load(V2 + LAST_VALS_I32 + lmt * tile_i32 + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_SC + dst_base + idx, v, mask=mask)
 
 
@@ -928,8 +1168,10 @@ def _fused_unpack_woa_views3_kernel(
     LAST_VALS_I32: tl.constexpr,
     ROWS_PER_CTA: tl.constexpr,
     BLOCK_I32: tl.constexpr,
+    EVICT_FIRST: tl.constexpr = False,
 ):
     """Unpack full packed ``wo_a`` directly from 3 non-adjacent DMA scratch views."""
+    EVICT: tl.constexpr = "evict_first" if EVICT_FIRST else ""
     pid = tl.program_id(0).to(tl.int64)
     vals_ctas_per_group: tl.constexpr = O_RANK // ROWS_PER_CTA
     vals_ctas: tl.constexpr = O_GROUPS * vals_ctas_per_group
@@ -948,31 +1190,31 @@ def _fused_unpack_woa_views3_kernel(
             for off in tl.static_range(0, total_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 if total_i32 % BLOCK_I32 == 0:
-                    v = tl.load(V0 + src_off + idx)
+                    v = tl.load(V0 + src_off + idx, eviction_policy=EVICT)
                     tl.store(DST_VALS + dst_base + idx, v)
                 else:
                     mask = idx < total_i32
-                    v = tl.load(V0 + src_off + idx, mask=mask)
+                    v = tl.load(V0 + src_off + idx, mask=mask, eviction_policy=EVICT)
                     tl.store(DST_VALS + dst_base + idx, v, mask=mask)
         elif rank == 1:
             for off in tl.static_range(0, total_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 if total_i32 % BLOCK_I32 == 0:
-                    v = tl.load(V1 + src_off + idx)
+                    v = tl.load(V1 + src_off + idx, eviction_policy=EVICT)
                     tl.store(DST_VALS + dst_base + idx, v)
                 else:
                     mask = idx < total_i32
-                    v = tl.load(V1 + src_off + idx, mask=mask)
+                    v = tl.load(V1 + src_off + idx, mask=mask, eviction_policy=EVICT)
                     tl.store(DST_VALS + dst_base + idx, v, mask=mask)
         else:
             for off in tl.static_range(0, total_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 if total_i32 % BLOCK_I32 == 0:
-                    v = tl.load(V2 + src_off + idx)
+                    v = tl.load(V2 + src_off + idx, eviction_policy=EVICT)
                     tl.store(DST_VALS + dst_base + idx, v)
                 else:
                     mask = idx < total_i32
-                    v = tl.load(V2 + src_off + idx, mask=mask)
+                    v = tl.load(V2 + src_off + idx, mask=mask, eviction_policy=EVICT)
                     tl.store(DST_VALS + dst_base + idx, v, mask=mask)
     else:
         sc_idx = pid - vals_ctas
@@ -988,19 +1230,19 @@ def _fused_unpack_woa_views3_kernel(
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = idx < tile_i32
-                    v = tl.load(V0 + VALS_I32_PER_RANK + sc_rel + idx, mask=mask)
+                    v = tl.load(V0 + VALS_I32_PER_RANK + sc_rel + idx, mask=mask, eviction_policy=EVICT)
                     tl.store(DST_SC + dst_base + idx, v, mask=mask)
             elif rank == 1:
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = idx < tile_i32
-                    v = tl.load(V1 + VALS_I32_PER_RANK + sc_rel + idx, mask=mask)
+                    v = tl.load(V1 + VALS_I32_PER_RANK + sc_rel + idx, mask=mask, eviction_policy=EVICT)
                     tl.store(DST_SC + dst_base + idx, v, mask=mask)
             else:
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = idx < tile_i32
-                    v = tl.load(V2 + LAST_VALS_I32 + sc_rel + idx, mask=mask)
+                    v = tl.load(V2 + LAST_VALS_I32 + sc_rel + idx, mask=mask, eviction_policy=EVICT)
                     tl.store(DST_SC + dst_base + idx, v, mask=mask)
 
 
@@ -1022,8 +1264,10 @@ def _fused_unpack_wob_views3_kernel(
     VALS_I32_PER_RANK: tl.constexpr,
     LAST_VALS_I32: tl.constexpr,
     BLOCK_I32: tl.constexpr,
+    EVICT_FIRST: tl.constexpr = False,
 ):
     """Transpose-unpack ``wo_b`` directly from 3 non-adjacent DMA scratch views."""
+    EVICT: tl.constexpr = "evict_first" if EVICT_FIRST else ""
     pid = tl.program_id(0).to(tl.int64)
     if pid < HIDDEN:
         row = pid
@@ -1033,7 +1277,7 @@ def _fused_unpack_wob_views3_kernel(
         for off in tl.static_range(0, LOCAL_COLS_I32, BLOCK_I32):
             idx = off + tl.arange(0, BLOCK_I32)
             mask = (idx < LOCAL_COLS_I32) & (idx < FULL_COLS_I32)
-            v = tl.load(V0 + src0 + idx, mask=mask)
+            v = tl.load(V0 + src0 + idx, mask=mask, eviction_policy=EVICT)
             tl.store(DST_VALS + dst0 + idx, v, mask=mask)
         # Rank 1
         c1: tl.constexpr = LOCAL_COLS_I32
@@ -1041,7 +1285,7 @@ def _fused_unpack_wob_views3_kernel(
         for off in tl.static_range(0, LOCAL_COLS_I32, BLOCK_I32):
             idx = off + tl.arange(0, BLOCK_I32)
             mask = (idx < LOCAL_COLS_I32) & ((c1 + idx) < FULL_COLS_I32)
-            v = tl.load(V1 + src0 + idx, mask=mask)
+            v = tl.load(V1 + src0 + idx, mask=mask, eviction_policy=EVICT)
             tl.store(DST_VALS + dst1 + idx, v, mask=mask)
         # Rank 2 (last rank)
         c2: tl.constexpr = 2 * LOCAL_COLS_I32
@@ -1050,7 +1294,7 @@ def _fused_unpack_wob_views3_kernel(
         for off in tl.static_range(0, LAST_COLS_I32, BLOCK_I32):
             idx = off + tl.arange(0, BLOCK_I32)
             mask = (idx < LAST_COLS_I32) & ((c2 + idx) < FULL_COLS_I32)
-            v = tl.load(V2 + src2 + idx, mask=mask)
+            v = tl.load(V2 + src2 + idx, mask=mask, eviction_policy=EVICT)
             tl.store(DST_VALS + dst2 + idx, v, mask=mask)
     else:
         tile = pid - HIDDEN
@@ -1064,7 +1308,7 @@ def _fused_unpack_wob_views3_kernel(
             for off in tl.static_range(0, local_sc_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 mask = (idx < local_sc_i32) & (idx < full_sc_i32)
-                v = tl.load(V0 + src0 + idx, mask=mask)
+                v = tl.load(V0 + src0 + idx, mask=mask, eviction_policy=EVICT)
                 tl.store(DST_SC + dst0 + idx, v, mask=mask)
             # Rank 1
             k1: tl.constexpr = local_sc_i32
@@ -1072,7 +1316,7 @@ def _fused_unpack_wob_views3_kernel(
             for off in tl.static_range(0, local_sc_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 mask = (idx < local_sc_i32) & ((k1 + idx) < full_sc_i32)
-                v = tl.load(V1 + src0 + idx, mask=mask)
+                v = tl.load(V1 + src0 + idx, mask=mask, eviction_policy=EVICT)
                 tl.store(DST_SC + dst1 + idx, v, mask=mask)
             # Rank 2 (last rank)
             k2: tl.constexpr = 2 * local_sc_i32
@@ -1081,7 +1325,7 @@ def _fused_unpack_wob_views3_kernel(
             for off in tl.static_range(0, last_sc_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 mask = (idx < last_sc_i32) & ((k2 + idx) < full_sc_i32)
-                v = tl.load(V2 + src2 + idx, mask=mask)
+                v = tl.load(V2 + src2 + idx, mask=mask, eviction_policy=EVICT)
                 tl.store(DST_SC + dst2 + idx, v, mask=mask)
 
 
@@ -1099,6 +1343,7 @@ def _copy_unpack_qb_views(
     q_k_tiles: int,
     asym_last_rank: bool = False,
     last_sc_offset_bytes: int | None = None,
+    evict_first: bool = False,
 ) -> None:
     v_bytes = local_q_rows * q_lora_rank
     s_bytes = local_q_m_tiles * q_k_tiles * 512
@@ -1127,6 +1372,7 @@ def _copy_unpack_qb_views(
             LAST_VALS_I32=last_sc_off // 4,
             ROWS_PER_CTA=rows_per_cta,
             BLOCK_I32=block_i32,
+            EVICT_FIRST=bool(evict_first),
             num_warps=4,
         )
         return
@@ -1163,6 +1409,7 @@ def _copy_unpack_woa_views(
     wo_a_k_tiles: int,
     asym_last_rank: bool = False,
     last_sc_offset_bytes: int | None = None,
+    evict_first: bool = False,
 ) -> None:
     g_v_bytes = o_lora_rank * group_width
     g_s_bytes = wo_a_m_tiles * wo_a_k_tiles * 512
@@ -1196,6 +1443,7 @@ def _copy_unpack_woa_views(
             LAST_VALS_I32=last_sc_off // 4,
             ROWS_PER_CTA=rows_per_cta,
             BLOCK_I32=block_i32,
+            EVICT_FIRST=bool(evict_first),
             num_warps=4,
         )
         return
@@ -1224,6 +1472,7 @@ def _copy_unpack_wob_views(
     local_wo_b_k_tiles: int,
     full_wo_b_k_tiles: int,
     asym_last_rank: bool = False,
+    evict_first: bool = False,
 ) -> None:
     last_o_cols = max(0, full_o_cols - (world - 1) * local_o_cols) if asym_last_rank else local_o_cols
     last_k_tiles = (
@@ -1259,6 +1508,7 @@ def _copy_unpack_wob_views(
             VALS_I32_PER_RANK=v_bytes // 4,
             LAST_VALS_I32=last_v_bytes // 4,
             BLOCK_I32=block_i32,
+            EVICT_FIRST=bool(evict_first),
             num_warps=4,
         )
         return
@@ -1365,6 +1615,20 @@ def _weight_dma_gather_unpack_qb_views(
     asym_last_rank: bool = False,
 ) -> None:
     op = _WEIGHT_OPS[op_handle]
+    if (
+        op.direct_dst_wg
+        and source.is_cuda
+        and _runtime_supports_direct_dst_targets(op.gather.runtime)
+    ):
+        targets = _qb_direct_dst_targets(
+            qb_vals_out, qb_sc_out,
+            world=world, full_q_rows=full_q_rows, local_q_rows=local_q_rows,
+            q_lora_rank=q_lora_rank, full_q_m_tiles=full_q_m_tiles,
+            local_q_m_tiles=local_q_m_tiles, q_k_tiles=q_k_tiles,
+            asym_last_rank=asym_last_rank,
+        )
+        _run_on_aux_direct_dst_targets(op, source, None, targets, stream_handle, handoff_ev, done_ev)
+        return
     last_sc_off = op.compact_spec[2] if (op.use_segmented_dma and op.compact_spec is not None) else None
     _run_on_aux_scratch_views(
         op, source, None,
@@ -1374,6 +1638,7 @@ def _weight_dma_gather_unpack_qb_views(
             q_lora_rank=q_lora_rank, full_q_m_tiles=full_q_m_tiles,
             local_q_m_tiles=local_q_m_tiles, q_k_tiles=q_k_tiles,
             asym_last_rank=asym_last_rank, last_sc_offset_bytes=last_sc_off,
+            evict_first=op.unpack_evict_first,
         ),
         stream_handle, handoff_ev, done_ev,
     )
@@ -1413,6 +1678,20 @@ def _weight_dma_gather_unpack_qb_views_compact(
     asym_last_rank: bool = True,
 ) -> None:
     op = _WEIGHT_OPS[op_handle]
+    if (
+        op.direct_dst_wg
+        and source.is_cuda
+        and _runtime_supports_direct_dst_targets(op.gather.runtime)
+    ):
+        targets = _qb_direct_dst_targets(
+            qb_vals_out, qb_sc_out,
+            world=world, full_q_rows=full_q_rows, local_q_rows=local_q_rows,
+            q_lora_rank=q_lora_rank, full_q_m_tiles=full_q_m_tiles,
+            local_q_m_tiles=local_q_m_tiles, q_k_tiles=q_k_tiles,
+            asym_last_rank=asym_last_rank,
+        )
+        _run_on_aux_direct_dst_targets(op, source, compact_buf, targets, stream_handle, handoff_ev, done_ev)
+        return
     last_sc_off = op.compact_spec[2] if (op.use_segmented_dma and op.compact_spec is not None) else None
     _run_on_aux_scratch_views(
         op, source, compact_buf,
@@ -1422,6 +1701,7 @@ def _weight_dma_gather_unpack_qb_views_compact(
             q_lora_rank=q_lora_rank, full_q_m_tiles=full_q_m_tiles,
             local_q_m_tiles=local_q_m_tiles, q_k_tiles=q_k_tiles,
             asym_last_rank=asym_last_rank, last_sc_offset_bytes=last_sc_off,
+            evict_first=op.unpack_evict_first,
         ),
         stream_handle, handoff_ev, done_ev,
     )
@@ -1462,6 +1742,20 @@ def _weight_dma_gather_unpack_woa_views(
     dma_done_ev: int = -1,
 ) -> None:
     op = _WEIGHT_OPS[op_handle]
+    if (
+        op.direct_dst_wg
+        and source.is_cuda
+        and _runtime_supports_direct_dst_targets(op.gather.runtime)
+    ):
+        targets = _woa_direct_dst_targets(
+            woa_vals_out, woa_sc_out,
+            world=world, o_groups=o_groups, local_groups=local_groups,
+            o_lora_rank=o_lora_rank, group_width=group_width,
+            wo_a_m_tiles=wo_a_m_tiles, wo_a_k_tiles=wo_a_k_tiles,
+            asym_last_rank=asym_last_rank,
+        )
+        _run_on_aux_direct_dst_targets(op, source, None, targets, stream_handle, handoff_ev, done_ev)
+        return
     last_sc_off = op.compact_spec[2] if (op.use_segmented_dma and op.compact_spec is not None) else None
     _run_on_aux_scratch_views(
         op, source, None,
@@ -1471,6 +1765,7 @@ def _weight_dma_gather_unpack_woa_views(
             o_lora_rank=o_lora_rank, group_width=group_width,
             wo_a_m_tiles=wo_a_m_tiles, wo_a_k_tiles=wo_a_k_tiles,
             asym_last_rank=asym_last_rank, last_sc_offset_bytes=last_sc_off,
+            evict_first=op.unpack_evict_first,
         ),
         stream_handle, handoff_ev, done_ev,
         unpack_stream_handle=unpack_stream_handle,
@@ -1515,6 +1810,20 @@ def _weight_dma_gather_unpack_woa_views_compact(
     dma_done_ev: int = -1,
 ) -> None:
     op = _WEIGHT_OPS[op_handle]
+    if (
+        op.direct_dst_wg
+        and source.is_cuda
+        and _runtime_supports_direct_dst_targets(op.gather.runtime)
+    ):
+        targets = _woa_direct_dst_targets(
+            woa_vals_out, woa_sc_out,
+            world=world, o_groups=o_groups, local_groups=local_groups,
+            o_lora_rank=o_lora_rank, group_width=group_width,
+            wo_a_m_tiles=wo_a_m_tiles, wo_a_k_tiles=wo_a_k_tiles,
+            asym_last_rank=asym_last_rank,
+        )
+        _run_on_aux_direct_dst_targets(op, source, compact_buf, targets, stream_handle, handoff_ev, done_ev)
+        return
     last_sc_off = op.compact_spec[2] if (op.use_segmented_dma and op.compact_spec is not None) else None
     _run_on_aux_scratch_views(
         op, source, compact_buf,
@@ -1524,6 +1833,7 @@ def _weight_dma_gather_unpack_woa_views_compact(
             o_lora_rank=o_lora_rank, group_width=group_width,
             wo_a_m_tiles=wo_a_m_tiles, wo_a_k_tiles=wo_a_k_tiles,
             asym_last_rank=asym_last_rank, last_sc_offset_bytes=last_sc_off,
+            evict_first=op.unpack_evict_first,
         ),
         stream_handle, handoff_ev, done_ev,
         unpack_stream_handle=unpack_stream_handle,
@@ -1574,6 +1884,7 @@ def _weight_dma_gather_unpack_wob_views(
             full_o_cols=full_o_cols, wo_b_m_tiles=wo_b_m_tiles,
             local_wo_b_k_tiles=local_wo_b_k_tiles, full_wo_b_k_tiles=full_wo_b_k_tiles,
             asym_last_rank=asym_last_rank,
+            evict_first=op.unpack_evict_first,
         ),
         stream_handle, handoff_ev, done_ev, pre_unpack_wait_ev=pre_unpack_wait_ev,
     )
@@ -1622,6 +1933,7 @@ def _weight_dma_gather_unpack_wob_views_compact(
             full_o_cols=full_o_cols, wo_b_m_tiles=wo_b_m_tiles,
             local_wo_b_k_tiles=local_wo_b_k_tiles, full_wo_b_k_tiles=full_wo_b_k_tiles,
             asym_last_rank=asym_last_rank,
+            evict_first=op.unpack_evict_first,
         ),
         stream_handle, handoff_ev, done_ev, pre_unpack_wait_ev=pre_unpack_wait_ev,
     )
@@ -1632,6 +1944,154 @@ def _fake_weight_dma_gather_unpack_wob_views_compact(
     source, compact_buf, wob_vals_out, wob_sc_out, channel_token, dependencies, op_handle,
     world, hidden_size, local_o_cols, full_o_cols, wo_b_m_tiles, local_wo_b_k_tiles, full_wo_b_k_tiles,
     stream_handle, handoff_ev, done_ev, asym_last_rank=True, pre_unpack_wait_ev=-1,
+):
+    pass
+
+
+def _run_on_aux_scratch_views_dma_only(
+    op: _WeightGatherOp,
+    source: torch.Tensor,
+    compact_buf: torch.Tensor | None,
+    stream_handle: int,
+    handoff_ev: int,
+) -> None:
+    """Enqueue only ``wo_b`` P2P DMA into IPC scratch on ``aux`` without launching unpack yet."""
+    if not source.is_cuda or stream_handle == 0:
+        op._pending_dma_views = _exec_gather_to_scratch(op, source, compact_buf)
+        return
+    main = torch.cuda.current_stream(source.device)
+    aux = torch.cuda.ExternalStream(stream_handle, device=source.device)
+    if handoff_ev >= 0:
+        ev = _WEIGHT_EVENTS[handoff_ev].get()
+        ev.record(main)
+        aux.wait_event(ev)
+    else:
+        aux.wait_stream(main)
+    with torch.cuda.stream(aux):
+        op._pending_dma_views = _exec_gather_to_scratch(op, source, compact_buf)
+
+
+@torch.library.custom_op(
+    "flare::weight_dma_gather_wob_views_dma_only",
+    mutates_args=("channel_token",),
+)
+def _weight_dma_gather_wob_views_dma_only(
+    source: torch.Tensor,
+    channel_token: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    op_handle: int,
+    stream_handle: int,
+    handoff_ev: int,
+) -> None:
+    del channel_token, dependencies
+    op = _WEIGHT_OPS[op_handle]
+    _run_on_aux_scratch_views_dma_only(op, source, None, stream_handle, handoff_ev)
+
+
+@_weight_dma_gather_wob_views_dma_only.register_fake
+def _fake_weight_dma_gather_wob_views_dma_only(
+    source, channel_token, dependencies, op_handle, stream_handle, handoff_ev,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::weight_dma_gather_wob_views_dma_only_compact",
+    mutates_args=("compact_buf", "channel_token"),
+)
+def _weight_dma_gather_wob_views_dma_only_compact(
+    source: torch.Tensor,
+    compact_buf: torch.Tensor,
+    channel_token: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    op_handle: int,
+    stream_handle: int,
+    handoff_ev: int,
+) -> None:
+    del channel_token, dependencies
+    op = _WEIGHT_OPS[op_handle]
+    _run_on_aux_scratch_views_dma_only(op, source, compact_buf, stream_handle, handoff_ev)
+
+
+@_weight_dma_gather_wob_views_dma_only_compact.register_fake
+def _fake_weight_dma_gather_wob_views_dma_only_compact(
+    source, compact_buf, channel_token, dependencies, op_handle, stream_handle, handoff_ev,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::weight_dma_unpack_wob_views_on_aux",
+    mutates_args=("wob_vals_out", "wob_sc_out", "channel_token"),
+)
+def _weight_dma_unpack_wob_views_on_aux(
+    source: torch.Tensor,
+    wob_vals_out: torch.Tensor,
+    wob_sc_out: torch.Tensor,
+    channel_token: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    op_handle: int,
+    world: int,
+    hidden_size: int,
+    local_o_cols: int,
+    full_o_cols: int,
+    wo_b_m_tiles: int,
+    local_wo_b_k_tiles: int,
+    full_wo_b_k_tiles: int,
+    stream_handle: int,
+    handoff_ev: int,
+    done_ev: int,
+    asym_last_rank: bool = False,
+) -> None:
+    """Gate ``_fused_unpack_wob_views3_kernel`` on ``aux`` after ``attn_hc(B)`` on ``main``."""
+    del channel_token, dependencies
+    op = _WEIGHT_OPS[op_handle]
+
+    def _run_unpack():
+        views = op._pending_dma_views
+        op._pending_dma_views = None
+        if views is None:
+            views = _exec_gather_to_scratch(op, source, None)
+        try:
+            _copy_unpack_wob_views(
+                views,
+                wob_vals_out,
+                wob_sc_out,
+                world=world,
+                hidden_size=hidden_size,
+                local_o_cols=local_o_cols,
+                full_o_cols=full_o_cols,
+                wo_b_m_tiles=wo_b_m_tiles,
+                local_wo_b_k_tiles=local_wo_b_k_tiles,
+                full_wo_b_k_tiles=full_wo_b_k_tiles,
+                asym_last_rank=asym_last_rank,
+                evict_first=op.unpack_evict_first,
+            )
+        finally:
+            _release_gather_scratch(op)
+
+    if not source.is_cuda or stream_handle == 0:
+        _run_unpack()
+        return
+    main = torch.cuda.current_stream(source.device)
+    aux = torch.cuda.ExternalStream(stream_handle, device=source.device)
+    if handoff_ev >= 0:
+        ev = _WEIGHT_EVENTS[handoff_ev].get()
+        ev.record(main)
+        aux.wait_event(ev)
+    else:
+        aux.wait_stream(main)
+    with torch.cuda.stream(aux):
+        _run_unpack()
+        if done_ev >= 0:
+            _WEIGHT_EVENTS[done_ev].get().record(aux)
+
+
+@_weight_dma_unpack_wob_views_on_aux.register_fake
+def _fake_weight_dma_unpack_wob_views_on_aux(
+    source, wob_vals_out, wob_sc_out, channel_token, dependencies, op_handle,
+    world, hidden_size, local_o_cols, full_o_cols, wo_b_m_tiles, local_wo_b_k_tiles, full_wo_b_k_tiles,
+    stream_handle, handoff_ev, done_ev, asym_last_rank=False,
 ):
     pass
 
@@ -2533,6 +2993,7 @@ class PendingDS41WobGather:
     woa_pack_bufs: tuple[torch.Tensor, ...] = ()
     static_wob: object | None = None
     woa_waited: bool = False
+    deferred_unpack_args: tuple | None = None
 
     @property
     def woa_buffers(self) -> list[torch.Tensor]:
@@ -3313,6 +3774,9 @@ class _BoundLayerSlot:
         "ev_qb_done",
         "ev_woa_done",
         "ev_woa_dma_done",
+        "wob_op",
+        "phased_wob_op",
+        "has_precompacted_wob",
     )
 
     def __init__(
@@ -3327,6 +3791,9 @@ class _BoundLayerSlot:
         ev_qb_done: _WeightEventSlot,
         ev_woa_done: _WeightEventSlot,
         ev_woa_dma_done: _WeightEventSlot,
+        wob_op: _WeightGatherOp | None = None,
+        phased_wob_op: _WeightGatherOp | None = None,
+        has_precompacted_wob: bool = False,
         rebase: bool = False,
     ):
         self.views = tuple(rebase_view(t) for t in views) if rebase else tuple(views)
@@ -3338,6 +3805,9 @@ class _BoundLayerSlot:
         self.ev_qb_done = ev_qb_done
         self.ev_woa_done = ev_woa_done
         self.ev_woa_dma_done = ev_woa_dma_done
+        self.wob_op = wob_op
+        self.phased_wob_op = phased_wob_op
+        self.has_precompacted_wob = bool(has_precompacted_wob)
 
     def rebased(self) -> "_BoundLayerSlot":
         """Return a shallow copy whose tensor views are rebased to ``storage_offset=0``."""
@@ -3351,6 +3821,9 @@ class _BoundLayerSlot:
             ev_qb_done=self.ev_qb_done,
             ev_woa_done=self.ev_woa_done,
             ev_woa_dma_done=self.ev_woa_dma_done,
+            wob_op=self.wob_op,
+            phased_wob_op=self.phased_wob_op,
+            has_precompacted_wob=self.has_precompacted_wob,
             rebase=True,
         )
 
@@ -3799,6 +4272,12 @@ class DS41AttentionWeightGatherer:
         self._use_all_gather_to_dst = bool(
             self.wg_decouple_wob and _runtime_supports_all_gather_to_dst(runtime)
         )
+        self._direct_dst_wg_enabled = bool(
+            self.policy.direct_dst_wg
+            and not self.is_roce
+            and _runtime_supports_direct_dst_targets(runtime)
+        )
+        self._unpack_evict_first = bool(self.policy.unpack_evict_first)
         self._asym_segmented_keys: set[str] = {
             pkey
             for pkey, (_, cspec) in self._asym_specs.items()
@@ -3822,6 +4301,28 @@ class DS41AttentionWeightGatherer:
             key: tuple((r0, r1, self._ops[(r1 - r0, row_widths_bf16[key])]) for r0, r1 in slices)
             for key, slices in self.window_slice_plan.items()
         }
+        n_layers = len(layer_weights)
+        req_precompact_layers, wob_hiprio_compact = _precompact_wob_config(
+            self.policy.precompact_wob_mode, n_layers
+        )
+        can_precompact_wob = bool(
+            "wob" in self._asym_specs
+            and "wob" in packed_specs
+            and self.prepack_enabled
+            and not self.is_roce
+            and _runtime_supports_segmented_all_gather(runtime)
+        )
+        self._precompact_wob_layers: frozenset[int] = (
+            frozenset(
+                i
+                for i in req_precompact_layers
+                if i not in self.replicated_wob and "wob" in self._prepacked_layer_bufs[i]
+            )
+            if can_precompact_wob
+            else frozenset()
+        )
+        self._wob_hiprio_compact = bool(wob_hiprio_compact and "wob" in self._asym_specs)
+
         self._packed_ops: dict[str, tuple[int, int, int, int, int, int, _WeightGatherOp]] = {}
         for pkey, (v_idx, v_r0, v_r1, s_idx, s_r0, s_r1, sh) in packed_specs.items():
             if pkey in self._asym_specs:
@@ -3838,6 +4339,7 @@ class DS41AttentionWeightGatherer:
                     compact_buf=None,
                     use_segmented_dma=pkey in self._asym_segmented_keys,
                     use_all_gather_to_dst=bool(pkey == "woa" and self._use_all_gather_to_dst),
+                    hiprio_compact=bool(pkey == "wob" and self._wob_hiprio_compact),
                 )
             elif pkey == "woa" and self._use_all_gather_to_dst:
                 op = self._get_or_create_op(
@@ -3870,7 +4372,43 @@ class DS41AttentionWeightGatherer:
         else:
             self._phased_wob_op = None
 
-        n_layers = len(layer_weights)
+        # Statically pre-compact frozen Rank-(W-1) ``wo_b`` weight/scale buffers ONCE
+        # across graphs for selected layers (cached on ``wo_b`` owner; 0 B extra pool0).
+        self._precompacted_wob_ops: dict[int, _WeightGatherOp] = {}
+        if self._precompact_wob_layers:
+            wob_sh = packed_specs["wob"][6]
+            wob_shard_bytes, wob_compact_spec = self._asym_specs["wob"]
+            for i in sorted(self._precompact_wob_layers):
+                precomp_src: torch.Tensor | None = None
+                if is_last_rank:
+                    wob_owner = layer_weights[i]["output"].wo_b
+                    src_wob = self._prepacked_layer_bufs[i]["wob"]
+                    cached = getattr(wob_owner, "_precompacted_wob", None)
+                    if (
+                        isinstance(cached, torch.Tensor)
+                        and cached.device == src_wob.device
+                        and cached.dtype == torch.uint8
+                        and getattr(wob_owner, "_precompacted_wob_spec", None) == wob_compact_spec
+                    ):
+                        precomp_src = cached
+                    else:
+                        precomp_src = _precompact_wob_last_rank(src_wob, wob_compact_spec)
+                        object.__setattr__(wob_owner, "_precompacted_wob", precomp_src)
+                        object.__setattr__(wob_owner, "_precompacted_wob_spec", wob_compact_spec)
+                    record_numeric_tensor(precomp_src)
+                self._precompacted_wob_ops[i] = self._get_or_create_op(
+                    wob_sh,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name,
+                    asym_tag=f"wob_precompact_l{i}",
+                    shard_bytes_per_rank=wob_shard_bytes,
+                    compact_spec=None,
+                    compact_buf=None,
+                    precompacted_src=precomp_src,
+                )
+
         self._ev_handoff = _WeightEventSlot()
         self._ev_qb_woa_done = tuple(_WeightEventSlot() for _ in range(n_layers))
         self._ev_wob_done = tuple(_WeightEventSlot() for _ in range(n_layers))
@@ -3889,6 +4427,11 @@ class DS41AttentionWeightGatherer:
                 ev_qb_done=self._ev_qb_done[i],
                 ev_woa_done=self._ev_woa_done[i],
                 ev_woa_dma_done=self._ev_woa_dma_done[i],
+                wob_op=self._precompacted_wob_ops.get(i),
+                phased_wob_op=(
+                    self._precompacted_wob_ops.get(i) if self._phased_wob_asym else None
+                ),
+                has_precompacted_wob=(i in self._precompacted_wob_ops),
             )
             for i in range(n_layers)
         )
@@ -3945,6 +4488,8 @@ class DS41AttentionWeightGatherer:
         compact_buf: torch.Tensor | None = None,
         use_segmented_dma: bool = False,
         use_all_gather_to_dst: bool = False,
+        precompacted_src: torch.Tensor | None = None,
+        hiprio_compact: bool = False,
     ) -> _WeightGatherOp:
         op_key = src_shape if asym_tag is None else (src_shape, asym_tag)
         if op_key in self._ops:
@@ -3981,6 +4526,10 @@ class DS41AttentionWeightGatherer:
             compact_buf=compact_buf,
             use_segmented_dma=use_segmented_dma,
             use_all_gather_to_dst=use_all_gather_to_dst,
+            precompacted_src=precompacted_src,
+            hiprio_compact=hiprio_compact,
+            direct_dst_wg=self._direct_dst_wg_enabled,
+            unpack_evict_first=self._unpack_evict_first,
         )
         self._ops[op_key] = op
         return op
@@ -4041,9 +4590,16 @@ class DS41AttentionWeightGatherer:
 
     def _wob_op_for_layer(self, layer_index: int, *, phased: bool = False) -> _WeightGatherOp:
         """Return the ``wob`` gather op for ``layer_index``."""
+        slot = self._layer_slot(layer_index)
         if phased:
-            return self._phased_wob_op
-        return self._packed_ops["wob"][6]
+            return slot.phased_wob_op if slot.phased_wob_op is not None else self._phased_wob_op
+        return slot.wob_op if slot.wob_op is not None else self._packed_ops["wob"][6]
+
+    def _wob_compact_bytes(self, layer_index: int, wob_asym: bool) -> int:
+        """Return forward-local compact buffer bytes for ``wo_b`` (0 when statically pre-compacted)."""
+        if not wob_asym or self._layer_slot(layer_index).has_precompacted_wob:
+            return 0
+        return self._asym_compact_bytes.get("wob", 0)
 
     def _prepacked_src(self, layer_index: int, pkey: str, *, asym: bool = True) -> torch.Tensor | None:
         """Return the prepacked slice for ``(layer_index, pkey)``."""
@@ -4088,8 +4644,14 @@ class DS41AttentionWeightGatherer:
             if key in pair_by_vkey:
                 pkey, skey = pair_by_vkey[key]
                 v_idx, v_r0, v_r1, s_idx, s_r0, s_r1, op = self._packed_ops[pkey]
+                if pkey == "wob":
+                    op = self._wob_op_for_layer(layer_index, phased=False)
                 prepacked = self._prepacked_src(layer_index, pkey, asym=(pkey in self._asym_packed_keys))
-                compact_bytes = self._asym_compact_bytes.get(pkey, 0)
+                compact_bytes = (
+                    self._wob_compact_bytes(layer_index, pkey in self._asym_packed_keys)
+                    if pkey == "wob"
+                    else self._asym_compact_bytes.get(pkey, 0)
+                )
                 if prepacked is not None:
                     dst_buf = torch.empty(op.dst_shape, dtype=torch.bfloat16, device=prepacked.device)
                     allocated[key] = (dst_buf,)
@@ -4485,12 +5047,15 @@ class DS41AttentionWeightGatherer:
         *,
         channel_token: torch.Tensor,
         phased: bool = False,
+        defer_unpack: bool = False,
     ) -> PendingDS41WobGather:
         """Launch ``wo_b`` DMA on ``aux`` (unpack directly from scratch views when enabled).
 
         Used for both Layer 0 cold-start Phase 2b (``phased=False``) and
         phased ``MLA Half-A`` when ``wo_a`` was already gathered in Layer ``L-1`` ``FFN B``
         (``phased=True``, matching ``start_wo``'s ``_phased_wob_asym`` and per-layer op).
+        When ``defer_unpack=True``, enqueues only the P2P DMA on ``aux`` so the caller can gate
+        ``_fused_unpack_wob_views3_kernel`` via :meth:`start_wo_b_unpack` after ``attn_hc(B)``.
         """
         slot = self._layer_slot(layer_index)
         done_ev = slot.ev_wob_done
@@ -4511,10 +5076,35 @@ class DS41AttentionWeightGatherer:
             wob_op = self._wob_op_for_layer(layer_index, phased=phased)
             wob_vals_out = torch.empty((g.hidden_size, g.full_o_cols), dtype=torch.float8_e4m3fn, device=dev)
             wob_sc_out = torch.empty((1, g.wo_b_m_tiles, g.full_wo_b_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
-            wob_compact_bytes = self._asym_compact_bytes.get("wob", 0) if wob_asym else 0
+            wob_compact_bytes = self._wob_compact_bytes(layer_index, wob_asym)
             handoff_handle = self._ev_handoff.handle if self.use_aux_stream else -1
             done_handle = done_ev.handle if self.use_aux_stream else -1
             pack_bufs: tuple[torch.Tensor, ...] = ()
+            if defer_unpack and self.use_aux_stream:
+                if wob_compact_bytes > 0:
+                    compact_buf = torch.empty((wob_compact_bytes,), dtype=torch.uint8, device=dev)
+                    pack_bufs = (compact_buf,)
+                    _weight_dma_gather_wob_views_dma_only_compact(
+                        wob_pre, compact_buf, channel_token, dependencies,
+                        wob_op.handle, self.stream_handle, handoff_handle,
+                    )
+                else:
+                    _weight_dma_gather_wob_views_dma_only(
+                        wob_pre, channel_token, dependencies,
+                        wob_op.handle, self.stream_handle, handoff_handle,
+                    )
+                return PendingDS41WobGather(
+                    layer_index=layer_index,
+                    wob_vals_bufs=(),
+                    wob_sc_bufs=(),
+                    done_ev=done_ev,
+                    wob_vals_out=wob_vals_out,
+                    wob_sc_out=wob_sc_out,
+                    wob_packed=True,
+                    pack_bufs=pack_bufs,
+                    wob_asym=wob_asym,
+                    deferred_unpack_args=(wob_pre, wob_op.handle, wob_asym, channel_token),
+                )
             if wob_compact_bytes > 0:
                 compact_buf = torch.empty((wob_compact_bytes,), dtype=torch.uint8, device=dev)
                 pack_bufs = (compact_buf,)
@@ -4795,7 +5385,7 @@ class DS41AttentionWeightGatherer:
             pack_bufs: list[torch.Tensor] = []
             handoff_handle = self._ev_handoff.handle if self.use_aux_stream else -1
             woa_compact_bytes = self._asym_compact_bytes.get("woa", 0)
-            wob_compact_bytes = self._asym_compact_bytes.get("wob", 0) if wob_asym else 0
+            wob_compact_bytes = self._wob_compact_bytes(layer_index, wob_asym)
             woa_dst_bytes = woa_op.dst_shape[0] * woa_op.dst_shape[1] * 2
             decouple_wob = bool(
                 self._wob_double_buf_static
@@ -5019,7 +5609,7 @@ class DS41AttentionWeightGatherer:
             # Step 3 (aux): Gather wo_b into wob_raw (overlapping Step 2 when double-buffered).
             wob_done_handle = done_ev.handle if self.use_aux_stream else -1
             wob_deps = [woa_vals_out, woa_sc_out]
-            wob_compact_bytes = self._asym_compact_bytes.get("wob", 0) if wob_asym else 0
+            wob_compact_bytes = self._wob_compact_bytes(layer_index, wob_asym)
             wob_compact_buf = None
             if wob_compact_bytes > 0:
                 wob_compact_buf = torch.empty((wob_compact_bytes,), dtype=torch.uint8, device=dev)
@@ -5203,6 +5793,43 @@ class DS41AttentionWeightGatherer:
             values_tiled=None,
         )
 
+    def start_wo_b_unpack(
+        self,
+        pending: PendingDS41WobGather,
+        dependencies: list[torch.Tensor],
+        *,
+        channel_token: torch.Tensor | None = None,
+    ) -> PendingDS41WobGather:
+        """Enqueue deferred ``_fused_unpack_wob_views3_kernel`` on ``aux`` gated after ``dependencies`` on ``main``."""
+        d_args = getattr(pending, "deferred_unpack_args", None)
+        if d_args is None:
+            return pending
+        wob_pre, op_handle, wob_asym, stored_tok = d_args
+        eff_tok = stored_tok if channel_token is None else channel_token
+        g = self.geom
+        handoff_handle = self._ev_handoff.handle if self.use_aux_stream else -1
+        done_handle = pending.done_ev.handle if self.use_aux_stream else -1
+        _weight_dma_unpack_wob_views_on_aux(
+            wob_pre,
+            pending.wob_vals_out,
+            pending.wob_sc_out,
+            eff_tok,
+            list(dependencies),
+            op_handle,
+            g.world,
+            g.hidden_size,
+            g.local_o_cols,
+            g.full_o_cols,
+            g.wo_b_m_tiles,
+            g.local_wo_b_k_tiles,
+            g.full_wo_b_k_tiles,
+            self.stream_handle,
+            handoff_handle,
+            done_handle,
+            wob_asym,
+        )
+        return replace(pending, deferred_unpack_args=None)
+
     def finish_wo_b_only(
         self,
         pending: PendingDS41WobGather,
@@ -5213,6 +5840,8 @@ class DS41AttentionWeightGatherer:
 
         if pending.static_wob is not None:
             return pending.static_wob
+        if getattr(pending, "deferred_unpack_args", None) is not None:
+            pending = self.start_wo_b_unpack(pending, dependencies)
         wob_bufs = pending.wob_buffers
         if self.use_aux_stream:
             wait_deps = [*dependencies, *pending.raw_wob_only_buffers]

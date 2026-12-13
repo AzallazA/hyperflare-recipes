@@ -223,7 +223,7 @@ class DeliveredFP8Projection(nn.Module):
                 or scales.dtype != torch.int32 or scales.device != values.device
                 or scales.shape != (values.shape[0], values.shape[1] // 128)):
             raise ValueError("delivered projection requires reference-packed FP8 weights and int32 scales")
-        max_intervals = timings.timestamps.shape[1] // 3
+        max_intervals = getattr(timings, "intervals", timings.timestamps.shape[1] // 3)
         if ready_parts is not None or intervals is not None:
             if ready is not None or interval is not None or ready_parts is None or intervals is None:
                 raise ValueError("split delivered projection requires ready_parts and intervals without scalar ready/interval")
