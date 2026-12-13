@@ -21,6 +21,7 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 DEFAULT_HOST_EMBED_MAX_CTAS = 128
+DEFAULT_HOST_EMBED_OVERLAP_MAX_CTAS = 48
 
 
 def sharded_gather_grid_size(shard_tokens: int, *, max_ctas: int = DEFAULT_HOST_EMBED_MAX_CTAS) -> int:
@@ -28,6 +29,13 @@ def sharded_gather_grid_size(shard_tokens: int, *, max_ctas: int = DEFAULT_HOST_
     total_rows = 2 * int(shard_tokens)
     cap = int(max_ctas)
     return total_rows if cap <= 0 else min(total_rows, cap)
+
+
+def half_gather_grid_size(shard_tokens: int, *, max_ctas: int = DEFAULT_HOST_EMBED_MAX_CTAS) -> int:
+    """Return the bounded persistent grid size for ``_gather_host_rows_half``."""
+    rows = int(shard_tokens)
+    cap = int(max_ctas)
+    return rows if cap <= 0 else min(rows, cap)
 
 
 @triton.jit
@@ -105,22 +113,111 @@ def _gather_host_rows_sharded(
         out_ptr = tl.where(is_b, out_b, out_a)
         row_out_base = local_row.to(tl.int64) * (STREAMS * WIDTH)
         src_base = token * STRIDE
-        for col0 in tl.static_range(0, WIDTH, BLOCK):
-            cols = col0 + tl.arange(0, BLOCK)
-            inside = cols < WIDTH
-            values = tl.load(
-                table + src_base + cols,
-                mask=inside & active,
-                other=0.0,
-                eviction_policy="evict_first",
-            )
+        if WIDTH == 5 * BLOCK:
+            c0 = tl.arange(0, BLOCK)
+            c1 = BLOCK + c0
+            c2 = 2 * BLOCK + c0
+            c3 = 3 * BLOCK + c0
+            c4 = 4 * BLOCK + c0
+            m_load = (c0 < BLOCK) & active
+            v0 = tl.load(table + src_base + c0, mask=m_load, other=0.0, eviction_policy="evict_first")
+            v1 = tl.load(table + src_base + c1, mask=m_load, other=0.0, eviction_policy="evict_first")
+            v2 = tl.load(table + src_base + c2, mask=m_load, other=0.0, eviction_policy="evict_first")
+            v3 = tl.load(table + src_base + c3, mask=m_load, other=0.0, eviction_policy="evict_first")
+            v4 = tl.load(table + src_base + c4, mask=m_load, other=0.0, eviction_policy="evict_first")
             for s in tl.static_range(STREAMS):
-                tl.store(
-                    out_ptr + row_out_base + s * WIDTH + cols,
-                    values,
-                    mask=inside,
+                s_base = row_out_base + s * WIDTH
+                tl.store(out_ptr + s_base + c0, v0, eviction_policy="evict_first")
+                tl.store(out_ptr + s_base + c1, v1, eviction_policy="evict_first")
+                tl.store(out_ptr + s_base + c2, v2, eviction_policy="evict_first")
+                tl.store(out_ptr + s_base + c3, v3, eviction_policy="evict_first")
+                tl.store(out_ptr + s_base + c4, v4, eviction_policy="evict_first")
+        else:
+            for col0 in tl.static_range(0, WIDTH, BLOCK):
+                cols = col0 + tl.arange(0, BLOCK)
+                inside = cols < WIDTH
+                values = tl.load(
+                    table + src_base + cols,
+                    mask=inside & active,
+                    other=0.0,
                     eviction_policy="evict_first",
                 )
+                for s in tl.static_range(STREAMS):
+                    tl.store(
+                        out_ptr + row_out_base + s * WIDTH + cols,
+                        values,
+                        mask=inside,
+                        eviction_policy="evict_first",
+                    )
+
+
+@triton.jit
+def _gather_host_rows_half(
+    table,
+    ids,
+    count,
+    offset,
+    out,
+    capacity,
+    table_rows,
+    SHARD_ROWS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    STREAMS: tl.constexpr,
+    HAS_COUNT: tl.constexpr,
+    GRID_SIZE: tl.constexpr,
+):
+    """Pipelined 16-byte streaming (.cs) host embedding gather for a single microbatch half."""
+    pid = tl.program_id(0)
+    live = capacity
+    if HAS_COUNT:
+        live = tl.minimum(tl.maximum(tl.load(count).to(tl.int32), 0), capacity)
+    off_val = tl.load(offset)
+    for local_row in range(pid, SHARD_ROWS, GRID_SIZE):
+        global_row = off_val + local_row
+        active = (global_row >= 0) & (global_row < live)
+        safe_row = tl.minimum(tl.maximum(global_row, 0), capacity - 1)
+        token = tl.load(ids + safe_row).to(tl.int64)
+        token = tl.minimum(tl.maximum(token, 0), table_rows - 1)
+        row_out_base = local_row.to(tl.int64) * (STREAMS * WIDTH)
+        src_base = token * STRIDE
+        if WIDTH == 5 * BLOCK:
+            c0 = tl.arange(0, BLOCK)
+            c1 = BLOCK + c0
+            c2 = 2 * BLOCK + c0
+            c3 = 3 * BLOCK + c0
+            c4 = 4 * BLOCK + c0
+            m_load = (c0 < BLOCK) & active
+            v0 = tl.load(table + src_base + c0, mask=m_load, other=0.0, eviction_policy="evict_first")
+            v1 = tl.load(table + src_base + c1, mask=m_load, other=0.0, eviction_policy="evict_first")
+            v2 = tl.load(table + src_base + c2, mask=m_load, other=0.0, eviction_policy="evict_first")
+            v3 = tl.load(table + src_base + c3, mask=m_load, other=0.0, eviction_policy="evict_first")
+            v4 = tl.load(table + src_base + c4, mask=m_load, other=0.0, eviction_policy="evict_first")
+            for s in tl.static_range(STREAMS):
+                s_base = row_out_base + s * WIDTH
+                tl.store(out + s_base + c0, v0, eviction_policy="evict_first")
+                tl.store(out + s_base + c1, v1, eviction_policy="evict_first")
+                tl.store(out + s_base + c2, v2, eviction_policy="evict_first")
+                tl.store(out + s_base + c3, v3, eviction_policy="evict_first")
+                tl.store(out + s_base + c4, v4, eviction_policy="evict_first")
+        else:
+            for col0 in tl.static_range(0, WIDTH, BLOCK):
+                cols = col0 + tl.arange(0, BLOCK)
+                inside = cols < WIDTH
+                values = tl.load(
+                    table + src_base + cols,
+                    mask=inside & active,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                for s in tl.static_range(STREAMS):
+                    tl.store(
+                        out + row_out_base + s * WIDTH + cols,
+                        values,
+                        mask=inside,
+                        eviction_policy="evict_first",
+                    )
 
 
 def device_noise_row(table: torch.Tensor, token: int) -> torch.Tensor:
@@ -142,6 +239,7 @@ class HostRowGather:
         rows: int,
         noise_token: int | None = None,
         max_ctas: int = DEFAULT_HOST_EMBED_MAX_CTAS,
+        overlap_max_ctas: int = DEFAULT_HOST_EMBED_OVERLAP_MAX_CTAS,
     ):
         if table.ndim != 2 or table.stride(1) != 1 or table.stride(0) < table.shape[1]:
             raise ValueError("host row gather needs a [table_rows, width] table with contiguous rows")
@@ -155,6 +253,7 @@ class HostRowGather:
         self.rows = rows
         self.noise_token = noise_token
         self.max_ctas = int(max_ctas)
+        self.overlap_max_ctas = int(overlap_max_ctas)
         self.noise_row = None if noise_token is None else device_noise_row(table, int(noise_token))
 
     def run_into(self, ids: torch.Tensor, num_rows: torch.Tensor | None, out: torch.Tensor) -> torch.Tensor:
@@ -287,3 +386,117 @@ class HostRowGather:
             else:
                 out_t.copy_(vals[:, None, :].expand(-1, streams, -1))
         return out_a, out_b
+
+    def gather_half(
+        self,
+        ids: torch.Tensor,
+        num_rows: torch.Tensor | None,
+        offset: torch.Tensor,
+        shard_tokens: int,
+        *,
+        streams: int = 1,
+        max_ctas: int | None = None,
+    ) -> torch.Tensor:
+        """Gather a single microbatch half directly over PCIe with pipelined 16B loads."""
+        if ids.ndim != 1 or ids.numel() != self.rows or ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"host row gather expects {self.rows} flat Int32/Int64 ids")
+        if streams not in (1, 4):
+            raise ValueError(f"sharded host row gather supports streams in (1, 4), got {streams}")
+        table = self.table
+        width = table.shape[1]
+        out_shape = (shard_tokens, width) if streams == 1 else (shard_tokens, streams, width)
+        out = torch.empty(out_shape, dtype=table.dtype, device=ids.device)
+        eff_ctas = self.max_ctas if max_ctas is None else int(max_ctas)
+        if out.is_cuda:
+            count = ids if num_rows is None else num_rows
+            block = 1024 if width >= 1024 else triton.next_power_of_2(width)
+            grid_size = half_gather_grid_size(shard_tokens, max_ctas=eff_ctas)
+            torch.library.wrap_triton(_gather_host_rows_half)[(grid_size,)](
+                table,
+                ids,
+                count,
+                offset,
+                out,
+                self.rows,
+                table.shape[0],
+                SHARD_ROWS=shard_tokens,
+                WIDTH=width,
+                STRIDE=table.stride(0),
+                BLOCK=block,
+                STREAMS=streams,
+                HAS_COUNT=num_rows is not None,
+                GRID_SIZE=grid_size,
+                num_warps=self.NUM_WARPS,
+            )
+            return out
+        live = self.rows if num_rows is None else int(num_rows.reshape(-1)[0].clamp(0, self.rows))
+        off = int(offset.reshape(-1)[0].item())
+        rows_idx = torch.arange(off, off + shard_tokens, dtype=torch.int64, device=ids.device)
+        active = (rows_idx >= 0) & (rows_idx < live)
+        safe_idx = rows_idx.clamp(0, self.rows - 1)
+        toks = ids[safe_idx].long().clamp(0, table.shape[0] - 1)
+        vals = table[toks]
+        vals = torch.where(active[:, None], vals, torch.zeros_like(vals))
+        if streams == 1:
+            out.copy_(vals)
+        else:
+            out.copy_(vals[:, None, :].expand(-1, streams, -1))
+        return out
+
+    def run_half_into(
+        self,
+        ids: torch.Tensor,
+        num_rows: torch.Tensor | None,
+        offset: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        streams: int = 1,
+        max_ctas: int | None = None,
+    ) -> torch.Tensor:
+        """Run single-half host row gather into a caller-allocated buffer (safe on a side stream)."""
+        if ids.ndim != 1 or ids.numel() != self.rows or ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"host row gather expects {self.rows} flat Int32/Int64 ids")
+        if streams not in (1, 4):
+            raise ValueError(f"sharded host row gather supports streams in (1, 4), got {streams}")
+        table = self.table
+        width = table.shape[1]
+        shard_tokens = int(out.shape[0])
+        expected_shape = (shard_tokens, width) if streams == 1 else (shard_tokens, streams, width)
+        if tuple(out.shape) != expected_shape or out.dtype != table.dtype or not out.is_contiguous():
+            raise ValueError(f"host row gather output must be contiguous {expected_shape} {table.dtype}")
+        eff_ctas = self.overlap_max_ctas if max_ctas is None else int(max_ctas)
+        if out.is_cuda:
+            count = ids if num_rows is None else num_rows
+            block = 1024 if width >= 1024 else triton.next_power_of_2(width)
+            grid_size = half_gather_grid_size(shard_tokens, max_ctas=eff_ctas)
+            _gather_host_rows_half[(grid_size,)](
+                table,
+                ids,
+                count,
+                offset,
+                out,
+                self.rows,
+                table.shape[0],
+                SHARD_ROWS=shard_tokens,
+                WIDTH=width,
+                STRIDE=table.stride(0),
+                BLOCK=block,
+                STREAMS=streams,
+                HAS_COUNT=num_rows is not None,
+                GRID_SIZE=grid_size,
+                num_warps=self.NUM_WARPS,
+            )
+            return out
+        live = self.rows if num_rows is None else int(num_rows.reshape(-1)[0].clamp(0, self.rows))
+        off = int(offset.reshape(-1)[0].item())
+        rows_idx = torch.arange(off, off + shard_tokens, dtype=torch.int64, device=ids.device)
+        active = (rows_idx >= 0) & (rows_idx < live)
+        safe_idx = rows_idx.clamp(0, self.rows - 1)
+        toks = ids[safe_idx].long().clamp(0, table.shape[0] - 1)
+        vals = table[toks]
+        vals = torch.where(active[:, None], vals, torch.zeros_like(vals))
+        if streams == 1:
+            out.copy_(vals)
+        else:
+            out.copy_(vals[:, None, :].expand(-1, streams, -1))
+        return out
