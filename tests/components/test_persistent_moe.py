@@ -1,0 +1,198 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Host-side admission, CLI, and validation tests for persistent MoE decode."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from hyperflare_recipes.components.persistent_moe import (
+    PersistentMoeWorkspace,
+    PreparedPersistentMoeLayer,
+)
+from hyperflare_recipes.components.weights import MLPWeights
+from hyperflare_recipes.recipes.deepseek41 import recipe as ds41_recipe
+from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
+from ignition.errors import UsageError
+from ignition.parameters import ParameterContext
+from ignition.planning import Gpu
+
+
+def _gpu(capability: tuple[int, int], *, index: int = 0) -> Gpu:
+    return Gpu(
+        index=index,
+        uuid=f"GPU-{index}",
+        name="NVIDIA RTX PRO 6000" if capability == (12, 0) else "NVIDIA B300",
+        capability=capability,
+        total_bytes=96 << 30,
+        free_bytes=94 << 30,
+        integrated=False,
+    )
+
+
+def _context(
+    *,
+    capability: tuple[int, int] = (12, 0),
+    world_size: int = 4,
+    command: str = "export",
+) -> ParameterContext:
+    gpus = tuple(_gpu(capability, index=i) for i in range(world_size))
+    return ParameterContext(
+        recipe=ds41_recipe.RECIPE,
+        checkpoint=ds41_recipe.RECIPE.checkpoints[0],
+        gpus=gpus,
+        world_size=world_size,
+        command=command,
+    )
+
+
+def test_deepseek41_persistent_moe_decode_defaults_and_type_check():
+    params = ds41_recipe.RECIPE.parameters
+    assert params.persistent_moe_decode is False
+    assert PreparationConfig().persistent_moe_decode is False
+
+    enabled = replace(params, persistent_moe_decode=True)
+    cfg = PreparationConfig(parameters=enabled)
+    assert cfg.persistent_moe_decode is True
+
+    with pytest.raises(TypeError, match="persistent_moe_decode"):
+        replace(params, persistent_moe_decode=1)  # type: ignore[arg-type]
+
+
+def test_deepseek41_persistent_moe_decode_cli_flags():
+    from ignition.cli import parse_args
+    from hyperflare_recipes.recipes import recipes
+
+    all_recipes = recipes()
+    default_ns = parse_args(["export", "deepseek-v4.1-flash"], recipes=all_recipes)
+    assert getattr(default_ns, "persistent_moe_decode", None) is None
+
+    on_ns = parse_args(
+        ["export", "deepseek-v4.1-flash", "--persistent-moe-decode"],
+        recipes=all_recipes,
+    )
+    assert on_ns.persistent_moe_decode is True
+
+    off_ns = parse_args(
+        ["export", "deepseek-v4.1-flash", "--no-persistent-moe-decode"],
+        recipes=all_recipes,
+    )
+    assert off_ns.persistent_moe_decode is False
+
+
+def test_deepseek41_persistent_moe_decode_validation(tmp_path):
+    params = replace(ds41_recipe.RECIPE.parameters, persistent_moe_decode=True)
+    # Valid on SM120 resident TP4.
+    params.validate(_context(capability=(12, 0), world_size=4))
+
+    # Rejected on SM103.
+    with pytest.raises(UsageError, match="SM120 or SM121"):
+        params.validate(_context(capability=(10, 3), world_size=1))
+
+    # Rejected with steering sidecar.
+    sidecar = tmp_path / "steer.safetensors"
+    sidecar.write_bytes(b"")
+    with pytest.raises(UsageError, match="steering-sidecar"):
+        replace(params, steering_sidecar=str(sidecar)).validate(
+            _context(capability=(12, 0), world_size=4)
+        )
+
+    # Rejected on standalone offload-only export.
+    offload_only = replace(
+        params,
+        tiered_moe_offload=replace(
+            params.tiered_moe_offload, enabled=True, offload_only=True
+        ),
+    )
+    with pytest.raises(UsageError, match="enable-offload"):
+        offload_only.validate(_context(capability=(12, 0), world_size=2))
+
+
+def test_deepseek41_unified_offload_strips_persistent_moe_decode_on_offloaded_entries(
+    monkeypatch,
+):
+    from ignition.parameters import RecipeParameters
+
+    params = replace(
+        ds41_recipe.RECIPE.parameters,
+        persistent_moe_decode=True,
+        tiered_moe_offload=replace(
+            ds41_recipe.RECIPE.parameters.tiered_moe_offload,
+            enabled=True,
+            offload_only=False,
+        ),
+    )
+    ctx = _context(capability=(12, 0), world_size=4, command="export")
+    # Unified export validation admits --persistent-moe-decode.
+    params.validate(ctx)
+
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _Entry:
+        parameters: ds41_recipe.DeepSeek41Parameters
+        strip_flags: tuple[str, ...]
+
+    resident_entry = _Entry(
+        parameters=replace(
+            params,
+            tiered_moe_offload=replace(params.tiered_moe_offload, enabled=False),
+        ),
+        strip_flags=(),
+    )
+    offloaded_entry = _Entry(parameters=params, strip_flags=("--existing",))
+    monkeypatch.setattr(
+        RecipeParameters,
+        "unified_export_entries",
+        lambda self, context, *, kernel_cache, staging_dir=None: (
+            resident_entry,
+            offloaded_entry,
+        ),
+    )
+
+    entries = params.unified_export_entries(ctx, kernel_cache=None)
+    assert entries is not None and len(entries) == 2
+    assert entries[0].parameters.persistent_moe_decode is True
+    assert "--persistent-moe-decode" not in entries[0].strip_flags
+    assert entries[1].parameters.persistent_moe_decode is False
+    assert "--persistent-moe-decode" in entries[1].strip_flags
+
+
+def test_prepared_persistent_moe_supports_rejects_cpu_and_invalid_geometry():
+    dummy_shared = MLPWeights(
+        gate_up=torch.empty((1152, 5120), dtype=torch.bfloat16),
+        down=torch.empty((5120, 576), dtype=torch.bfloat16),
+    )
+    dummy_experts = SimpleNamespace(
+        num_experts=384, hidden_size=5120, intermediate_size=576
+    )
+
+    assert not PreparedPersistentMoeLayer.supports(
+        torch.device("cpu"),
+        tokens=4,
+        hidden=5120,
+        intermediate=576,
+        num_experts=384,
+        top_k=6,
+        score_func="sqrtsoftplus",
+        experts=dummy_experts,
+        shared=dummy_shared,
+    )
+
+
+def test_persistent_moe_workspace_reserves_max_bytes():
+    ws = PersistentMoeWorkspace(device=torch.device("cpu"))
+    ws.reserve_workspace(1024)
+    ws.reserve_workspace(512)
+    assert ws.workspace_nbytes == 1024
+    ws.reserve_workspace(4096)
+    assert ws.workspace_nbytes == 4096
+    buf = ws.ensure_workspace()
+    assert buf.dtype == torch.uint8 and buf.numel() == 4096
+    assert int(buf.sum().item()) == 0

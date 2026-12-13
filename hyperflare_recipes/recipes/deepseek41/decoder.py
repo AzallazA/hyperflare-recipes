@@ -33,6 +33,10 @@ from hyperflare_recipes.components.mhc_overlap import (
 )
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import RouteRecord, RouterScratch, PreparedRouter, PreparedRoutedExperts
+from hyperflare_recipes.components.persistent_moe import (
+    PersistentMoeWorkspace,
+    PreparedPersistentMoeLayer,
+)
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.preparation.examples import declaration_tensor
@@ -719,7 +723,9 @@ class PreparedLayer:
                  shard_rows=None, replicated_attention=None,
                  kv_runtime=None, engram_min_gather_chunks=1, incoming_post=None, dfly_target_layer=None,
                  shard_attention_scratch=None, window_target=None,
-                 steering: LayerSteering | None = None):
+                 steering: LayerSteering | None = None,
+                 persistent_moe_decode: bool = False,
+                 persistent_workspace: PersistentMoeWorkspace | None = None):
         s, text = scratch, pool.config.text
         self.scratch, self.carry = s, carry
         self.metadata = metadata
@@ -778,6 +784,7 @@ class PreparedLayer:
         self.ffn_packed_gather = False
         self.ffn_vals_bf16_cols = 0
         self.ffn_top_k = 0
+        self.persistent_moe = None
         self.attn_gather = None
         self.attn_gather_0 = self.attn_gather_1 = None
         self.cr_attn_gather_0 = self.cr_attn_gather_1 = None
@@ -1448,54 +1455,129 @@ class PreparedLayer:
                 else PreparedAllReduce(s.attention.output, s.attention_output, runtime=runtime,
                     coordinator=coordinator, session=session, name=name + ".attention_reduce")
             )
-            self.router_projection = UnquantizedProjection(s.ffn_hc.normalized, weights.experts.router, s.router_logits,
-                session=session, name=name + ".router")
             self.has_valid_tokens = getattr(metadata, "live_counts", None) is not None
-            self.router = PreparedRouter(s.router_logits, s.router, session=session, name=name + ".topk",
-                score_func=text["scoring_func"], renormalize=text["norm_topk_prob"],
-                routed_scaling_factor=text["routed_scaling_factor"], correction_bias=weights.experts.correction,
-                image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
-                image_mask=self.image_mask,
-                num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None)
-            self.experts = PreparedRoutedExperts(s.ffn_hc.normalized, weights.experts.experts, s.router.ids,
-                s.router.weights, s.routed, session=session, name=name + ".experts", workspace=workspace,
-                router_plan=self.router.plan)
-            if self.split_mhc:
-                ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
-                self.ffn_hc = SplitLaggedMHC(
-                    (s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
-                    ffn_weights,
-                    session=session, workspace=workspace,
-                    experts=None if use_ffn_fused_mhc else self.experts,
-                    compile_post_y=not use_ffn_fused_mhc,
-                    **options)
-                if use_ffn_fused_mhc:
-                    self.ffn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
-                        (s.attention.output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
+            use_persistent_moe = (
+                bool(persistent_moe_decode)
+                and mode in ("decode", "verify", "draft")
+                and steering is None
+                and PreparedPersistentMoeLayer.supports(
+                    s.ffn_hc.normalized.device,
+                    tokens=tokens,
+                    hidden=int(s.ffn_hc.normalized.shape[1]),
+                    intermediate=int(getattr(weights.experts.experts, "intermediate_size", 0)),
+                    num_experts=int(getattr(weights.experts.experts, "num_experts", 0)),
+                    top_k=int(s.router.ids.shape[1]),
+                    score_func=text["scoring_func"],
+                    renormalize=bool(text["norm_topk_prob"]),
+                    experts=weights.experts.experts,
+                    shared=weights.experts.shared,
+                    router=weights.experts.router,
+                    correction_bias=weights.experts.correction,
+                    world_size=1,
+                )
+            )
+            if use_persistent_moe:
+                self.router_projection = None
+                self.router = None
+                self.experts = None
+                self.shared = None
+                self.concurrent_shared = None
+                self.persistent_moe = PreparedPersistentMoeLayer(
+                    s.ffn_hc.normalized,
+                    router=weights.experts.router,
+                    correction_bias=weights.experts.correction,
+                    experts=weights.experts.experts,
+                    shared=weights.experts.shared,
+                    output=s.mlp_partial,
+                    top_k=int(s.router.ids.shape[1]),
+                    score_func=text["scoring_func"],
+                    renormalize=bool(text["norm_topk_prob"]),
+                    routed_scaling_factor=text["routed_scaling_factor"],
+                    swiglu_limit=text["swiglu_limit"],
+                    vision_correction_bias=(
+                        weights.experts.vision_correction if self.image_mask is not None else None
+                    ),
+                    image_mask=self.image_mask,
+                    num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
+                    world_size=1,
+                    session=session,
+                    name=name + ".persistent_moe",
+                    workspace=workspace,
+                    persistent_workspace=persistent_workspace,
+                )
+                if self.split_mhc:
+                    ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
+                    self.ffn_hc = SplitLaggedMHC(
+                        (s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
                         ffn_weights,
-                        runtime=runtime, session=session, norm_eps=text["rms_norm_eps"],
-                        has_addend=False, release_dependents=True, experts=self.experts,
-                    )
-                    self.attention_reduce = self.ffn_fused_mhc
-                    self.fused_mhc_runtime = runtime
+                        session=session, workspace=workspace,
+                        experts=None,
+                        compile_post_y=not use_ffn_fused_mhc,
+                        **options)
+                    if use_ffn_fused_mhc:
+                        self.ffn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
+                            (s.attention.output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
+                            ffn_weights,
+                            runtime=runtime, session=session, norm_eps=text["rms_norm_eps"],
+                            has_addend=False, release_dependents=True, experts=None,
+                        )
+                        self.attention_reduce = self.ffn_fused_mhc
+                else:
+                    self.ffn_hc = PreparedMHC((s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
+                        _mhc_weights(weights, "ffn", "ffn_norm"), s.ffn_hc, session=session, name=name + ".ffn_hc", workspace=workspace,
+                        pre_mix=s.attn_mix, pre_out=s.pre_mix, **options)
+                self.mlp_reduce = PreparedAllReduce(s.mlp_partial, s.mlp_output, runtime=runtime,
+                    coordinator=coordinator, session=session, name=name + ".mlp_reduce", has_addend=False)
+                self.post = None if defer_post else PreparedMHCPost(s.mlp_output, s.ffn_hc.residual,
+                    s.ffn_hc.post, s.ffn_hc.comb, s.residual, session=session, name=name + ".post")
             else:
-                self.ffn_hc = PreparedMHC((s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
-                    _mhc_weights(weights, "ffn", "ffn_norm"), s.ffn_hc, session=session, name=name + ".ffn_hc", workspace=workspace,
-                    pre_mix=s.attn_mix, pre_out=s.pre_mix, **options)
-            self.shared = PreparedMLP(s.ffn_hc.normalized, weights.experts.shared, s.shared.gate_up,
-                s.shared.intermediate, s.shared.output, session=session, name=name + ".shared", workspace=workspace,
-                swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto")
-            self.concurrent_shared = None
-            if mode in ("decode", "verify", "draft") and s.ffn_hc.normalized.shape[0] <= 128 and workspace.overlap:
-                rows = s.ffn_hc.normalized.shape[0]
-                self.concurrent_shared = ConcurrentSharedExpert(self.shared,
-                    parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
-                    session=session, workspace=workspace,
-                    defer_launch=(rows <= 4) or (rows > 64))
-            self.mlp_reduce = PreparedAllReduce(s.mlp_partial, s.mlp_output, runtime=runtime,
-                coordinator=coordinator, session=session, name=name + ".mlp_reduce", has_addend=True)
-            self.post = None if defer_post else PreparedMHCPost(s.mlp_output, s.ffn_hc.residual,
-                s.ffn_hc.post, s.ffn_hc.comb, s.residual, session=session, name=name + ".post")
+                self.router_projection = UnquantizedProjection(s.ffn_hc.normalized, weights.experts.router, s.router_logits,
+                    session=session, name=name + ".router")
+                self.router = PreparedRouter(s.router_logits, s.router, session=session, name=name + ".topk",
+                    score_func=text["scoring_func"], renormalize=text["norm_topk_prob"],
+                    routed_scaling_factor=text["routed_scaling_factor"], correction_bias=weights.experts.correction,
+                    image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
+                    image_mask=self.image_mask,
+                    num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None)
+                self.experts = PreparedRoutedExperts(s.ffn_hc.normalized, weights.experts.experts, s.router.ids,
+                    s.router.weights, s.routed, session=session, name=name + ".experts", workspace=workspace,
+                    router_plan=self.router.plan)
+                if self.split_mhc:
+                    ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
+                    self.ffn_hc = SplitLaggedMHC(
+                        (s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
+                        ffn_weights,
+                        session=session, workspace=workspace,
+                        experts=None if use_ffn_fused_mhc else self.experts,
+                        compile_post_y=not use_ffn_fused_mhc,
+                        **options)
+                    if use_ffn_fused_mhc:
+                        self.ffn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
+                            (s.attention.output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
+                            ffn_weights,
+                            runtime=runtime, session=session, norm_eps=text["rms_norm_eps"],
+                            has_addend=False, release_dependents=True, experts=self.experts,
+                        )
+                        self.attention_reduce = self.ffn_fused_mhc
+                        self.fused_mhc_runtime = runtime
+                else:
+                    self.ffn_hc = PreparedMHC((s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
+                        _mhc_weights(weights, "ffn", "ffn_norm"), s.ffn_hc, session=session, name=name + ".ffn_hc", workspace=workspace,
+                        pre_mix=s.attn_mix, pre_out=s.pre_mix, **options)
+                self.shared = PreparedMLP(s.ffn_hc.normalized, weights.experts.shared, s.shared.gate_up,
+                    s.shared.intermediate, s.shared.output, session=session, name=name + ".shared", workspace=workspace,
+                    swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto")
+                self.concurrent_shared = None
+                if mode in ("decode", "verify", "draft") and s.ffn_hc.normalized.shape[0] <= 128 and workspace.overlap:
+                    rows = s.ffn_hc.normalized.shape[0]
+                    self.concurrent_shared = ConcurrentSharedExpert(self.shared,
+                        parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
+                        session=session, workspace=workspace,
+                        defer_launch=(rows <= 4) or (rows > 64))
+                self.mlp_reduce = PreparedAllReduce(s.mlp_partial, s.mlp_output, runtime=runtime,
+                    coordinator=coordinator, session=session, name=name + ".mlp_reduce", has_addend=True)
+                self.post = None if defer_post else PreparedMHCPost(s.mlp_output, s.ffn_hc.residual,
+                    s.ffn_hc.post, s.ffn_hc.comb, s.residual, session=session, name=name + ".post")
 
         if self.attention_hc is not None:
             self.attention_hc.functional()
@@ -1550,13 +1632,16 @@ class PreparedLayer:
             self.attention_reduce.functional(session=session)
             self.mlp_reduce.functional(session=session)
         self.ffn_hc.functional()
-        self.router_projection.functional(session=session)
-        self.router.functional(session=session)
-        self.experts.functional(session=session)
-        if self.concurrent_shared is None:
-            self.shared.functional(session=session)
+        if self.persistent_moe is not None:
+            self.persistent_moe.functional(session=session)
         else:
-            self.concurrent_shared.functional(session=session)
+            self.router_projection.functional(session=session)
+            self.router.functional(session=session)
+            self.experts.functional(session=session)
+            if self.concurrent_shared is None:
+                self.shared.functional(session=session)
+            else:
+                self.concurrent_shared.functional(session=session)
         if self.post is not None:
             self.post.functional()
         self.has_image_mask = self.image_mask is not None
@@ -2661,6 +2746,19 @@ class PreparedLayer:
                 residual, normalized, prequant_v, prequant_s = self.ffn_hc.post_y_norm(
                     attention_output, residual, post, comb, pre_mix=attn_mix)
                 pending_ffn_hc = None
+            if getattr(self, "persistent_moe", None) is not None:
+                moe_kwargs = (
+                    {"num_valid_tokens": metadata.live_counts[:1]}
+                    if getattr(self, "has_valid_tokens", False)
+                    else {}
+                )
+                combined = self.persistent_moe(normalized, image_mask=image_mask, **moe_kwargs)
+                pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, combined)
+                output = self.mlp_reduce(combined, dependencies=(pending_ffn_hc.pre_out,))
+                post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, output)
+                incoming = ((self.post(output, residual, post, comb),) if self.post is not None
+                            else (output, residual, post, comb))
+                return incoming, next_mix, records, selection
             pending = None if self.concurrent_shared is None else self.concurrent_shared.start(normalized)
             router_logits = self.router_projection(normalized)
             router_kwargs = ({"num_valid_tokens": metadata.live_counts[:1]}
@@ -2708,6 +2806,17 @@ class PreparedLayer:
         next_mix = torch.empty_like(attn_mix)
         residual, post, comb, normalized = self.ffn_hc(attention_output, residual, post, comb,
             pre_mix=attn_mix, pre_out=next_mix)
+        if getattr(self, "persistent_moe", None) is not None:
+            moe_kwargs = (
+                {"num_valid_tokens": metadata.live_counts[:1]}
+                if getattr(self, "has_valid_tokens", False)
+                else {}
+            )
+            combined = self.persistent_moe(normalized, image_mask=image_mask, **moe_kwargs)
+            output = self.mlp_reduce(combined)
+            incoming = ((self.post(output, residual, post, comb),) if self.post is not None
+                        else (output, residual, post, comb))
+            return incoming, next_mix, records, selection
         pending = None if self.concurrent_shared is None else self.concurrent_shared.start(normalized)
         router_logits = self.router_projection(normalized)
         router_kwargs = ({"num_valid_tokens": metadata.live_counts[:1]}
@@ -2740,7 +2849,8 @@ class PreparedDecoder:
                  vocabulary_runtime, coordinator, session, name, workspace,
                  vision=None, mla_compute_mode="auto", scoring=None, vocabulary_parallel=False, examples=None,
                  suffix_runtime=None, kv_runtime=None, encoder_only=False, row_shard_prefill=False,
-                 row_shard_attention=False, lookahead_inputs=None, compact_logits=False):
+                 row_shard_attention=False, lookahead_inputs=None, compact_logits=False,
+                 persistent_moe_decode=False):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
@@ -3010,6 +3120,11 @@ class PreparedDecoder:
             self.shard_rows_a = self.shard_rows_b = self.shard_offset_a = self.shard_offset_b = None
             shared_shard_rows = None
         self.layers, carry, prev_defer_mlp_b = [], False, False
+        persistent_workspace = (
+            PersistentMoeWorkspace(device=scratch.residual.device)
+            if persistent_moe_decode and mode in ("decode", "verify")
+            else None
+        )
         self.engram_overlaps = {}
         self.ffn_engram_overlaps = {}
         self.engram_consumers = {}
@@ -3135,7 +3250,9 @@ class PreparedDecoder:
                 incoming_post=incoming_post,
                 shard_attention_scratch=roce_attn_scratch if layer_row_shard_roce_attn else None,
                 window_target=roce_window_target if layer_row_shard_roce_attn else None,
-                steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index))
+                steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index),
+                persistent_moe_decode=persistent_moe_decode,
+                persistent_workspace=persistent_workspace)
             if pipelined_attn_hc:
                 prev_reduce = self.layers[index - 1].cr_mlp_1.reduce
                 prev_plan = prev_reduce.plan

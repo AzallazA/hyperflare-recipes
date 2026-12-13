@@ -24,6 +24,7 @@ import triton.language as tl
 from hyperflare_recipes.components.attention_output import PreparedGroupedOutputProjection
 from hyperflare_recipes.components.compressed_mla import PreparedCompressedMLA
 from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.persistent_moe import PersistentMoeWorkspace
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -446,6 +447,7 @@ class PreparedDFly2Draft:
         mla_compute_mode="bf16",
         vocabulary_parallel=False,
         examples=None,
+        persistent_moe_decode=False,
     ):
         del vocabulary_runtime
         if not vocabulary_parallel:
@@ -489,6 +491,9 @@ class PreparedDFly2Draft:
         self.window_metadata = AttentionIndices(
             metadata, mode="draft", tokens=tokens, page_size=page_size, width=page_size,
         )
+        persistent_workspace = (
+            PersistentMoeWorkspace(device=device) if persistent_moe_decode else None
+        )
         self.layers = tuple(
             PreparedLayer(
                 i, layer, None, scratch, metadata, pool, rotary,
@@ -497,6 +502,8 @@ class PreparedDFly2Draft:
                 carry=i > 0, defer_post=i + 1 < len(weights.draft.layers),
                 mla_compute_mode=mla_compute_mode, window_metadata=self.window_metadata,
                 examples=examples, dfly_target_layer=self.target_kv_layers[i],
+                persistent_moe_decode=persistent_moe_decode,
+                persistent_workspace=persistent_workspace,
             )
             for i, layer in enumerate(weights.draft.layers)
         )

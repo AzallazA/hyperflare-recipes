@@ -71,6 +71,19 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
+  - `--persistent-moe-decode`: selects SM120/SM121 persistent MoE FFN execution
+    (`b12x.moe.persistent` via `PreparedPersistentMoeLayer`) for eligible decode,
+    verify, and draft capacities up to 96 tokens on MXFP4 W4A8 (`intermediate`
+    in `{576, 768, 1152}`, dense or inline CSF scales, `w13_layout="w13"`) and
+    TrellisMX P8 (`intermediate` in `{576, 768, 1152, 2304}`, Pre-FFN -> P8
+    FC1/FC2 -> Post-FFN). Layers above 96 tokens or outside those geometries
+    keep the standard unfused MoE path. Rejected on SM103, with
+    `--steering-sidecar`, and on standalone `--enable-offload` runs (unified
+    `--enable-offload` exports strip `--persistent-moe-decode` on offloaded
+    entries while retaining it on resident entries). Component-level numerical
+    parity, `torch.compile`, and CUDA-graph replay are qualified on SM120;
+    full-checkpoint multi-GPU `ignition export` and `flare run` serving
+    qualification remains open.
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

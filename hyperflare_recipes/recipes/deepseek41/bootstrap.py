@@ -137,17 +137,21 @@ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
 
 def _forward_factories(mla_compute_mode, *, vision,
                        draft_vocabulary_runtime=None, kv_runtime=None, examples=None,
-                       row_shard_prefill=False, row_shard_attention=False, dfly2=False):
+                       row_shard_prefill=False, row_shard_attention=False, dfly2=False,
+                       persistent_moe_decode=False):
     """Bind attention arithmetic and the proposal head's BF16 gather channel."""
     draft_factory = (
-        partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
+        partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples,
+                persistent_moe_decode=persistent_moe_decode)
         if dfly2 else
         partial(_prepare_draft, draft_vocabulary_runtime=draft_vocabulary_runtime,
-                mla_compute_mode=mla_compute_mode, examples=examples)
+                mla_compute_mode=mla_compute_mode, examples=examples,
+                persistent_moe_decode=persistent_moe_decode)
     )
     return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
                     kv_runtime=kv_runtime, examples=examples, row_shard_prefill=row_shard_prefill,
-                    row_shard_attention=row_shard_attention),
+                    row_shard_attention=row_shard_attention,
+                    persistent_moe_decode=persistent_moe_decode),
             draft_factory)
 
 
@@ -228,6 +232,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def packed_prefill(self) -> bool:
         return self.parameters.packed_prefill
+
+    @property
+    def persistent_moe_decode(self) -> bool:
+        return self.parameters.persistent_moe_decode
 
     @property
     def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
@@ -1791,7 +1799,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             kv_runtime=kv_collective, examples=examples,
             row_shard_prefill=config.row_shard_prefill,
             row_shard_attention=config.row_shard_attention,
-            dfly2=config.is_dfly2)
+            dfly2=config.is_dfly2,
+            persistent_moe_decode=config.persistent_moe_decode)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,

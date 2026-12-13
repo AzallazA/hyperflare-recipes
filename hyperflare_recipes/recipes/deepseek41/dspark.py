@@ -7,6 +7,7 @@
 import torch
 
 from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.persistent_moe import PersistentMoeWorkspace
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.tuning import register_finalizer
 
@@ -20,7 +21,8 @@ class PreparedDraft:
 
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime,
                  coordinator, session, name, workspace, mla_compute_mode="auto", vocabulary_parallel=False,
-                 examples=None, logit_slice: tuple[int, int] | None = None, backbone=None):
+                 examples=None, logit_slice: tuple[int, int] | None = None, backbone=None,
+                 persistent_moe_decode=False):
         if scratch.local_logits.dtype != torch.bfloat16 or scratch.logits.dtype != torch.bfloat16:
             raise ValueError("DSpark proposal vocabulary logits require BF16 storage")
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
@@ -40,11 +42,17 @@ class PreparedDraft:
             page_size = 128 + metadata.max_query_tokens
             self.window_metadata = AttentionIndices(metadata, mode="draft",
                 tokens=metadata.positions.numel(), page_size=page_size, width=page_size)
+            persistent_workspace = (
+                PersistentMoeWorkspace(device=scratch.residual.device)
+                if persistent_moe_decode else None
+            )
             self.layers = tuple(PreparedLayer(i, layer, None, scratch, metadata, pool, rotary,
                 shard=weights.shard, mode="draft", runtime=runtime, coordinator=coordinator,
                 session=session, name=f"{name}.layer{i}", workspace=workspace, carry=i > 0,
                 defer_post=i + 1 < len(weights.draft.layers), mla_compute_mode=mla_compute_mode,
-                window_metadata=self.window_metadata, examples=examples)
+                window_metadata=self.window_metadata, examples=examples,
+                persistent_moe_decode=persistent_moe_decode,
+                persistent_workspace=persistent_workspace)
                 for i, layer in enumerate(weights.draft.layers))
             _link_fused_mhc_layers(self.layers)
         if logit_slice is not None:
