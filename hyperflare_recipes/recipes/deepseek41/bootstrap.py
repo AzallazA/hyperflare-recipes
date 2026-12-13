@@ -138,20 +138,23 @@ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
 def _forward_factories(mla_compute_mode, *, vision,
                        draft_vocabulary_runtime=None, kv_runtime=None, examples=None,
                        row_shard_prefill=False, row_shard_attention=False, dfly2=False,
-                       persistent_moe_decode=False):
+                       persistent_moe_decode=False, persistent_workspace=None):
     """Bind attention arithmetic and the proposal head's BF16 gather channel."""
     draft_factory = (
         partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples,
-                persistent_moe_decode=persistent_moe_decode)
+                persistent_moe_decode=persistent_moe_decode,
+                persistent_workspace=persistent_workspace)
         if dfly2 else
         partial(_prepare_draft, draft_vocabulary_runtime=draft_vocabulary_runtime,
                 mla_compute_mode=mla_compute_mode, examples=examples,
-                persistent_moe_decode=persistent_moe_decode)
+                persistent_moe_decode=persistent_moe_decode,
+                persistent_workspace=persistent_workspace)
     )
     return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
                     kv_runtime=kv_runtime, examples=examples, row_shard_prefill=row_shard_prefill,
                     row_shard_attention=row_shard_attention,
-                    persistent_moe_decode=persistent_moe_decode),
+                    persistent_moe_decode=persistent_moe_decode,
+                    persistent_workspace=persistent_workspace),
             draft_factory)
 
 
@@ -316,6 +319,13 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("row_shard_attention requires row_shard_prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
             raise ValueError("tiered_moe_offload cannot accompany row_shard_prefill")
+        if self.persistent_moe_decode:
+            if self.tiered_moe_offload.enabled:
+                raise ValueError("tiered_moe_offload cannot accompany persistent_moe_decode")
+            if self.steering_sidecar is not None:
+                raise ValueError("persistent_moe_decode cannot accompany steering_sidecar")
+            if self.sm103 is not None:
+                raise ValueError("reference SM103 preparation does not support --persistent-moe-decode")
         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
         if self.sm103 is not None and (not isinstance(self.sm103, SM103Config)
                 or self.hosts is not None or self.kernel_cache is None):
@@ -1283,6 +1293,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             feature_pool.materialize()
     session.freeze()
     pool.clear_for_preparation()
+    if persistent_workspace is not None:
+        persistent_workspace.reset()
     torch.cuda.synchronize(device)
     for stager in expert_stagers.values():
         stager.decision.zero_()
@@ -1793,6 +1805,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 token_base=129280, sentinel_names=("image_start", "image_start", "image_newline", "image_end"),
                 feature_type=1, image_slots=config.image_concurrency, arena=feature_arena)
             vision_storage = {}
+        persistent_workspace = (
+            PersistentMoeWorkspace(device=device) if config.persistent_moe_decode else None
+        )
         decoder_factory, draft_factory = _forward_factories(config.mla_compute_mode,
             vision=vision_state,
             draft_vocabulary_runtime=draft_vocabulary_collective,
@@ -1800,7 +1815,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             row_shard_prefill=config.row_shard_prefill,
             row_shard_attention=config.row_shard_attention,
             dfly2=config.is_dfly2,
-            persistent_moe_decode=config.persistent_moe_decode)
+            persistent_moe_decode=config.persistent_moe_decode,
+            persistent_workspace=persistent_workspace)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -2083,6 +2099,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             feature_pool.materialize()
     session.freeze()
     pool.clear_for_preparation()
+    if persistent_workspace is not None:
+        persistent_workspace.reset()
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     release_unused()
@@ -2109,6 +2127,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "mla_compute_mode": config.mla_compute_mode,
         "row_shard_prefill": config.row_shard_prefill,
         "row_shard_attention": config.row_shard_attention,
+        "persistent_moe_decode": config.persistent_moe_decode,
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
         "draft_head_quantization": config.draft_head_quantization,
@@ -2142,6 +2161,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             speculative_graph_budget=config.speculative_graph_budget,
             packed_speculative_graphs=len(config.packed_speculative_shapes))
     disposable = [tables.buffers()]
+    if persistent_workspace is not None:
+        disposable.append(persistent_workspace.buffers())
     if repack_scratch is not None:
         disposable.append(repack_scratch)
     if vision_state is not None:
@@ -2163,7 +2184,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         embedding_catalog=tables.resident_catalog(),
         core_data=tables if rank == 0 else None,
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
-            compiled, stream, graph_pool, session,
+            compiled, stream, graph_pool, session, persistent_workspace,
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in

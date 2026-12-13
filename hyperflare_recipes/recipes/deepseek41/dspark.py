@@ -22,7 +22,7 @@ class PreparedDraft:
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime,
                  coordinator, session, name, workspace, mla_compute_mode="auto", vocabulary_parallel=False,
                  examples=None, logit_slice: tuple[int, int] | None = None, backbone=None,
-                 persistent_moe_decode=False):
+                 persistent_moe_decode=False, persistent_workspace=None):
         if scratch.local_logits.dtype != torch.bfloat16 or scratch.logits.dtype != torch.bfloat16:
             raise ValueError("DSpark proposal vocabulary logits require BF16 storage")
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
@@ -43,8 +43,12 @@ class PreparedDraft:
             self.window_metadata = AttentionIndices(metadata, mode="draft",
                 tokens=metadata.positions.numel(), page_size=page_size, width=page_size)
             persistent_workspace = (
-                PersistentMoeWorkspace(device=scratch.residual.device)
-                if persistent_moe_decode else None
+                persistent_workspace
+                if persistent_workspace is not None
+                else (
+                    PersistentMoeWorkspace(device=scratch.residual.device)
+                    if persistent_moe_decode else None
+                )
             )
             self.layers = tuple(PreparedLayer(i, layer, None, scratch, metadata, pool, rotary,
                 shard=weights.shard, mode="draft", runtime=runtime, coordinator=coordinator,

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 
 import torch
@@ -20,6 +20,7 @@ from b12x.quantization import mxfp8
 from hyperflare_recipes.components.moe import RouterScratch
 from hyperflare_recipes.components.weights import MLPWeights
 from hyperflare_recipes.fixtures import fused_moe as moe_fixtures
+from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.scratch import ScratchArena, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
@@ -218,6 +219,7 @@ class PersistentMoeWorkspace:
     p8_scratch_nbytes: int = 0
     workspace: torch.Tensor | None = None
     p8_scratch: torch.Tensor | None = None
+    _p8_plans: list[object] = field(default_factory=list, repr=False)
 
     def reserve_workspace(self, nbytes: int) -> None:
         self.workspace_nbytes = max(self.workspace_nbytes, int(nbytes))
@@ -225,23 +227,82 @@ class PersistentMoeWorkspace:
     def reserve_p8_scratch(self, nbytes: int) -> None:
         self.p8_scratch_nbytes = max(self.p8_scratch_nbytes, int(nbytes))
 
+    def register_p8_plan(self, plan: object) -> None:
+        if plan not in self._p8_plans:
+            self._p8_plans.append(plan)
+
     def ensure_workspace(self, nbytes: int | None = None) -> torch.Tensor:
         if nbytes is not None:
             self.reserve_workspace(nbytes)
         required = max(1, self.workspace_nbytes)
         if self.workspace is None or self.workspace.numel() < required:
-            self.workspace = torch.zeros(required, dtype=torch.uint8, device=self.device)
+            self.workspace = persistent_zeros((required,), torch.uint8, self.device)
             record_numeric_tensor(self.workspace)
         return self.workspace
 
     def ensure_p8_scratch(self, nbytes: int | None = None) -> torch.Tensor:
+        for plan in self._p8_plans:
+            specs = plan.scratch_specs()
+            if len(specs) != 1 or specs[0].dtype != torch.uint8:
+                raise ValueError("persistent TrellisMX P8 requires one uint8 scratch specification")
+            self.reserve_p8_scratch(int(specs[0].nbytes))
         if nbytes is not None:
             self.reserve_p8_scratch(nbytes)
         required = max(1, self.p8_scratch_nbytes)
         if self.p8_scratch is None or self.p8_scratch.numel() < required:
-            self.p8_scratch = torch.zeros(required, dtype=torch.uint8, device=self.device)
+            self.p8_scratch = persistent_zeros((required,), torch.uint8, self.device)
             record_numeric_tensor(self.p8_scratch)
         return self.p8_scratch
+
+    def reset(self) -> None:
+        """Zero allocated persistent barrier and scratch buffers after warmup/capture."""
+        if self.workspace is not None:
+            self.workspace.zero_()
+        if self.p8_scratch is not None:
+            self.p8_scratch.zero_()
+
+    def buffers(self) -> tuple[torch.Tensor, ...]:
+        """Return allocated persistent buffers for export zero-range registration."""
+        return tuple(buf for buf in (self.workspace, self.p8_scratch) if buf is not None)
+
+
+def _trellismx_queries(
+    *,
+    num_experts: int,
+    top_k: int,
+    intermediate: int,
+    max_rows: int,
+    score_func: str,
+    contract: dict[str, object],
+) -> tuple[persistent.PersistentQuery, persistent.PersistentQuery]:
+    """Construct matching Pre-FFN and Post-FFN queries for a TrellisMX P8 layer."""
+    oa = persistent.default_trellismx_oa_for_intermediate(intermediate)
+    pre_query = persistent.PersistentQuery(
+        kind="trellismx_pre_ffn",
+        mode="ffn_only",
+        num_experts=num_experts,
+        top_k=top_k,
+        intermediate=intermediate,
+        oa=oa,
+        max_rows=max_rows,
+        score_func=score_func,
+        world_size=1,
+        p8_input_mode=str(contract["p8_input_mode"]),
+    )
+    post_query = persistent.PersistentQuery(
+        kind="trellismx_post_ffn",
+        mode="ffn_only",
+        num_experts=num_experts,
+        top_k=top_k,
+        intermediate=intermediate,
+        oa=oa,
+        max_rows=max_rows,
+        score_func=score_func,
+        world_size=1,
+        fp16_route_output=bool(contract["fp16_route_output"]),
+        has_shared_out=True,
+    )
+    return pre_query, post_query
 
 
 class PreparedPersistentMoeLayer:
@@ -268,7 +329,6 @@ class PreparedPersistentMoeLayer:
         shared: MLPWeights,
         router: torch.Tensor | None = None,
         correction_bias: torch.Tensor | None = None,
-        world_size: int = 1,
     ) -> bool:
         """Return whether the given layer geometry, weights, and device admit persistent FFN."""
         dev = torch.device(device)
@@ -283,8 +343,6 @@ class PreparedPersistentMoeLayer:
         if (num_experts, top_k) not in ((384, 6), (128, 3)):
             return False
         if score_func not in ("sqrtsoftplus", "sigmoid"):
-            return False
-        if world_size not in (1, 2, 3, 4):
             return False
         if router is not None and (
             router.device != dev
@@ -320,31 +378,13 @@ class PreparedPersistentMoeLayer:
             contract = persistent.describe_p8_persistent_contract(experts, tokens)
             if contract is None or not contract["supports_prepacked_input"]:
                 return False
-            oa = persistent.default_trellismx_oa_for_intermediate(intermediate)
-            pre_query = persistent.PersistentQuery(
-                kind="trellismx_pre_ffn",
-                mode="ffn_only",
+            pre_query, post_query = _trellismx_queries(
                 num_experts=num_experts,
                 top_k=top_k,
                 intermediate=intermediate,
-                oa=oa,
                 max_rows=max_rows,
                 score_func=score_func,
-                world_size=world_size,
-                p8_input_mode=str(contract["p8_input_mode"]),
-            )
-            post_query = persistent.PersistentQuery(
-                kind="trellismx_post_ffn",
-                mode="ffn_only",
-                num_experts=num_experts,
-                top_k=top_k,
-                intermediate=intermediate,
-                oa=oa,
-                max_rows=max_rows,
-                score_func=score_func,
-                world_size=world_size,
-                fp16_route_output=bool(contract["fp16_route_output"]),
-                has_shared_out=True,
+                contract=contract,
             )
             return persistent.supports(pre_query) and persistent.supports(post_query)
 
@@ -362,7 +402,7 @@ class PreparedPersistentMoeLayer:
             max_rows=max_rows,
             score_func=score_func,
             csf_inline=csf_inline,
-            world_size=world_size,
+            world_size=1,
         )
         return persistent.supports(query)
 
@@ -384,9 +424,6 @@ class PreparedPersistentMoeLayer:
         image_mask: torch.Tensor | None = None,
         num_valid_tokens: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
-        allreduce_peer_ptrs: torch.Tensor | None = None,
-        allreduce_rank: int = 0,
-        world_size: int = 1,
         session: PreparationSession,
         name: str,
         workspace: ScratchArena | torch.Tensor | None = None,
@@ -419,15 +456,12 @@ class PreparedPersistentMoeLayer:
             shared=shared,
             router=router,
             correction_bias=correction_bias,
-            world_size=world_size,
         ):
             raise ValueError(
                 f"persistent MoE does not support geometry tokens={tokens}, hidden={hidden}, "
                 f"intermediate={intermediate}, experts={num_experts}, top_k={top_k}, "
-                f"score_func={score_func!r}, world_size={world_size} on {device}"
+                f"score_func={score_func!r} on {device}"
             )
-        if world_size > 1 and allreduce_peer_ptrs is None:
-            raise ValueError("world_size > 1 requires pre-packed allreduce_peer_ptrs")
         if vision_correction_bias is not None and (
             vision_correction_bias.device != device
             or vision_correction_bias.dtype != torch.float32
@@ -450,9 +484,6 @@ class PreparedPersistentMoeLayer:
         self.top_k = int(top_k)
         self.routed_scaling_factor = float(routed_scaling_factor)
         self.swiglu_limit = float(swiglu_limit)
-        self.world_size = int(world_size)
-        self.allreduce_rank = int(allreduce_rank)
-        self.allreduce_peer_ptrs = allreduce_peer_ptrs
         self.router = router
         self.correction_bias = correction_bias
         self.vision_correction_bias = vision_correction_bias
@@ -479,31 +510,13 @@ class PreparedPersistentMoeLayer:
             self._w4a8_planes = None
             contract = persistent.describe_p8_persistent_contract(experts, tokens)
             assert contract is not None and contract["supports_prepacked_input"]
-            oa = persistent.default_trellismx_oa_for_intermediate(intermediate)
-            self.pre_query = persistent.PersistentQuery(
-                kind="trellismx_pre_ffn",
-                mode="ffn_only",
+            self.pre_query, self.post_query = _trellismx_queries(
                 num_experts=num_experts,
                 top_k=top_k,
                 intermediate=intermediate,
-                oa=oa,
                 max_rows=max_rows,
                 score_func=score_func,
-                world_size=world_size,
-                p8_input_mode=str(contract["p8_input_mode"]),
-            )
-            self.post_query = persistent.PersistentQuery(
-                kind="trellismx_post_ffn",
-                mode="ffn_only",
-                num_experts=num_experts,
-                top_k=top_k,
-                intermediate=intermediate,
-                oa=oa,
-                max_rows=max_rows,
-                score_func=score_func,
-                world_size=world_size,
-                fp16_route_output=bool(contract["fp16_route_output"]),
-                has_shared_out=True,
+                contract=contract,
             )
             self.plan = None
             self.pre_plan = persistent.plan(self.pre_query, device=device)
@@ -517,6 +530,7 @@ class PreparedPersistentMoeLayer:
                 persistent.workspace_nbytes_for_query(self.post_query),
             )
             self.persistent_workspace.reserve_workspace(self.ws_nbytes)
+            self.persistent_workspace.register_p8_plan(self.p8_plan)
             self.ws: torch.Tensor | None = None
             self.p8_scratch: torch.Tensor | None = None
             self._topk_ids = torch.zeros((tokens, top_k), dtype=torch.int32, device=device)
@@ -544,12 +558,12 @@ class PreparedPersistentMoeLayer:
                 )
 
             def _prepare_pre(state):
-                ws_tmp = torch.zeros(state.workspace_nbytes, dtype=torch.uint8, device=device)
-                return PreparedCall(run=lambda: None, owners=prime_owners(workspace, ws_tmp))
+                del state
+                return PreparedCall(run=lambda: None, owners=prime_owners(workspace))
 
             def _prepare_post(state):
-                ws_tmp = torch.zeros(state.workspace_nbytes, dtype=torch.uint8, device=device)
-                return PreparedCall(run=lambda: None, owners=prime_owners(workspace, ws_tmp))
+                del state
+                return PreparedCall(run=lambda: None, owners=prime_owners(workspace))
 
             opt_tmx_kwargs: dict[str, object] = {}
             if vision_correction_bias is not None:
@@ -560,9 +574,6 @@ class PreparedPersistentMoeLayer:
                 opt_tmx_kwargs["num_valid_tokens"] = torch.full_like(num_valid_tokens, tokens)
             if positions is not None:
                 opt_tmx_kwargs["positions"] = positions
-            if allreduce_peer_ptrs is not None:
-                opt_tmx_kwargs["allreduce_peer_ptrs"] = allreduce_peer_ptrs
-                opt_tmx_kwargs["rank"] = self.allreduce_rank
 
             def _make_tmx_bench_inputs():
                 gen = torch.Generator(device=device).manual_seed(0x51A7)
@@ -572,11 +583,14 @@ class PreparedPersistentMoeLayer:
                 ).contiguous()
                 attachment = trellismx_p8_attachment(experts)
                 assert attachment is not None
+                p8_state = require_prepared(self.p8_plan, "moe.decode", device)
                 p8_specs = self.p8_plan.scratch_specs()
                 p8_scratch_bench = torch.zeros(
                     int(p8_specs[0].nbytes), dtype=torch.uint8, device=device
                 )
-                views = attachment.runtime.scratch_views(tokens, p8_scratch_bench)
+                views = attachment.runtime.scratch_views(
+                    tokens, p8_scratch_bench, config=getattr(p8_state, "config", None)
+                )
                 topk_ids_bench = torch.zeros((tokens, top_k), dtype=torch.int32, device=device)
                 topk_w_bench = torch.full(
                     (tokens, top_k), 1.0 / top_k, dtype=torch.float32, device=device
@@ -634,6 +648,7 @@ class PreparedPersistentMoeLayer:
                 return PreparedCall(
                     run=lambda: state.run(binding),
                     output=shared_out_bench,
+                    produce=lambda: x_bench.copy_(x_bench),
                     owners=prime_owners(workspace, ws_tmp, p8_scratch_bench, binding),
                 )
 
@@ -652,7 +667,7 @@ class PreparedPersistentMoeLayer:
                 post_opt = {
                     k: v
                     for k, v in opt_tmx_kwargs.items()
-                    if k in ("num_valid_tokens", "positions", "allreduce_peer_ptrs", "rank")
+                    if k in ("num_valid_tokens", "positions")
                 }
                 binding = state.bind(
                     plan=self.post_plan,
@@ -668,6 +683,7 @@ class PreparedPersistentMoeLayer:
                 return PreparedCall(
                     run=lambda: state.run(binding),
                     output=out_bench,
+                    produce=lambda: routes_bench.copy_(routes_bench),
                     owners=prime_owners(workspace, ws_tmp, p8_scratch_bench, binding),
                 )
 
@@ -697,11 +713,13 @@ class PreparedPersistentMoeLayer:
                         name=f"{name}.pre",
                         prepare_call=_prepare_pre,
                         benchmark_call=_benchmark_pre,
+                        dependencies=(f"{name}.p8",),
                     ),
                     self.post_plan.request(
                         name=f"{name}.post",
                         prepare_call=_prepare_post,
                         benchmark_call=_benchmark_post,
+                        dependencies=(f"{name}.p8",),
                     ),
                 ),
             )
@@ -711,7 +729,7 @@ class PreparedPersistentMoeLayer:
                 if len(specs) != 1 or specs[0].dtype != torch.uint8:
                     raise ValueError("persistent TrellisMX P8 requires one uint8 scratch specification")
                 self.ws = self.persistent_workspace.ensure_workspace(self.ws_nbytes)
-                self.p8_scratch = self.persistent_workspace.ensure_p8_scratch(int(specs[0].nbytes))
+                self.p8_scratch = self.persistent_workspace.ensure_p8_scratch()
                 # Validate that the finalized P8 arm still satisfies the compiled Pre/Post contract.
                 attachment = trellismx_p8_attachment(self.experts)
                 assert attachment is not None
@@ -766,7 +784,7 @@ class PreparedPersistentMoeLayer:
                 max_rows=max_rows,
                 score_func=score_func,
                 csf_inline=csf_inline,
-                world_size=world_size,
+                world_size=1,
             )
             self.plan = persistent.plan(self.query, device=device)
             self.pre_plan = self.post_plan = self.p8_plan = None
@@ -785,9 +803,6 @@ class PreparedPersistentMoeLayer:
                 opt_prepare_kwargs["num_valid_tokens"] = torch.full_like(num_valid_tokens, tokens)
             if positions is not None:
                 opt_prepare_kwargs["positions"] = positions
-            if allreduce_peer_ptrs is not None:
-                opt_prepare_kwargs["allreduce_peer_ptrs"] = allreduce_peer_ptrs
-                opt_prepare_kwargs["allreduce_rank"] = self.allreduce_rank
 
             def _prepare_w4a8(state):
                 ws_tmp = torch.zeros(state.workspace_nbytes, dtype=torch.uint8, device=device)
@@ -852,6 +867,7 @@ class PreparedPersistentMoeLayer:
                 return PreparedCall(
                     run=lambda: state.run(binding),
                     output=out_bench,
+                    produce=lambda: x_bench.copy_(x_bench),
                     owners=prime_owners(workspace, ws_tmp, x_bench, out_bench, binding),
                 )
 
@@ -976,8 +992,8 @@ class PreparedPersistentMoeLayer:
                 image_mask,
                 num_valid_tokens,
                 positions,
-                self.allreduce_peer_ptrs,
-                self.allreduce_rank,
+                None,
+                0,
             )
             return out
 
@@ -1003,8 +1019,8 @@ class PreparedPersistentMoeLayer:
             image_mask,
             num_valid_tokens,
             positions,
-            self.allreduce_peer_ptrs,
-            self.allreduce_rank,
+            None,
+            0,
         )
         return out
 

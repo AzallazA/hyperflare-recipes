@@ -170,7 +170,8 @@ jobs:
             tests/components/test_paged_attention_wiring.py \
             tests/components/test_paged_nvfp4_contracts.py \
             tests/components/test_dual_stream_overlap_ordering.py \
-            tests/components/test_external_stream_anchoring.py
+            tests/components/test_external_stream_anchoring.py \
+            tests/components/test_persistent_moe.py
       - name: Run CPU preparation pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""

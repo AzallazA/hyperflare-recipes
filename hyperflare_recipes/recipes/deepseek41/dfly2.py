@@ -448,6 +448,7 @@ class PreparedDFly2Draft:
         vocabulary_parallel=False,
         examples=None,
         persistent_moe_decode=False,
+        persistent_workspace=None,
     ):
         del vocabulary_runtime
         if not vocabulary_parallel:
@@ -492,7 +493,9 @@ class PreparedDFly2Draft:
             metadata, mode="draft", tokens=tokens, page_size=page_size, width=page_size,
         )
         persistent_workspace = (
-            PersistentMoeWorkspace(device=device) if persistent_moe_decode else None
+            persistent_workspace
+            if persistent_workspace is not None
+            else (PersistentMoeWorkspace(device=device) if persistent_moe_decode else None)
         )
         self.layers = tuple(
             PreparedLayer(

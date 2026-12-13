@@ -77,7 +77,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     in `{576, 768, 1152}`, dense or inline CSF scales, `w13_layout="w13"`) and
     TrellisMX P8 (`intermediate` in `{576, 768, 1152, 2304}`, Pre-FFN -> P8
     FC1/FC2 -> Post-FFN). Layers above 96 tokens or outside those geometries
-    keep the standard unfused MoE path. Rejected on SM103, with
+    keep the standard unfused MoE path. Rejected on non-SM120/SM121 GPUs, with
     `--steering-sidecar`, and on standalone `--enable-offload` runs (unified
     `--enable-offload` exports strip `--persistent-moe-decode` on offloaded
     entries while retaining it on resident entries). Component-level numerical

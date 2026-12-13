@@ -304,7 +304,7 @@ class DeepSeek41Parameters(RecipeParameters):
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
         if self.persistent_moe_decode:
-            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--persistent-moe-decode is supported only on SM120 or SM121 GPUs")
             if self.steering_sidecar is not None:
                 raise UsageError("--persistent-moe-decode cannot accompany --steering-sidecar")

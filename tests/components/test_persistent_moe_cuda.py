@@ -45,7 +45,7 @@ def _require_sm120() -> torch.device:
 
 
 def _make_shared_weights(
-    *, intermediate: int, device: torch.device, seed: int
+    *, intermediate: int, device: torch.device, seed: int, down_k_alignment: int | None = None
 ) -> MLPWeights:
     gen = torch.Generator(device=device).manual_seed(seed)
     sh_gu_q = (
@@ -62,7 +62,7 @@ def _make_shared_weights(
     sh_dn_s = torch.randint(
         124, 128, (HIDDEN, intermediate // 32), generator=gen, dtype=torch.uint8, device=device
     )
-    k_align = 64 if (intermediate % 128) != 0 else 128
+    k_align = (64 if (intermediate % 128) != 0 else 128) if down_k_alignment is None else down_k_alignment
     return MLPWeights(
         gate_up=pack_weight(sh_gu_q, sh_gu_s, recipe="mxfp8"),
         down=pack_weight(sh_dn_q, sh_dn_s, recipe="mxfp8", k_alignment=k_align),
@@ -111,6 +111,7 @@ def _make_w4a8_layer_weights(
     seed: int,
     csf_inline: bool = False,
     w13_layout: str = "w13",
+    down_k_alignment: int | None = None,
 ) -> dict[str, object]:
     gen = torch.Generator(device=device).manual_seed(seed)
     w13_raw = torch.randint(
@@ -174,7 +175,9 @@ def _make_w4a8_layer_weights(
     else:
         experts = dense_experts
 
-    shared = _make_shared_weights(intermediate=intermediate, device=device, seed=seed + 1)
+    shared = _make_shared_weights(
+        intermediate=intermediate, device=device, seed=seed + 1, down_k_alignment=down_k_alignment
+    )
     router = (
         torch.randn((num_experts, HIDDEN), generator=gen, dtype=torch.bfloat16, device=device) * 0.05
     ).contiguous()
@@ -421,13 +424,14 @@ def test_w4a8_w31_layout_rejected_by_persistent_moe_supports():
 
 
 @pytest.mark.parametrize(
-    "num_experts,top_k,intermediate,tokens,csf_inline",
+    "num_experts,top_k,intermediate,tokens,csf_inline,down_k_alignment",
     [
-        (384, 6, 576, 4, False),
-        (384, 6, 576, 4, True),
-        (384, 6, 768, 8, False),
-        (384, 6, 768, 8, True),
-        (128, 3, 576, 4, False),
+        (384, 6, 576, 4, False, None),
+        (384, 6, 576, 4, False, 128),  # padded sh_dn_k_stride=640
+        (384, 6, 576, 4, True, None),
+        (384, 6, 768, 8, False, None),
+        (384, 6, 768, 8, True, None),
+        (128, 3, 576, 4, False, None),
     ],
 )
 def test_w4a8_persistent_moe_parity_compile_and_graph_replay(
@@ -436,14 +440,16 @@ def test_w4a8_persistent_moe_parity_compile_and_graph_replay(
     intermediate: int,
     tokens: int,
     csf_inline: bool,
+    down_k_alignment: int | None,
 ):
     device = _require_sm120()
     layer = _make_w4a8_layer_weights(
         num_experts=num_experts,
         intermediate=intermediate,
         device=device,
-        seed=100 + num_experts + intermediate + int(csf_inline),
+        seed=100 + num_experts + intermediate + int(csf_inline) + (down_k_alignment or 0),
         csf_inline=csf_inline,
+        down_k_alignment=down_k_alignment,
     )
     gen = torch.Generator(device=device).manual_seed(42 + tokens)
     x = (torch.randn((tokens, HIDDEN), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
@@ -558,14 +564,14 @@ def test_w4a8_persistent_moe_parity_compile_and_graph_replay(
     assert cos > 0.998, f"W4A8 persistent MoE parity too low: {cos}"
 
 
-@pytest.mark.parametrize("tokens", [4, 24])
-def test_trellismx_p8_persistent_moe_parity_compile_and_graph_replay(tokens: int):
+@pytest.mark.parametrize("intermediate,tokens", [(1152, 4), (1152, 24), (2304, 4)])
+def test_trellismx_p8_persistent_moe_parity_compile_and_graph_replay(intermediate: int, tokens: int):
     device = _require_sm120()
     layer = _make_trellismx_p8_layer_weights(
         num_experts=384,
-        intermediate=1152,
+        intermediate=intermediate,
         device=device,
-        seed=700 + tokens,
+        seed=700 + intermediate + tokens,
     )
     gen = torch.Generator(device=device).manual_seed(900 + tokens)
     x = (torch.randn((tokens, HIDDEN), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
@@ -653,3 +659,86 @@ def test_trellismx_p8_persistent_moe_parity_compile_and_graph_replay(tokens: int
         eager_out.float().reshape(-1), ref.float().reshape(-1), dim=0
     ).item()
     assert cos > 0.999, f"TrellisMX P8 persistent MoE parity too low: {cos}"
+
+
+def test_persistent_moe_autotune_benchmarks_w4a8_and_trellismx(tmp_path):
+    device = _require_sm120()
+    tokens = 4
+    gen = torch.Generator(device=device).manual_seed(1234)
+    x = (torch.randn((tokens, HIDDEN), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+
+    # Exercise _benchmark_w4a8 with autotune_effort="default".
+    w4a8_layer = _make_w4a8_layer_weights(
+        num_experts=128, intermediate=576, device=device, seed=31, csf_inline=False
+    )
+    arena = ScratchArena(device)
+    pws = PersistentMoeWorkspace(device=device)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint=f"persistent-autotune-w4a8-{tmp_path.name}",
+        workload_schema="persistent-autotune-v1",
+        numerical_policy="default",
+        autotune_effort="default",
+    ) as session:
+        session.register_scratch(arena)
+        mod = PreparedPersistentMoeLayer(
+            x,
+            router=w4a8_layer["router"],
+            correction_bias=w4a8_layer["cb"],
+            experts=w4a8_layer["experts"],
+            shared=w4a8_layer["shared"],
+            output=torch.empty_like(x),
+            top_k=3,
+            score_func="sqrtsoftplus",
+            routed_scaling_factor=ROUTED_SCALE,
+            swiglu_limit=SWIGLU_LIMIT,
+            session=session,
+            name="autotune.w4a8",
+            workspace=arena,
+            persistent_workspace=pws,
+        ).functional(session=session)
+        report = session.tune(show_progress=False)
+        assert report["benchmarked_candidates"] > 0
+        out_w4a8 = mod(x)
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(out_w4a8).all()
+        pws.reset()
+        assert int(pws.workspace.sum().item()) == 0
+
+    # Exercise _benchmark_pre and _benchmark_post with dependencies=(f"{name}.p8",).
+    tmx_layer = _make_trellismx_p8_layer_weights(
+        num_experts=384, intermediate=1152, device=device, seed=37
+    )
+    arena2 = ScratchArena(device)
+    pws2 = PersistentMoeWorkspace(device=device)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint=f"persistent-autotune-tmx-{tmp_path.name}",
+        workload_schema="persistent-autotune-tmx-v1",
+        numerical_policy="default",
+        autotune_effort="default",
+    ) as session2:
+        session2.register_scratch(arena2)
+        mod2 = PreparedPersistentMoeLayer(
+            x,
+            router=tmx_layer["router"],
+            correction_bias=tmx_layer["cb"],
+            experts=tmx_layer["experts"],
+            shared=tmx_layer["shared"],
+            output=torch.empty_like(x),
+            top_k=6,
+            score_func="sqrtsoftplus",
+            routed_scaling_factor=ROUTED_SCALE,
+            swiglu_limit=SWIGLU_LIMIT,
+            session=session2,
+            name="autotune.tmx",
+            workspace=arena2,
+            persistent_workspace=pws2,
+        ).functional(session=session2)
+        session2.tune(show_progress=False)
+        out_tmx = mod2(x)
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(out_tmx).all()
+        pws2.reset()
+        assert int(pws2.workspace.sum().item()) == 0
+        assert int(pws2.p8_scratch.sum().item()) == 0

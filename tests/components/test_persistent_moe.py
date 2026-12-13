@@ -88,12 +88,14 @@ def test_deepseek41_persistent_moe_decode_cli_flags():
 
 def test_deepseek41_persistent_moe_decode_validation(tmp_path):
     params = replace(ds41_recipe.RECIPE.parameters, persistent_moe_decode=True)
-    # Valid on SM120 resident TP4.
+    # Valid on SM120 and SM121 resident TP4.
     params.validate(_context(capability=(12, 0), world_size=4))
+    params.validate(_context(capability=(12, 1), world_size=4))
 
-    # Rejected on SM103.
-    with pytest.raises(UsageError, match="SM120 or SM121"):
-        params.validate(_context(capability=(10, 3), world_size=1))
+    # Rejected on non-SM120/SM121 GPUs (SM90, SM100, SM103).
+    for cap in ((9, 0), (10, 0), (10, 3)):
+        with pytest.raises(UsageError, match="SM120 or SM121"):
+            params.validate(_context(capability=cap, world_size=1))
 
     # Rejected with steering sidecar.
     sidecar = tmp_path / "steer.safetensors"
@@ -112,6 +114,32 @@ def test_deepseek41_persistent_moe_decode_validation(tmp_path):
     )
     with pytest.raises(UsageError, match="enable-offload"):
         offload_only.validate(_context(capability=(12, 0), world_size=2))
+
+
+def test_preparation_config_rejects_incompatible_persistent_moe_decode(tmp_path):
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import SM103Config
+
+    base = replace(ds41_recipe.RECIPE.parameters, persistent_moe_decode=True)
+    with pytest.raises(ValueError, match="SM103"):
+        PreparationConfig(
+            parameters=replace(base, expert_scale_compression=replace(base.expert_scale_compression, encoding=None)),
+            devices=(0,),
+            kernel_cache=str(tmp_path),
+            sm103=SM103Config(placements=()),
+        )
+
+    sidecar = tmp_path / "steer.safetensors"
+    sidecar.write_bytes(b"")
+    with pytest.raises(ValueError, match="steering_sidecar"):
+        PreparationConfig(parameters=replace(base, steering_sidecar=str(sidecar)))
+
+    with pytest.raises(ValueError, match="tiered_moe_offload"):
+        PreparationConfig(
+            parameters=replace(
+                base,
+                tiered_moe_offload=replace(base.tiered_moe_offload, enabled=True),
+            )
+        )
 
 
 def test_deepseek41_unified_offload_strips_persistent_moe_decode_on_offloaded_entries(
@@ -164,15 +192,60 @@ def test_deepseek41_unified_offload_strips_persistent_moe_decode_on_offloaded_en
     assert "--persistent-moe-decode" in entries[1].strip_flags
 
 
-def test_prepared_persistent_moe_supports_rejects_cpu_and_invalid_geometry():
+def test_prepared_persistent_moe_supports_rejects_cpu_and_invalid_geometry(monkeypatch):
+    from hyperflare_recipes.components import persistent_moe as pm
+
     dummy_shared = MLPWeights(
         gate_up=torch.empty((1152, 5120), dtype=torch.bfloat16),
         down=torch.empty((5120, 576), dtype=torch.bfloat16),
     )
-    dummy_experts = SimpleNamespace(
-        num_experts=384, hidden_size=5120, intermediate_size=576
-    )
 
+    class _FakeExperts(pm.fused_moe.PreparedExperts):
+        def __init__(self, *, num_experts=384, hidden_size=5120, intermediate_size=576, w13_layout="w13"):
+            object.__setattr__(self, "_num_experts", num_experts)
+            object.__setattr__(self, "_hidden_size", hidden_size)
+            object.__setattr__(self, "_intermediate_size", intermediate_size)
+            object.__setattr__(self, "_is_offloaded_layer_scales", False)
+            object.__setattr__(
+                self,
+                "plan",
+                SimpleNamespace(source=SimpleNamespace(format="fp4_e8m0_k32", w13_layout=w13_layout)),
+            )
+            object.__setattr__(
+                self,
+                "_representation",
+                SimpleNamespace(
+                    value=SimpleNamespace(
+                        w13_rp=torch.empty(1, dtype=torch.uint8),
+                        w2_rp=torch.empty(1, dtype=torch.uint8),
+                        w13_sfb=torch.empty(1, dtype=torch.uint8),
+                        w2_sfb=torch.empty(1, dtype=torch.uint8),
+                        n64_repack=(intermediate_size % 128) != 0,
+                    )
+                ),
+            )
+
+        @property
+        def representation(self):
+            return self._representation
+
+        @property
+        def num_experts(self) -> int:
+            return self._num_experts
+
+        @property
+        def hidden_size(self) -> int:
+            return self._hidden_size
+
+        @property
+        def intermediate_size(self) -> int:
+            return self._intermediate_size
+
+        @property
+        def has_csf_blocks(self) -> bool:
+            return False
+
+    valid_experts = _FakeExperts()
     assert not PreparedPersistentMoeLayer.supports(
         torch.device("cpu"),
         tokens=4,
@@ -181,12 +254,70 @@ def test_prepared_persistent_moe_supports_rejects_cpu_and_invalid_geometry():
         num_experts=384,
         top_k=6,
         score_func="sqrtsoftplus",
-        experts=dummy_experts,
+        experts=valid_experts,
         shared=dummy_shared,
     )
 
+    cuda0 = torch.device("cuda", 0)
+    monkeypatch.setattr(pm, "_shared_mxfp8_planes", lambda *args, **kwargs: (None, None, None, None))
+    monkeypatch.setattr(pm, "trellismx_p8_attachment", lambda _experts: None)
 
-def test_persistent_moe_workspace_reserves_max_bytes():
+    # Non-SM120/SM121 capabilities rejected via persistent.is_supported.
+    monkeypatch.setattr(pm.persistent, "is_supported", lambda _dev: False)
+    assert not PreparedPersistentMoeLayer.supports(
+        cuda0,
+        tokens=4,
+        hidden=5120,
+        intermediate=576,
+        num_experts=384,
+        top_k=6,
+        score_func="sqrtsoftplus",
+        experts=valid_experts,
+        shared=dummy_shared,
+    )
+
+    monkeypatch.setattr(pm.persistent, "is_supported", lambda _dev: True)
+    # Valid baseline passes on mocked SM120 device.
+    assert PreparedPersistentMoeLayer.supports(
+        cuda0,
+        tokens=4,
+        hidden=5120,
+        intermediate=576,
+        num_experts=384,
+        top_k=6,
+        score_func="sqrtsoftplus",
+        experts=valid_experts,
+        shared=dummy_shared,
+    )
+
+    # Invalid tokens, hidden, (E, K), score_func, renormalize, intermediate, and w13_layout.
+    invalid_cases = [
+        {"tokens": 0},
+        {"tokens": 97},
+        {"hidden": 4096},
+        {"num_experts": 256, "top_k": 8, "experts": _FakeExperts(num_experts=256)},
+        {"score_func": "softmax"},
+        {"renormalize": False},
+        {"intermediate": 2048, "experts": _FakeExperts(intermediate_size=2048)},
+        {"experts": _FakeExperts(w13_layout="w31")},
+    ]
+    for overrides in invalid_cases:
+        kwargs = {
+            "tokens": 4,
+            "hidden": 5120,
+            "intermediate": 576,
+            "num_experts": 384,
+            "top_k": 6,
+            "score_func": "sqrtsoftplus",
+            "renormalize": True,
+            "experts": valid_experts,
+            "shared": dummy_shared,
+            **overrides,
+        }
+        assert not PreparedPersistentMoeLayer.supports(cuda0, **kwargs), f"expected rejection for {overrides}"
+
+
+def test_persistent_moe_workspace_reserves_max_bytes_and_resets():
     ws = PersistentMoeWorkspace(device=torch.device("cpu"))
     ws.reserve_workspace(1024)
     ws.reserve_workspace(512)
@@ -196,3 +327,21 @@ def test_persistent_moe_workspace_reserves_max_bytes():
     buf = ws.ensure_workspace()
     assert buf.dtype == torch.uint8 and buf.numel() == 4096
     assert int(buf.sum().item()) == 0
+
+    # Two registered P8 plans with increasing sizes share one allocation sized to the maximum.
+    plan_small = SimpleNamespace(scratch_specs=lambda: (SimpleNamespace(dtype=torch.uint8, nbytes=2048),))
+    plan_large = SimpleNamespace(scratch_specs=lambda: (SimpleNamespace(dtype=torch.uint8, nbytes=8192),))
+    ws.register_p8_plan(plan_small)
+    ws.register_p8_plan(plan_large)
+    p8_a = ws.ensure_p8_scratch()
+    p8_b = ws.ensure_p8_scratch()
+    assert p8_a is p8_b
+    assert p8_a.dtype == torch.uint8 and p8_a.numel() == 8192
+    assert ws.buffers() == (buf, p8_a)
+
+    # Dirty warmup bytes are cleared by reset().
+    buf.fill_(7)
+    p8_a.fill_(9)
+    ws.reset()
+    assert int(buf.sum().item()) == 0
+    assert int(p8_a.sum().item()) == 0

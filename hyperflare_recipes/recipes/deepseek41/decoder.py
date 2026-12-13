@@ -1473,7 +1473,6 @@ class PreparedLayer:
                     shared=weights.experts.shared,
                     router=weights.experts.router,
                     correction_bias=weights.experts.correction,
-                    world_size=1,
                 )
             )
             if use_persistent_moe:
@@ -1499,7 +1498,6 @@ class PreparedLayer:
                     ),
                     image_mask=self.image_mask,
                     num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
-                    world_size=1,
                     session=session,
                     name=name + ".persistent_moe",
                     workspace=workspace,
@@ -1522,6 +1520,7 @@ class PreparedLayer:
                             has_addend=False, release_dependents=True, experts=None,
                         )
                         self.attention_reduce = self.ffn_fused_mhc
+                        # Keep fused_mhc_runtime=None so link_fused_mhc_layers never sets defer_mlp_reduce.
                 else:
                     self.ffn_hc = PreparedMHC((s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
                         _mhc_weights(weights, "ffn", "ffn_norm"), s.ffn_hc, session=session, name=name + ".ffn_hc", workspace=workspace,
@@ -2734,7 +2733,8 @@ class PreparedLayer:
                     attended, residual, post, comb, pre_mix=attn_mix, dependencies=att_reduce_deps)
                 pending_ffn_hc = (
                     self.ffn_hc.start_sinkhorn(residual, normalized)
-                    if getattr(self, "defer_mlp_reduce", False) else None
+                    if getattr(self, "defer_mlp_reduce", False) and getattr(self, "persistent_moe", None) is None
+                    else None
                 )
             else:
                 pending_attn_hc = self.attention_hc.start_sinkhorn(residual, attended)
@@ -2850,7 +2850,7 @@ class PreparedDecoder:
                  vision=None, mla_compute_mode="auto", scoring=None, vocabulary_parallel=False, examples=None,
                  suffix_runtime=None, kv_runtime=None, encoder_only=False, row_shard_prefill=False,
                  row_shard_attention=False, lookahead_inputs=None, compact_logits=False,
-                 persistent_moe_decode=False):
+                 persistent_moe_decode=False, persistent_workspace=None):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
@@ -3121,9 +3121,13 @@ class PreparedDecoder:
             shared_shard_rows = None
         self.layers, carry, prev_defer_mlp_b = [], False, False
         persistent_workspace = (
-            PersistentMoeWorkspace(device=scratch.residual.device)
-            if persistent_moe_decode and mode in ("decode", "verify")
-            else None
+            persistent_workspace
+            if persistent_workspace is not None
+            else (
+                PersistentMoeWorkspace(device=scratch.residual.device)
+                if persistent_moe_decode and mode in ("decode", "verify")
+                else None
+            )
         )
         self.engram_overlaps = {}
         self.ffn_engram_overlaps = {}
