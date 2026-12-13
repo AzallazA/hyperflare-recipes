@@ -264,8 +264,8 @@ def test_draft_round_builds_its_batch_from_the_layout_declaration(monkeypatch):
     (2, "_markov_step_batched", (8, 1, 1), 128, 4),
     (4, "_markov_step_batched4", (8, 1, 1), 128, 2),
     (8, "_markov_step_batched8", (8, 1, 1), 128, 2),
-    (16, "_markov_step_batched8", (8, 2, 1), 128, 2),
-    (32, "_markov_step_batched8", (8, 4, 1), 128, 2),
+    (16, "_markov_step_tiled_2d", (1, 8, 1), 128, 4),
+    (32, "_markov_step_tiled_2d", (1, 8, 1), 128, 4),
 ])
 def test_markov_proposals_selects_batched8_through_32_and_pre_resolves_batch_one(
         monkeypatch, batch, expected_kernel, expected_grid, expected_chunk, expected_warps):
