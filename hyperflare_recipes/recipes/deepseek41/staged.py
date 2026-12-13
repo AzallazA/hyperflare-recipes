@@ -850,6 +850,22 @@ def _mhc_sig(mhc) -> tuple:
         bool(getattr(mhc, "compile_post_y", True)),
         getattr(mhc, "dense_encoded_layout", None),
         float(getattr(mhc, "mxfp8_min_amax", 0.0)) if getattr(mhc, "emit_mxfp8_dense", False) else 0.0,
+        getattr(mhc, "arrive_counter", None) is not None,
+    )
+
+
+def _wg_sig(wg) -> tuple:
+    if wg is None:
+        return ("none",)
+    wg_pol = getattr(wg, "policy", None)
+    return (
+        bool(getattr(wg, "_direct_dst_wg_enabled", False)),
+        bool(getattr(wg_pol, "direct_dst_wg", False)),
+        str(getattr(wg_pol, "precompact_wob_mode", "off")),
+        tuple(sorted(int(x) for x in getattr(wg, "_precompact_wob_layers", ()))),
+        bool(getattr(wg, "_wob_hiprio_compact", False)),
+        bool(getattr(wg, "_unpack_evict_first", False)),
+        bool(getattr(wg_pol, "unpack_evict_first", False)),
     )
 
 
@@ -871,6 +887,8 @@ def _attention_sig(attn) -> tuple:
         0 if comp is None else int(getattr(comp, "ratio", 0)),
         False if comp is None else bool(getattr(comp, "deferred", False)),
         False if comp is None else bool(getattr(comp, "skip_deferred_commit", False)),
+        False if comp is None else bool(getattr(comp, "fuse_vg", False)),
+        False if comp is None else bool(getattr(comp, "strided_vg", False)),
         len(selectors),
         bool(getattr(attn, "is_candidate_producer", False)),
         bool(getattr(attn, "uses_candidates", False)),
@@ -966,17 +984,23 @@ def _layer_structural_signature(
     wg_has_early_woa_in: bool = False,
     wg_cur_woa_waited: bool = False,
     wg_early_woa_out: str = "none",
+    wg_cur_qb_deferred: bool = False,
     engram_in_kind: str = "none",
 ) -> tuple:
     """Return an exhaustive hashable tuple covering every Dynamo-traced Python attribute of ``layer``."""
     experts = getattr(layer, "experts", None)
     shared = getattr(layer, "shared", None)
+    shared_up = None if shared is None else getattr(shared, "up_projection", None)
+    shared_down = None if shared is None else getattr(shared, "down_projection", None)
     experts_sig = (
         None if experts is None else type(experts).__name__,
         bool(getattr(experts, "async_csf_reuses_across_halves", False)),
         bool(getattr(experts, "has_parked_experts", False)),
         None if shared is None else type(shared).__name__,
         bool(getattr(shared, "supports_residual", False)),
+        bool(getattr(shared_up, "is_fused_swiglu_up_quant", False)),
+        bool(getattr(shared_down, "is_fused_swiglu_down", False)),
+        bool(getattr(shared_down, "use_dp_contract", False)),
         getattr(layer, "concurrent_shared", None) is not None,
         bool(getattr(layer, "shared_joins_before_experts", False)),
         bool(getattr(layer, "prefill_shared_preinit_scatter", False)),
@@ -984,6 +1008,7 @@ def _layer_structural_signature(
         bool(getattr(layer, "prefill_async_csf_decode", False)),
         bool(getattr(layer, "ffn_packed_gather", False)),
         bool(getattr(layer, "ffn_packed_views3", False)),
+        bool(getattr(layer, "ffn_direct_dst_ag", False)),
         bool(getattr(layer, "ffn_strided_a", False)),
         getattr(layer, "ffn_quantizer_plan", None) is not None,
         getattr(layer, "hot_map", None) is not None,
@@ -1020,6 +1045,7 @@ def _layer_structural_signature(
         getattr(layer, "incoming_post", None) is not None,
         bool(getattr(layer, "defer_post_a_to_engram", False)),
         bool(getattr(layer, "split_mhc", False)),
+        int(getattr(layer, "defer_mhc_join_max_m", 0)),
         getattr(layer, "attn_fused_mhc", None) is not None,
         bool(getattr(layer, "attn_fused_mhc_deferred_mega", False)),
         getattr(layer, "ffn_fused_mhc", None) is not None,
@@ -1038,8 +1064,13 @@ def _layer_structural_signature(
         bool(getattr(layer, "decouple_engram_dma", False)),
         bool(getattr(layer, "decollide_engram1_mlp0", False)),
         int(getattr(layer, "pace_engram_cr_mlp1", 0)),
+        bool(getattr(layer, "decollide_l0_h2d", False)),
+        bool(getattr(layer, "l0_decouple_qb", False)),
         bool(getattr(layer, "decollide_l0_qb_h2d", False)),
+        bool(getattr(layer, "l0_decouple_h2d_wob", False)),
         bool(getattr(layer, "hide_wob_before_qb", False)),
+        bool(getattr(layer, "has_dsa_indexer", False)),
+        bool(getattr(layer, "decollide_wob_unpack", False)),
         bool(getattr(layer, "defer_l0_engram_blk0", False)),
         getattr(layer, "boundary", None) is not None,
         bool(getattr(layer, "has_image_mask", False)),
@@ -1047,7 +1078,12 @@ def _layer_structural_signature(
         bool(getattr(layer, "dynamic_live_rows", False)),
         bool(getattr(layer, "dsa_r2_hoist_kva", False)),
         bool(getattr(layer, "comp_early_kva", False)) if getattr(layer, "dsa_r2_hoist_kva", False) else False,
+        bool(getattr(layer, "comp_early_kva_overlap", False)) if getattr(layer, "dsa_r2_hoist_kva", False) else False,
         bool(getattr(layer, "comp_pre_qb_half_b", False)) if getattr(layer, "dsa_r2_hoist_kva", False) else False,
+        bool(getattr(layer, "fix_l13_engram0_hide", False)),
+        bool(getattr(layer, "l0_early_woa", False)),
+        bool(getattr(layer, "defer_engram_qb_woa", False)),
+        bool(getattr(layer, "next_is_engram", False)),
         int(getattr(layer, "hide_wob_max_h", 0)) if getattr(layer, "row_shard_dma", False) else 0,
         bool(getattr(layer, "p2p_kv_gather", False)),
         bool(getattr(layer, "kv_uses_separate_dma", False)),
@@ -1062,6 +1098,9 @@ def _layer_structural_signature(
         bool(getattr(layer, "defer_qb_half_b", False)),
         bool(getattr(layer, "defer_ffna_behind_kvb", False)),
         bool(getattr(layer, "split_wo_wait", False)),
+        bool(getattr(layer, "deep_ctx_dsa_variant", False)),
+        bool(getattr(layer, "has_deep_ctx_dsa_split", False)),
+        int(getattr(layer, "dsa_max_kv_len", 0)),
         getattr(layer, "attn_quantizer_plan", None) is not None,
         bool(getattr(layer, "attn_hc_emit_mxfp8", False)),
         _mhc_sig(getattr(layer, "attention_hc", None)),
@@ -1083,6 +1122,7 @@ def _layer_structural_signature(
         bool(wg_has_early_woa_in),
         bool(wg_cur_woa_waited),
         wg_early_woa_out,
+        bool(wg_cur_qb_deferred),
         engram_in_kind,
     )
 
@@ -3464,6 +3504,8 @@ def _build_verify_or_packed_stages(
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
             getattr(decoder, "_host_rows_task", None) is not None,
+            int(getattr(getattr(decoder, "host_rows", None), "max_ctas", 0) or 0),
+            int(getattr(getattr(decoder, "host_rows", None), "overlap_max_ctas", 0) or 0),
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
             len(verify_r2_comp_layers),
@@ -3518,6 +3560,8 @@ def _build_verify_or_packed_stages(
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
             getattr(decoder, "_host_rows_task", None) is not None,
+            int(getattr(getattr(decoder, "host_rows", None), "max_ctas", 0) or 0),
+            int(getattr(getattr(decoder, "host_rows", None), "overlap_max_ctas", 0) or 0),
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
             len(verify_r2_comp_layers),
@@ -4536,6 +4580,10 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 self._geom_layout.has_image_mask,
                 self._suffix_meta_layout.has_steering_scale,
                 self._suffix_geom_layout.has_image_mask,
+                bool(getattr(decoder, "row_shard_attention", False)),
+                bool(getattr(decoder, "deep_ctx_dsa_variant", False)),
+                bool(getattr(decoder, "has_deep_ctx_dsa_split", False)),
+                int(getattr(decoder, "dsa_max_kv_len", 0)),
             )
             stages.append(
                 CompiledStage(
@@ -4626,6 +4674,8 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
             getattr(decoder, "_host_rows_task", None) is not None,
+            int(getattr(getattr(decoder, "host_rows", None), "max_ctas", 0) or 0),
+            int(getattr(getattr(decoder, "host_rows", None), "overlap_max_ctas", 0) or 0),
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
             _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),
@@ -4979,6 +5029,8 @@ def _rs_early_woa_mode(
         return "none"
     if not bool(getattr(layer, "early_woa_ffnb", False)):
         return "none"
+    if bool(getattr(layer, "defer_engram_qb_woa", False)) and bool(getattr(layer, "next_is_engram", False)):
+        return "none"
     has_eng_work = bool(
         decoder.ffn_engram_overlaps.get(layer_index)
         or decoder.ffn_proj_weight_overlaps.get(layer_index)
@@ -5240,15 +5292,36 @@ class _RowShardStemStage:
         weight_gather = getattr(decoder, "weight_gather", None)
         weight_channel_token = None
         cur_pending_w = None
+        use_split_host_embed = bool(
+            getattr(decoder, "row_shard_dma", False)
+            and getattr(decoder, "shard_host_rows", False)
+            and getattr(decoder, "host_rows", None) is not None
+            and hasattr(decoder, "_embed_incoming_split")
+        )
+        defer_l0_qb_to_h2d_done = bool(
+            use_split_host_embed
+            and weight_gather is not None
+            and getattr(decoder, "decollide_l0_h2d", False)
+        )
         if weight_gather is not None:
             weight_channel_token = torch.empty(1, dtype=torch.int32, device=dev)
-            start_l0 = getattr(weight_gather, "start_qb", None)
-            if start_l0 is None:
-                start_l0 = weight_gather.start_all
-            cur_pending_w = start_l0(0, [metadata.token_ids], channel_token=weight_channel_token)
+            if not defer_l0_qb_to_h2d_done:
+                start_l0 = getattr(weight_gather, "start_qb", None)
+                if start_l0 is None:
+                    start_l0 = weight_gather.start_all
+                cur_pending_w = start_l0(0, [metadata.token_ids], channel_token=weight_channel_token)
 
         has_image_mask = self.has_image_mask
-        incoming, pre_mix = _unpack_embed_incoming(decoder, metadata)
+        deferred_src_b = None
+        if use_split_host_embed:
+            incoming, pre_mix, deferred_src_b = decoder._embed_incoming_split(metadata)
+            if defer_l0_qb_to_h2d_done:
+                start_l0 = getattr(weight_gather, "start_qb", None)
+                if start_l0 is None:
+                    start_l0 = weight_gather.start_all
+                cur_pending_w = start_l0(0, [incoming[0]], channel_token=weight_channel_token)
+        else:
+            incoming, pre_mix = _unpack_embed_incoming(decoder, metadata)
         indices = decoder.window_metadata(metadata)
 
         shard_inputs = None
@@ -5313,8 +5386,6 @@ class _RowShardStemStage:
                 request_ids=sh_req_ids,
                 active_width_a=active_a,
             )
-
-        deferred_src_b = None
 
         image_mask = torch.ops.flare.snapshot(metadata.token_ids >= 129280) if has_image_mask else None
 
@@ -5474,6 +5545,7 @@ class _RowShardLayerStage:
         cur_woa_waited: bool,
         early_woa_out: bool,
         eng_l1_layout: _EngramL1PayloadLayout | None,
+        cur_qb_deferred: bool = False,
     ):
         self.layer = layer
         self.bound_wg = bound_wg
@@ -5495,6 +5567,7 @@ class _RowShardLayerStage:
         self.cur_woa_waited = bool(cur_woa_waited)
         self.early_woa_out = bool(early_woa_out)
         self.eng_l1_layout = eng_l1_layout
+        self.cur_qb_deferred = bool(cur_qb_deferred)
 
     def __call__(self, *args):
         pos = 0
@@ -5515,6 +5588,8 @@ class _RowShardLayerStage:
         cur_attn_weights = None
         out_next_qb = None
         out_next_woa = None
+        out_cur_qb = None
+        out_cur_woa = None
         if self.has_wg:
             weight_channel_token = args[pos]
             pos += 1
@@ -5524,13 +5599,19 @@ class _RowShardLayerStage:
             nxt_wg = args[pos : pos + wg_len] if self.has_next_wg else None
             if self.has_next_wg:
                 pos += wg_len
-            cur_attn_weights = self.bound_wg.make_cur_phased_qb(
-                cur_wg[0],
-                cur_wg[1],
-                woa_vals=cur_wg[2] if (self.has_early_woa_in and self.wg_has_woa_slots) else None,
-                woa_sc=cur_wg[3] if (self.has_early_woa_in and self.wg_has_woa_slots) else None,
-                woa_waited=self.cur_woa_waited,
-            )
+            if self.cur_qb_deferred:
+                cur_attn_weights = None
+                out_cur_qb = (cur_wg[0], cur_wg[1])
+                if self.wg_has_woa_slots:
+                    out_cur_woa = (cur_wg[2], cur_wg[3])
+            else:
+                cur_attn_weights = self.bound_wg.make_cur_phased_qb(
+                    cur_wg[0],
+                    cur_wg[1],
+                    woa_vals=cur_wg[2] if (self.has_early_woa_in and self.wg_has_woa_slots) else None,
+                    woa_sc=cur_wg[3] if (self.has_early_woa_in and self.wg_has_woa_slots) else None,
+                    woa_waited=self.cur_woa_waited,
+                )
             if self.has_next_wg and nxt_wg is not None:
                 out_next_qb = (nxt_wg[0], nxt_wg[1])
                 if self.early_woa_out and self.wg_has_woa_slots:
@@ -5571,6 +5652,8 @@ class _RowShardLayerStage:
                 weight_handoff=[] if self.has_next_wg else None,
                 out_next_qb=out_next_qb,
                 out_next_woa=out_next_woa,
+                out_cur_qb=out_cur_qb,
+                out_cur_woa=out_cur_woa,
             )
 
         out_incoming, out_mix, _, new_selection = self.layer(
@@ -5629,6 +5712,7 @@ class _RowShardEngramPairStage:
         engram_project_a,
         expected_chunks_b: int,
         use_gather_b: bool,
+        cur_qb_deferred_b: bool = False,
     ):
         self.layer_a = layer_a
         self.layer_b = layer_b
@@ -5658,6 +5742,7 @@ class _RowShardEngramPairStage:
         self.engram_project_a = engram_project_a
         self.expected_chunks_b = int(expected_chunks_b)
         self.use_gather_b = bool(use_gather_b)
+        self.cur_qb_deferred_b = bool(cur_qb_deferred_b)
 
     def __call__(self, *args):
         pos = 0
@@ -5791,13 +5876,20 @@ class _RowShardEngramPairStage:
             kw_b["engram_prefetched_blk1"] = eng_state["prefetched_blk1"]
 
         if self.has_wg:
-            cur_attn_b = self.bound_wg_b.make_cur_phased_qb(
-                mid_wg[0],
-                mid_wg[1],
-                woa_vals=mid_wg[2] if (self.early_woa_out_a and self.wg_has_woa_slots) else None,
-                woa_sc=mid_wg[3] if (self.early_woa_out_a and self.wg_has_woa_slots) else None,
-                woa_waited=bool(self.bound_wg_b._cur.static_wob is not None),
-            )
+            if self.cur_qb_deferred_b:
+                cur_attn_b = None
+                out_cur_qb_b = (mid_wg[0], mid_wg[1])
+                out_cur_woa_b = (mid_wg[2], mid_wg[3]) if self.wg_has_woa_slots else None
+            else:
+                cur_attn_b = self.bound_wg_b.make_cur_phased_qb(
+                    mid_wg[0],
+                    mid_wg[1],
+                    woa_vals=mid_wg[2] if (self.early_woa_out_a and self.wg_has_woa_slots) else None,
+                    woa_sc=mid_wg[3] if (self.early_woa_out_a and self.wg_has_woa_slots) else None,
+                    woa_waited=bool(self.bound_wg_b._cur.static_wob is not None),
+                )
+                out_cur_qb_b = None
+                out_cur_woa_b = None
             kw_b.update(
                 weight_gather=self.bound_wg_b,
                 attn_weights=cur_attn_b,
@@ -5809,6 +5901,8 @@ class _RowShardEngramPairStage:
                 out_next_woa=(cur_wg[2], cur_wg[3])
                 if (self.has_next_wg_b and self.early_woa_out_b and self.wg_has_woa_slots)
                 else None,
+                out_cur_qb=out_cur_qb_b,
+                out_cur_woa=out_cur_woa_b,
             )
 
         out_incoming, out_mix, _, new_selection = self.layer_b(
@@ -6036,12 +6130,32 @@ class _RowShardMonolithicEncoderBoundaryStage:
         weight_channel_token = torch.empty(1, dtype=torch.int32, device=dev) if weight_gather is not None else None
         cur_pending_w = None
         cur_attn_weights = None
-        if weight_gather is not None:
+        use_split_host_embed = bool(
+            getattr(decoder, "row_shard_dma", False)
+            and getattr(decoder, "shard_host_rows", False)
+            and getattr(decoder, "host_rows", None) is not None
+            and hasattr(decoder, "_embed_incoming_split")
+        )
+        defer_l0_qb_to_h2d_done = bool(
+            use_split_host_embed
+            and weight_gather is not None
+            and getattr(decoder, "decollide_l0_h2d", False)
+        )
+        if weight_gather is not None and not defer_l0_qb_to_h2d_done:
             start_l0 = getattr(weight_gather, "start_qb", None)
             if start_l0 is None:
                 start_l0 = weight_gather.start_all
             cur_pending_w = start_l0(0, [source_metadata.token_ids], channel_token=weight_channel_token)
-        incoming, pre_mix = _unpack_embed_incoming(decoder, source_metadata)
+        deferred_src_b = None
+        if use_split_host_embed:
+            incoming, pre_mix, deferred_src_b = decoder._embed_incoming_split(source_metadata)
+            if defer_l0_qb_to_h2d_done:
+                start_l0 = getattr(weight_gather, "start_qb", None)
+                if start_l0 is None:
+                    start_l0 = weight_gather.start_all
+                cur_pending_w = start_l0(0, [incoming[0]], channel_token=weight_channel_token)
+        else:
+            incoming, pre_mix = _unpack_embed_incoming(decoder, source_metadata)
         indices = decoder.window_metadata(source_metadata)
         has_image_mask = any(layer.has_image_mask for layer in decoder.layers)
         image_mask = torch.ops.flare.snapshot(source_metadata.token_ids >= 129280) if has_image_mask else None
@@ -6065,6 +6179,9 @@ class _RowShardMonolithicEncoderBoundaryStage:
                 else:
                     engram_projected = torch.cat(st["chunks"], dim=0).view(incoming[0].shape[0], 25600)
             layer_kw: dict[str, object] = {}
+            if index == 0 and deferred_src_b is not None:
+                layer_kw["deferred_src_b"] = deferred_src_b
+                deferred_src_b = None
             if index in decoder.ffn_engram_overlaps:
                 layer_kw["ffn_engram_overlaps"] = tuple(
                     (prep, cr_p, bound, engram_states[c], use_g)
@@ -6239,6 +6356,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             if getattr(decoder, "is_asym_row_shard", False)
             else "shared"
         )
+        if getattr(decoder, "deep_ctx_dsa_variant", False):
+            enc_variant = f"{enc_variant}_deepctx"
         enc_base_exclude = tuple(sorted(set(base_exclude) | {"cute_megakernel"}))
 
         if tokens > max_tokens:
@@ -6260,6 +6379,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 suffix_geom_layout=self._suffix_geom_layout,
                 base_exclude=base_exclude,
             )
+            pf = getattr(getattr(decoder, "policy", None), "prefill", None)
+            enc_layers_all = getattr(decoder, "layers", ()) or ()
             mono_sig = (
                 "rs_mono_enc_bndry",
                 tokens,
@@ -6276,6 +6397,83 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 self._geom_layout.has_image_mask,
                 self._suffix_meta_layout.has_steering_scale,
                 self._suffix_geom_layout.has_image_mask,
+                bool(getattr(decoder, "row_shard_attention", False)),
+                bool(getattr(decoder, "deep_ctx_dsa_variant", False)),
+                bool(getattr(decoder, "has_deep_ctx_dsa_split", False)),
+                int(getattr(decoder, "dsa_max_kv_len", 0)),
+                bool(pf and pf.boundary_pace_mlp1),
+                bool(pf and pf.boundary_fifo_pack),
+                bool(pf and pf.l19_epilogue_overlap),
+                bool(pf and pf.direct_dst_ffn_ag),
+                bool(pf and pf.comp_early_kva_overlap),
+                bool(pf and pf.fix_l13_engram0_hide),
+                bool(pf and pf.l0_early_woa),
+                bool(pf and pf.decollide_wob_unpack),
+                bool(pf and pf.defer_engram_qb_woa),
+                int(pf.pace_engram_cr_mlp1 if pf is not None else 0),
+                bool(
+                    (pf and pf.fused_swiglu_up_quant)
+                    or any(
+                        bool(
+                            getattr(
+                                getattr(getattr(layer, "shared", None), "up_projection", None),
+                                "is_fused_swiglu_up_quant",
+                                False,
+                            )
+                        )
+                        for layer in enc_layers_all
+                    )
+                ),
+                bool(
+                    (pf and pf.shdn_dp_tactics)
+                    or any(
+                        bool(
+                            getattr(
+                                getattr(getattr(layer, "shared", None), "down_projection", None),
+                                "use_dp_contract",
+                                False,
+                            )
+                        )
+                        for layer in enc_layers_all
+                    )
+                ),
+                bool(
+                    any(
+                        bool(
+                            getattr(
+                                getattr(getattr(layer, "shared", None), "down_projection", None),
+                                "is_fused_swiglu_down",
+                                False,
+                            )
+                        )
+                        for layer in enc_layers_all
+                    )
+                ),
+                bool(
+                    (pf and pf.strided_compressor_gemm)
+                    or any(
+                        bool(
+                            getattr(
+                                getattr(getattr(getattr(layer, "attention", None), "global_kv", None), "compressor", None),
+                                "fuse_vg",
+                                False,
+                            )
+                        )
+                        for layer in enc_layers_all
+                    )
+                ),
+                int(getattr(getattr(decoder, "host_rows", None), "max_ctas", 0) or 0),
+                int(getattr(getattr(decoder, "host_rows", None), "overlap_max_ctas", 0) or 0),
+                _wg_sig(getattr(decoder, "weight_gather", None)),
+                bool(pf and pf.direct_dst_wg),
+                str(pf.precompact_wob_mode) if pf is not None else "off",
+                bool(pf and pf.unpack_evict_first),
+                bool(getattr(decoder, "decollide_l0_h2d", False) or (pf is not None and pf.decollide_l0_h2d)),
+                bool(getattr(decoder, "l0_decouple_qb", False) or (pf is not None and pf.l0_decouple_qb)),
+                bool(getattr(decoder, "l0_decouple_h2d_wob", False) or (pf is not None and pf.l0_decouple_h2d_wob)),
+                bool(getattr(decoder, "decollide_l0_qb_h2d", False) or (pf is not None and pf.decollide_l0_qb_h2d)),
+                int(pf.hide_wob_max_h if pf is not None else 0),
+                getattr(decoder, "_shard_host_rows_b_task", None) is not None,
             )
             mono_stage = CompiledStage(
                 key=f"ds41_rs_mono_enc_c{tokens}_{_short_sig_tag(mono_sig)}",
@@ -6382,12 +6580,19 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             getattr(decoder, "vision", None) is not None,
             l0_out_mode,
             has_wg,
+            _wg_sig(wg) if has_wg else None,
+            bool(has_wg and 0 in getattr(wg, "_precompact_wob_layers", ())),
             wg_alloc_woa,
             early_woa_modes[0],
             has_lookahead,
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "decollide_l0_h2d", False)),
             bool(getattr(decoder, "l0_decouple_qb", False)),
+            getattr(decoder, "_shard_host_rows_b_task", None) is not None,
+            int(getattr(getattr(decoder, "host_rows", None), "max_ctas", 0) or 0),
+            int(getattr(getattr(decoder, "host_rows", None), "overlap_max_ctas", 0) or 0),
+            bool(getattr(decoder, "deep_ctx_dsa_variant", False)),
+            int(getattr(decoder, "dsa_max_kv_len", 0)),
             eng_l1_layout.tensor_count,
             raw_hist_spec is not None,
             self._meta_layout.has_steering_scale,
@@ -6493,6 +6698,11 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     wg_cur_woa_waited=(in_woa_a == "rep"),
                     wg_early_woa_out=out_woa_a,
                 )
+                cur_qb_deferred_b = bool(
+                    has_wg
+                    and getattr(layer_a, "defer_engram_qb_woa", False)
+                    and getattr(layer_a, "next_is_engram", False)
+                )
                 sig_b = _layer_structural_signature(
                     layer_b,
                     in_mode=out_mode_a,
@@ -6506,6 +6716,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     wg_has_early_woa_in=(out_woa_a != "none"),
                     wg_cur_woa_waited=(out_woa_a == "rep"),
                     wg_early_woa_out=out_woa_b,
+                    wg_cur_qb_deferred=cur_qb_deferred_b,
                     engram_in_kind="pair_local",
                 )
                 pair_sig = (
@@ -6516,6 +6727,9 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     self._geom_layout.has_image_mask,
                     self._shard_layout is not None,
                     wg_alloc_woa,
+                    _wg_sig(wg) if has_wg else None,
+                    bool(has_wg and idx in getattr(wg, "_precompact_wob_layers", ())),
+                    bool(has_wg and (idx + 1) in getattr(wg, "_precompact_wob_layers", ())),
                     sig_a,
                     sig_b,
                 )
@@ -6570,6 +6784,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                             engram_project_a=eng_proj_a,
                             expected_chunks_b=exp_chunks,
                             use_gather_b=use_gather,
+                            cur_qb_deferred_b=cur_qb_deferred_b,
                         ),
                         example_args=tuple(ex_args),
                         variant=enc_variant,
@@ -6615,6 +6830,11 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 ex_args.extend(eng_l1_specs)
                 drop_slots.append("eng_l1")
 
+            cur_qb_deferred = bool(
+                has_wg
+                and getattr(prev_layer, "defer_engram_qb_woa", False)
+                and getattr(prev_layer, "next_is_engram", False)
+            )
             sig = (
                 *_layer_structural_signature(
                     layer,
@@ -6629,6 +6849,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     wg_has_early_woa_in=(in_woa != "none"),
                     wg_cur_woa_waited=(in_woa == "rep"),
                     wg_early_woa_out=out_woa,
+                    wg_cur_qb_deferred=cur_qb_deferred,
                     engram_in_kind=f"l1_{eng_l1_layout.tensor_count}" if has_eng_l1 else "none",
                 ),
                 rs_carry_layout.uses_non_zero_copy_paced,
@@ -6636,6 +6857,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 self._geom_layout.has_image_mask,
                 self._shard_layout is not None,
                 wg_alloc_woa,
+                _wg_sig(wg) if has_wg else None,
+                bool(has_wg and idx in getattr(wg, "_precompact_wob_layers", ())),
             )
             role = _layer_role_label(layer, is_aux=False, has_next_wg=(next_idx is not None), row_shard=True)
             stage_key = f"ds41_rs_c{tokens}_{role}_{_short_sig_tag(sig)}"
@@ -6663,6 +6886,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                         cur_woa_waited=(in_woa == "rep"),
                         early_woa_out=(out_woa != "none"),
                         eng_l1_layout=eng_l1_layout if has_eng_l1 else None,
+                        cur_qb_deferred=cur_qb_deferred,
                     ),
                     example_args=tuple(ex_args),
                     variant=enc_variant,
@@ -6754,6 +6978,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             rs_carry_layout.tensor_count,
             bool(getattr(decoder.layers[decoder.weights.config.decoder_start].boundary, "shard_csa1", False)),
             bool(getattr(decoder.layers[decoder.weights.config.decoder_start].boundary, "val_uses_separate_dma", False)),
+            bool(getattr(decoder.layers[decoder.weights.config.decoder_start].boundary, "boundary_fifo_pack", False)),
+            bool(getattr(decoder.layers[decoder.weights.config.decoder_start].boundary, "l19_epilogue_overlap", False)),
             self._suffix_meta_layout.tokens,
             raw_hist_spec is not None,
             suffix_carry_layout.tensor_count,

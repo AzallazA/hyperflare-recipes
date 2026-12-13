@@ -95,7 +95,8 @@ def test_tp3_resident_18k_policy_defaults():
     m = pol.memory
     assert m.embed_host is True
     assert m.embed_rows is True
-    assert m.host_embed_max_ctas == 128
+    assert m.host_embed_max_ctas == 256
+    assert m.host_embed_overlap_max_ctas == 64
     assert m.shard_host_embed is True
     assert m.vision_host is True
     assert m.vision_stage is True
@@ -125,21 +126,37 @@ def test_tp3_resident_18k_policy_defaults():
     assert p.rs_only_dma is True
     assert p.non_ar_packed_prefill_max_tokens == 1024
     assert p.prefill_graphs == default_tp3_prefill_ladder(18432)
-    assert 32 not in p.prefill_graphs
-    assert 64 in p.prefill_graphs
+    assert p.prefill_graphs == (
+        16, 32, 128, 256, 512, 768, 1536, 2304, 3072, 4608,
+        6144, 8448, 10752, 12288, 14592, 18432,
+    )
+    assert 10752 in p.prefill_graphs
+    assert 14592 in p.prefill_graphs
     for chunk in (7680, 9216, 12288, 15360, 18432):
         ladder = default_tp3_prefill_ladder(chunk)
         assert ladder is not None
-        assert 16 not in ladder
-        assert 32 not in ladder
-        assert ladder[:3] == (64, 128, 256)
-        assert all(bucket > 0 and bucket % 64 == 0 for bucket in ladder)
-    assert p.prefill_skip_suffix == (18432,)
+        assert all(bucket in (16, 32) or (bucket >= 64 and bucket % 64 == 0) for bucket in ladder)
+    assert p.prefill_skip_suffix == (6144, 8448, 10752, 12288, 14592, 18432)
+    assert p.index_row_split == (18432,)
+    assert p.index_row_split_min_context == 276480
+    assert p.index_row_split_variants == ("prefill",)
+    assert p.sym_ag_fast_mode == 1
     assert p.weight_prepack is True
     assert p.phased_wg_l1_19 is True
     assert p.wg_decouple_wob is True
     assert p.wob_double_buf is True
-    assert p.hide_wob_max_h == 4224
+    assert p.hide_wob_max_h == 7680
+    assert p.boundary_pace_mlp1 is True
+    assert p.boundary_fifo_pack is True
+    assert p.l19_epilogue_overlap is True
+    assert p.direct_dst_ffn_ag is True
+    assert p.comp_early_kva_overlap is True
+    assert p.fix_l13_engram0_hide is True
+    assert p.l0_early_woa is False
+    assert p.decollide_wob_unpack is True
+    assert p.precompact_wob_mode == "l0"
+    assert p.defer_engram_qb_woa is True
+    assert p.row_shard_attn_min_tokens == 6144
     assert p.comp_views3 is True
     assert p.ffn_packed_views3 is True
     assert p.indexer_query_rows == 3072
@@ -236,6 +253,7 @@ def test_tp4_resident_16k_c64_policy_defaults():
     assert p.fused_post_engram_halfa is False
     assert p.engram_overlap_cr_mlp1 is False
     assert p.comp_views3 is False
+    assert p.defer_engram_qb_woa is False
     assert p.ffn_packed_views3 is False
 
     # Verified TP=4 decode / mHC / Engram / DSA / J_PN gains for C=64.
@@ -556,7 +574,7 @@ def test_row_shard_splits_and_pinned_qproj_plans():
     assert mid96["qkv_a"]["split_k_slices"] == 4 and mid96["q_b"]["tile_m"] == 128
 
     assert default_tp3_skip_suffix(7680) == (3072, 4608, 6144, 7680)
-    assert default_tp3_skip_suffix(18432) == (18432,)
+    assert default_tp3_skip_suffix(18432) == (6144, 8448, 10752, 12288, 14592, 18432)
 
 
 def test_weight_layout_fingerprints_reflect_memory_placement():
@@ -570,6 +588,13 @@ def test_weight_layout_fingerprints_reflect_memory_placement():
     assert base.target_weight_layout_fingerprint() != no_zra.target_weight_layout_fingerprint()
     assert base.target_weight_layout_fingerprint() != no_vis.target_weight_layout_fingerprint()
     assert base.target_weight_layout_fingerprint() != no_emb.target_weight_layout_fingerprint()
+    # strided_compressor_gemm alters packed compressor weights (fused vg vs separate wkv/wgate).
+    assert "strided_compressor_gemm" in base.target_weight_fingerprint_fields()
+    toggled_scg = replace(
+        base,
+        prefill=replace(base.prefill, strided_compressor_gemm=not base.prefill.strided_compressor_gemm),
+    )
+    assert base.target_weight_layout_fingerprint() != toggled_scg.target_weight_layout_fingerprint()
     no_markov = replace(base, memory=replace(base.memory, markov_embed_host=False, markov_stage_rows=False))
     assert base.draft_weight_layout_fingerprint() != no_markov.draft_weight_layout_fingerprint()
 
@@ -1050,7 +1075,7 @@ def test_policy_defaults_and_validation_all_regimes():
     assert pol_tp3.prefill.overlap_engram_lookup is True
     assert pol_tp3.prefill.decouple_engram_dma is True
     assert pol_tp3.prefill.decollide_engram1_mlp0 is True
-    assert pol_tp3.prefill.pace_engram_cr_mlp1 == 1
+    assert pol_tp3.prefill.pace_engram_cr_mlp1 == 2
     assert pol_tp3.prefill.fix_l14_engram_overlap is True
     assert pol_tp3.decode.engram2_stage1_layer == 10
     assert pol_tp3.decode.engram2_stage2_layer == 13
@@ -1508,30 +1533,41 @@ def test_manifest_parameters_omits_legacy_default_weight_fingerprints():
 
     sm120 = SimpleNamespace(capability=(12, 0), total_bytes=96 << 30, integrated=False)
 
-    # Legacy TP4 resident (no steering_sidecar): omits both fingerprints.
-    tp4_params = DeepSeek41Parameters(
+    # Legacy default (e.g. TP8 / shared-extents baseline, no steering_sidecar): omits both fingerprints.
+    tp8_params = DeepSeek41Parameters(
         prefill_chunk=4096,
         row_shard_prefill=True,
         row_shard_attention=True,
         speculation=SpeculationParameters(method="dspark", draft_tokens=7),
     )
+    tp8_ctx = ParameterContext(world_size=8, gpus=(sm120,) * 8)
+    tp8_keys = {k for k, _, _ in tp8_params.manifest_parameters(tp8_ctx)}
+    assert "deepseek41.target_weight_layout_fingerprint" not in tp8_keys
+    assert "deepseek41.draft_weight_layout_fingerprint" not in tp8_keys
+
+    # TP4 resident emits target fingerprint iff strided_compressor_gemm (fused vg) diverges from legacy,
+    # and always omits draft fingerprint.
     tp4_ctx = ParameterContext(world_size=4, gpus=(sm120,) * 4)
-    tp4_keys = {k for k, _, _ in tp4_params.manifest_parameters(tp4_ctx)}
-    assert "deepseek41.target_weight_layout_fingerprint" not in tp4_keys
+    tp4_pol = tp8_params.resolve_policy(tp4_ctx)
+    tp4_keys = {k for k, _, _ in tp8_params.manifest_parameters(tp4_ctx)}
+    assert ("deepseek41.target_weight_layout_fingerprint" in tp4_keys) is tp4_pol.prefill.strided_compressor_gemm
     assert "deepseek41.draft_weight_layout_fingerprint" not in tp4_keys
 
     # SM120 TP3 all-resident: emits BOTH target and draft fingerprints.
     tp3_ctx = ParameterContext(world_size=3, gpus=(sm120,) * 3)
-    tp3_entries = {k: (s, v) for k, s, v in tp4_params.manifest_parameters(tp3_ctx)}
+    tp3_entries = {k: (s, v) for k, s, v in tp8_params.manifest_parameters(tp3_ctx)}
     assert tp3_entries["deepseek41.target_weight_layout_fingerprint"][0] == ParameterScope.TARGET_WEIGHT
     assert tp3_entries["deepseek41.draft_weight_layout_fingerprint"][0] == ParameterScope.DRAFT_WEIGHT
 
-    # Policy rep_wob=True diverges from legacy default target layout.
-    legacy_pol = DeepSeek41TP3Policy.resolve(world_size=4, prefill_chunk_size=4096)
+    # Policy rep_wob=True and strided_compressor_gemm=True diverge from legacy default target layout.
+    legacy_pol = DeepSeek41TP3Policy.resolve(world_size=4, prefill_chunk_size=4096, shared_extents=True)
     assert legacy_pol.has_non_legacy_target_weight_layout() is False
     assert legacy_pol.has_non_legacy_draft_weight_layout() is False
     rep_wob_pol = replace(legacy_pol, memory=replace(legacy_pol.memory, rep_wob=True))
     assert rep_wob_pol.has_non_legacy_target_weight_layout() is True
+    scg_pol = replace(legacy_pol, prefill=replace(legacy_pol.prefill, strided_compressor_gemm=True))
+    assert scg_pol.has_non_legacy_target_weight_layout() is True
+    assert scg_pol.target_weight_layout_fingerprint() != legacy_pol.target_weight_layout_fingerprint()
 
 
 def test_split_draft_pre_sliced_skips_unused_embedding_when_staged(monkeypatch):
@@ -1921,9 +1957,301 @@ def test_megakernel_pool_workspace_owner_zeroing_and_weight_pack() -> None:
     assert "canonical_presplit" in sig_pre
 
 
-def test_small_peer_slab_bytes_exact_dcp_layout_sizing() -> None:
-    """Verify _small_peer_slab_bytes uses exact DCP staging layouts and 256-byte PeerSlab alignment."""
+def test_tp3_deep_ctx_index_row_split_and_terminal_prefill_ladder():
+    from hyperflare_recipes.components import index_row_split as irs
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
+    from hyperflare_recipes.recipes.deepseek41 import recipe as ds_recipe
+
+    pol = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=18432,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+    )
+    assert pol.prefill.prefill_graphs == (
+        16, 32, 128, 256, 512, 768, 1536, 2304, 3072, 4608,
+        6144, 8448, 10752, 12288, 14592, 18432,
+    )
+    assert pol.prefill.prefill_skip_suffix == (6144, 8448, 10752, 12288, 14592, 18432)
+    assert pol.prefill.index_row_split == (18432,)
+    assert pol.prefill.index_row_split_min_context == 276480
+    assert pol.prefill.index_row_split_variants == ("prefill",)
+    assert pol.prefill.sym_ag_fast_mode == 1
+
+    # Context variant catalog emission for prefill18432 only (not terminal_prefill or smaller buckets).
+    assert irs.split_variants(pol, mode="prefill", capacity=18432, scoring=None, world=3, graph="prefill") == (False, True)
+    assert irs.split_variants(pol, mode="prefill", capacity=18432, scoring=None, world=3, graph="terminal_prefill") == (False,)
+    assert irs.split_variants(pol, mode="prefill", capacity=14592, scoring=None, world=3, graph="prefill") == (None,)
+    assert irs.context_variant_name("prefill18432", 276480) == "prefill18432-split-ctx276480"
+    assert irs.parse_context_variant("prefill18432-split-ctx276480") == ("prefill18432", 276480)
+
+    # PreparationConfig accepts 32 in prefill_capacities and keeps vocabulary_channels trimmed to 1 row
+    # even when mtp_only=False and index_row_split is active under row_shard_attention + row_shard_prefill.
+    cfg = ds_bootstrap.PreparationConfig(
+        parameters=replace(
+            ds_recipe.RECIPE.parameters,
+            prefill_chunk=18432,
+            row_shard_prefill=True,
+            row_shard_attention=True,
+            vocabulary_parallel_sampling=True,
+            speculation=replace(ds_recipe.RECIPE.parameters.speculation, mtp_only=False),
+        ),
+        devices=(0, 1, 2),
+    )
+    assert cfg.prefill_capacities == pol.prefill.prefill_graphs
+    assert cfg.mtp_only is False
+    assert ds_bootstrap.vocabulary_channels(cfg, 16) == (1, False)
+    assert cfg.policy.memory.engram_single_chunk_decode is False
+
+    # Small peer slab packs push_v2_inbox alongside compact oneshot/vocab/logprob channels
+    # without allocating a separate 16 MiB VMM segment.
+    slab_bytes = ds_bootstrap._small_peer_slab_bytes(cfg, 128, 3)
+    push_bytes = ds_bootstrap._push_v2_inbox_aligned_bytes(cfg.policy, 3)
+    assert 15 * 1024 * 1024 <= push_bytes < 16 * 1024 * 1024
+    assert push_bytes % 256 == 0
+    assert slab_bytes > push_bytes
+    assert slab_bytes <= 26 * 1024 * 1024
+
+
+def test_sym_ag_fast_mode_plumbing_through_dma_runtime(monkeypatch):
+    from b12x.comm import pcie
+    from hyperflare_recipes.components import collectives as ds_collectives
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
+    from hyperflare_recipes.recipes.deepseek41 import recipe as ds_recipe
+
+    dma_init_calls = []
+
+    class _FakeDmaAllReduce:
+        def __init__(self, *args, **kwargs):
+            dma_init_calls.append(dict(kwargs))
+            self.all_reduce_capable = kwargs.get("all_reduce_capable", True)
+
+    monkeypatch.setattr(pcie, "DmaAllReduce", _FakeDmaAllReduce)
+    monkeypatch.setattr(ds_bootstrap, "create_all_reduce_runtime", lambda *a, **kw: "ar_rt")
+    monkeypatch.setattr(ds_bootstrap, "create_all_gather_runtime", lambda *a, **kw: "ag_rt")
+    monkeypatch.setattr(ds_bootstrap, "create_result_broadcast_runtime", lambda *a, **kw: "rb_rt")
+
+    ds_collectives.create_dma_all_reduce_runtime(
+        None, torch.device("cpu"), max_tokens=256, hidden_size=5120, sym_ag_fast_mode=1,
+    )
+    assert dma_init_calls[-1]["sym_ag_fast_mode"] == 1
+
+    coord = SimpleNamespace(spans_hosts=False)
+    storage = SimpleNamespace(peer_storage="peer")
+    tp3_cfg = ds_bootstrap.PreparationConfig(
+        parameters=replace(
+            ds_recipe.RECIPE.parameters,
+            prefill_chunk=18432,
+            row_shard_prefill=True,
+            row_shard_attention=True,
+        ),
+        devices=(0, 1, 2),
+    )
+    ds_bootstrap._collective_runtimes(
+        tp3_cfg, None, torch.device("cpu"),
+        coordinator=coord, core_storage=storage, verification_samples=64,
+    )
+    assert dma_init_calls[-1]["sym_ag_fast_mode"] == 1
+
+
+def test_direct_dst_wg_precompact_wob_and_evict_first_policy():
+    from hyperflare_recipes.components import weight_gather as wg
+
+    pol = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=18432,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+    )
+    assert pol.prefill.direct_dst_wg is True
+    assert pol.prefill.precompact_wob_mode == "l0"
+    assert pol.prefill.unpack_evict_first is True
+    assert pol.prefill.strided_compressor_gemm is True
+    assert pol.prefill.fused_swiglu_up_quant is True
+    assert pol.prefill.shdn_dp_tactics is True
+
+    wg_pol = WeightGatherPolicy.from_policy(pol)
+    assert wg_pol.direct_dst_wg is True
+    assert wg_pol.precompact_wob_mode == "l0"
+    assert wg_pol.unpack_evict_first is True
+
+    assert wg._precompact_wob_config("off", 20) == (frozenset(), False)
+    assert wg._precompact_wob_config("l0", 20) == (frozenset({0}), True)
+    assert wg._precompact_wob_config("hiprio", 20) == (frozenset(), True)
+    assert wg._precompact_wob_config("all", 4) == (frozenset({0, 1, 2, 3}), False)
+
+    # Bit-exact verification of _qb_direct_dst_targets & _woa_direct_dst_targets byte offsets (asymmetric TP=3).
+    qb_vals = torch.empty((1024, 256), dtype=torch.float8_e4m3fn)
+    qb_sc = torch.empty((1, 8, 2, 32, 4, 4), dtype=torch.uint8)
+    vt, st = wg._qb_direct_dst_targets(
+        qb_vals, qb_sc,
+        world=3, full_q_rows=1024, local_q_rows=384, q_lora_rank=256,
+        full_q_m_tiles=8, local_q_m_tiles=3, q_k_tiles=2, asym_last_rank=True,
+    )
+    assert vt[0] is qb_vals and vt[1] == (0, 0, 0)
+    assert vt[2] == (0, 384 * 256, 768 * 256)
+    assert vt[3] == (384 * 256, 384 * 256, 256 * 256)
+    assert st[0] is qb_sc and st[1] == (384 * 256, 384 * 256, 256 * 256)
+    assert st[2] == (0, 3 * 2 * 512, 6 * 2 * 512)
+    assert st[3] == (3 * 2 * 512, 3 * 2 * 512, 2 * 2 * 512)
+
+    woa_vals = torch.empty((8, 64, 128), dtype=torch.float8_e4m3fn)
+    woa_sc = torch.empty((8, 1, 1, 32, 4, 4), dtype=torch.uint8)
+    wvt, wst = wg._woa_direct_dst_targets(
+        woa_vals, woa_sc,
+        world=3, o_groups=8, local_groups=3, o_lora_rank=64, group_width=128,
+        wo_a_m_tiles=1, wo_a_k_tiles=1, asym_last_rank=True,
+    )
+    assert wvt[3] == (3 * 64 * 128, 3 * 64 * 128, 2 * 64 * 128)
+    assert wst[3] == (3 * 512, 3 * 512, 2 * 512)
+
+    # Bit-exact verification of _precompact_wob_last_rank vs _compact_last_rank_source.
+    hidden, local_cols, last_cols = 128, 192, 128
+    m_tiles, local_kt, last_kt = 1, 6, 4
+    full_v = hidden * local_cols
+    full_s = m_tiles * local_kt * 512
+    src = torch.arange((full_v + full_s), dtype=torch.int64).remainder(251).to(torch.uint8)
+    spec = ("wob", hidden, local_cols, last_cols, m_tiles, local_kt, last_kt)
+    pre = wg._precompact_wob_last_rank(src, spec)
+    ref_buf = torch.empty_like(src)
+    ref = wg._compact_last_rank_source(src, ref_buf, spec)
+    assert torch.equal(pre, ref[: pre.numel()])
+
+
+def test_dense_epilogues_swiglu_up_quant_and_shdn_dp_tactics():
+    from hyperflare_recipes.components import dense_epilogues as de
+
+    q_up = de.FusedMXFP8SwiGLUUpQuantQuery(
+        rows=3072, in_features=5120, width=1024,
+        limit_finite=False, limit=0.0, round_silu=False,
+        clamp_after_silu=False, swiglu_alpha=1.0, swiglu_beta=0.0,
+    )
+    assert de._fused_swiglu_up_quant_tactics(q_up) == (
+        "cutedsl_128x256_swiglu_421_dp",
+        "cutedsl_128x256_swiglu_241_dp",
+        "cutedsl_128x256_swiglu_241_sk2w",
+    )
+    assert de._swiglu_up_quant_tactic_flags("cutedsl_128x256_swiglu_421_dp") == (False, False)
+    assert de._swiglu_up_quant_tactic_flags("cutedsl_128x256_swiglu_241_dp") == (True, False)
+    assert de._swiglu_up_quant_tactic_flags("cutedsl_128x256_swiglu_241_sk2w") == (True, True)
+    assert de._swiglu_up_quant_streamk_bytes(3072, 1024, 5120, 188, tactic="cutedsl_128x256_swiglu_421_dp") == 0
+    assert de._swiglu_up_quant_streamk_bytes(3072, 1024, 5120, 188, tactic="cutedsl_128x256_swiglu_241_dp") == 0
+
+    q_dn = de.FusedSwiGLUDownDPQuery(
+        rows=3072, width=1024, padded_k=1024, out_features=5120,
+        limit_finite=False, limit=0.0, round_silu=False,
+        clamp_after_silu=False, swiglu_alpha=1.0, swiglu_beta=0.0,
+        residual_capable=True,
+    )
+    dn_tactics = de._fused_swiglu_down_dp_tactics(q_dn)
+    assert dn_tactics[:2] == (
+        "cutedsl_128x256_k64_v15_241_dp",
+        "cutedsl_128x256_k64_v15_421_dp",
+    )
+    assert de._swiglu_down_dp_prefill_flags("cutedsl_128x256_k64_v15_241_dp") == (True, True, False)
+    assert de._swiglu_down_dp_prefill_flags("cutedsl_128x256_k64_v15_421_dp") == (True, False, False)
+    assert de._swiglu_down_dp_streamk_bytes(3072, 5120, 1024, 188, "cutedsl_128x256_k64_v15_241_dp") == 0
+    assert de._swiglu_down_dp_streamk_bytes(3072, 5120, 1024, 188, "cutedsl_128x256_k64_v15_421_dp") == 0
+
+
+def test_prefill_overlaps_ffn_direct_dst_and_staged_signatures():
+    from hyperflare_recipes.recipes.deepseek41 import decoder as ds_decoder
+    from hyperflare_recipes.recipes.deepseek41 import staged as ds_staged
+
+    # Policy validation: row_shard_attn_min_tokens must be >= 0.
+    with pytest.raises(ValueError, match="row_shard_attn_min_tokens"):
+        PrefillSchedulePolicy(row_shard_attn_min_tokens=-1)
+
+    # Non-RSA TP=3 disables RSA-only overlaps cleanly.
+    pol_no_rsa = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=18432,
+        row_shard_prefill=True,
+        row_shard_attention=False,
+    )
+    assert pol_no_rsa.prefill.direct_dst_ffn_ag is False
+    assert pol_no_rsa.prefill.comp_early_kva_overlap is False
+    assert pol_no_rsa.prefill.l0_early_woa is False
+
+    # _unswizzle_smma_to_srows CPU bit-exact inverse of pack_mxfp8_scale_mma.
+    h, hidden = 256, 512
+    srows_ref = torch.arange(h * (hidden // 32), dtype=torch.int64).remainder(251).to(torch.uint8).view(h, hidden // 32)
+    smma = ds_decoder.pack_mxfp8_scale_mma(srows_ref, hidden)
+    srows_out = ds_decoder._unswizzle_smma_to_srows(smma)
+    assert srows_out.shape == (1, h, hidden // 32)
+    assert torch.equal(srows_out[0], srows_ref)
+
+    # _FFNDirectDstOp 4-target offset/byte math & custom_op start/join roundtrip via stub DMA runtime.
+    recorded = []
+
+    class _StubDmaRuntime:
+        def all_gather_to_dst_targets(self, src, dst_targets, *, plan, segments, shard_shape, dtype):
+            recorded.append((src, dst_targets, plan, segments, shard_shape, dtype))
+            # Simulate 3-rank gather of local_smma into full_smma so join unswizzle verifies end-to-end.
+            full_smma_dst = dst_targets[1][0]
+            local_smma_src = segments[1]
+            for r in range(3):
+                full_smma_dst[:, r : r + 1].copy_(local_smma_src)
+
+    stub_plan = object()
+    stub_gather = SimpleNamespace(runtime=_StubDmaRuntime(), plan=stub_plan, dma=True, world_size=3, rank=0)
+    op = ds_decoder._FFNDirectDstOp(stub_gather, world=3, shard_tokens=128, hidden=512, top_k=8)
+    try:
+        v_bytes = 128 * 512
+        s_bytes = 128 * (512 // 32)
+        id_bytes = 128 * 8 * 4
+        w_bytes = 128 * 8 * 4
+        assert op.packed_cols == 512 // 2 + 512 // 64 + 4 * 8
+
+        lv = torch.arange(v_bytes, dtype=torch.uint8).view(128, 512).view(torch.float8_e4m3fn)
+        ls_ref = torch.arange(128 * (512 // 32), dtype=torch.int64).remainder(251).to(torch.uint8).view(128, 512 // 32)
+        ls = ds_decoder.pack_mxfp8_scale_mma(ls_ref, 512)
+        li = torch.arange(128 * 8, dtype=torch.int32).view(128, 8)
+        lw = torch.arange(128 * 8, dtype=torch.float32).view(128, 8)
+        fv = torch.empty((384, 512), dtype=torch.float8_e4m3fn)
+        fs_rows = torch.empty((1, 384, 512 // 32), dtype=torch.uint8)
+        fs = torch.empty((1, 3, 4, 32, 4, 4), dtype=torch.uint8)
+        fi = torch.empty((384, 8), dtype=torch.int32)
+        fw = torch.empty((384, 8), dtype=torch.float32)
+
+        ds_decoder._start_ffn_direct_dst_gather(lv, ls, li, lw, fv, fs_rows, fs, fi, fw, [lw], op.handle, 0)
+        ds_decoder._join_ffn_direct_dst_gather(lv, ls, li, lw, fv, fs_rows, fs, fi, fw, [lw], lw, 0)
+        assert len(recorded) == 1
+        src_arg, targets, plan_arg, segs, shard_shape, dt = recorded[0]
+        assert src_arg is None and plan_arg is stub_plan and dt is torch.bfloat16
+        assert shard_shape == (128, op.packed_cols)
+        assert segs == (lv, ls, li, lw)
+        assert len(targets) == 4
+        assert targets[0][0] is fv and targets[0][1] == (0, 0, 0)
+        assert targets[0][2] == (0, v_bytes, 2 * v_bytes)
+        assert targets[0][3] == (v_bytes, v_bytes, v_bytes)
+        assert targets[1][0] is fs and targets[1][1] == (v_bytes,) * 3
+        assert targets[2][0] is fi and targets[2][1] == (v_bytes + s_bytes,) * 3
+        assert targets[3][0] is fw and targets[3][1] == (v_bytes + s_bytes + id_bytes,) * 3
+        assert targets[3][3] == (w_bytes,) * 3
+        # Verify join unswizzled all 3 ranks' SMMA scales into fs_rows bit-for-bit.
+        assert torch.equal(fs_rows[0], ls_ref.repeat(3, 1))
+    finally:
+        ds_decoder._FFN_DIRECT_DST_OPS.pop(op.handle, None)
+
+    # Staged structural signatures distinguish all new Commit 3 attributes.
+    base_layer = SimpleNamespace(
+        dsa_r2_hoist_kva=True,
+        ffn_direct_dst_ag=False,
+        comp_early_kva_overlap=False,
+        fix_l13_engram0_hide=False,
+        l0_early_woa=False,
+    )
+    sig_base = ds_staged._layer_structural_signature(base_layer, in_mode="raw", out_mode="raw")
+    for attr in ("ffn_direct_dst_ag", "comp_early_kva_overlap", "fix_l13_engram0_hide", "l0_early_woa"):
+        mutated = SimpleNamespace(**{**base_layer.__dict__, attr: True})
+        assert ds_staged._layer_structural_signature(mutated, in_mode="raw", out_mode="raw") != sig_base
+
+
+def test_small_peer_slab_bytes_avoids_push_v2_inbox_spill() -> None:
+    """TP3 small_peer_slab must size to 26 MiB using exact DCP staging layouts so push_v2_inbox never spills."""
     from b12x.comm.pcie import pcie_dcp_a2a
+    from b12x.moe.persistent import persistent_layer_inbox_nbytes
     from hyperflare_recipes.recipes.deepseek41.bootstrap import _small_peer_slab_bytes
 
     pol = DeepSeek41TP3Policy.resolve(
@@ -1934,24 +2262,27 @@ def test_small_peer_slab_bytes_exact_dcp_layout_sizing() -> None:
         vocabulary_parallel_sampling=True,
     )
     cfg = SimpleNamespace(
-        policy=pol,
         request_capacity=16,
-        draft_block_size=6,
+        draft_block_size=5,
         decode_tokens=16,
-        packed_prefill_max_tokens=192,
-        prefill_chunk_size=18432,
-        row_shard_attention=True,
+        packed_prefill_max_tokens=1024,
         dspark=True,
-        mtp_only=True,
         is_dfly2=False,
         vocabulary_parallel_sampling=True,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        prefill_chunk_size=18432,
+        policy=pol,
+        trim_vocab_gather=True,
+        share_vocab_columns=True,
         skip_draft_vocab_gather=True,
         prompt_logprobs=False,
     )
     slab_bytes = _small_peer_slab_bytes(cfg, verification_samples=96, world=3)
-    assert slab_bytes % (2 << 20) == 0
+    assert slab_bytes == (26 << 20)
 
-    sig_bytes = int(getattr(pcie_dcp_a2a, "_SIGNAL_BYTES", 266240))
+    # Confirm exact sum of packed DCP channels + result + kv_512 + push_v2_inbox fits inside slab_bytes.
+    sig_bytes = int(getattr(pcie_dcp_a2a, "_SIGNAL_BYTES", 262144))
     align256 = lambda n: ((int(n) + 255) // 256) * 256
     vocab = align256(
         pcie_dcp_a2a._staging_layout(
@@ -1970,6 +2301,431 @@ def test_small_peer_slab_bytes_exact_dcp_layout_sizing() -> None:
     )
     result = align256(320 << 10)
     kv_512 = align256(2 * align256(3072 * 512 * 2) + 272 * 128 + 4096)
-    exact_sum = vocab + result + kv_512 + sampling + logprob
+    push_v2 = align256(persistent_layer_inbox_nbytes(96, 3, hidden=5120))
+    exact_sum = vocab + result + kv_512 + sampling + logprob + push_v2
+    assert exact_sum > (24 << 20), "previous 24 MiB estimate spilled push_v2_inbox into a 16 MiB VMM chunk"
     assert exact_sum <= slab_bytes
-    assert slab_bytes - exact_sum < (2 << 20)
+
+
+def test_defer_engram_qb_woa_policy_and_staged_wiring():
+    from hyperflare_recipes.recipes.deepseek41 import staged as ds_staged
+
+    pol_rsa = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=18432,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        packed_prefill=True,
+        vocabulary_parallel_sampling=True,
+    )
+    pol_no_rsa = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=18432,
+        row_shard_prefill=True,
+        row_shard_attention=False,
+        packed_prefill=True,
+        vocabulary_parallel_sampling=True,
+    )
+    assert pol_rsa.prefill.defer_engram_qb_woa is True
+    assert pol_no_rsa.prefill.defer_engram_qb_woa is False
+
+    layer_stub = SimpleNamespace(
+        defer_engram_qb_woa=True,
+        next_is_engram=True,
+        early_woa_ffnb=True,
+        early_woa_ffnb_nonrep=True,
+        phased_wg_l1_19=True,
+    )
+    wg_stub = SimpleNamespace(
+        start_qb=lambda *a, **kw: None,
+        start_wo=lambda *a, **kw: None,
+        wait_wob=lambda *a, **kw: None,
+        replicated_wob={1},
+    )
+    dec_stub = SimpleNamespace(
+        weight_gather=wg_stub,
+        layers=[layer_stub],
+        ffn_engram_overlaps={},
+        ffn_proj_weight_overlaps={},
+        ffn_engram_blk0_prefetches={},
+    )
+    assert ds_staged._rs_early_woa_mode(dec_stub, 0, 1, policy=pol_rsa) == "none"
+
+    sig_def = ds_staged._layer_structural_signature(
+        layer_stub, in_mode="deferred", out_mode="deferred", wg_cur_qb_deferred=True
+    )
+    sig_imm = ds_staged._layer_structural_signature(
+        layer_stub, in_mode="deferred", out_mode="deferred", wg_cur_qb_deferred=False
+    )
+    assert sig_def != sig_imm
+
+    layer_stub_off = SimpleNamespace(defer_engram_qb_woa=False, next_is_engram=True)
+    sig_off = ds_staged._layer_structural_signature(
+        layer_stub_off, in_mode="deferred", out_mode="deferred", wg_cur_qb_deferred=False
+    )
+    assert sig_off != sig_imm
+
+
+def test_supports_inplace_finalize_mxfp8_active_environment(monkeypatch):
+    from hyperflare_recipes.components import mhc as mhc_comp
+
+    assert mhc_comp.supports_inplace_post_pre() is True
+    assert mhc_comp.supports_inplace_finalize_mxfp8() is True
+
+    # Non-in-place emit_mxfp8 still requires bound_mxfp8_op (supports_finalize_mxfp8).
+    tokens, hidden = 128, 4096
+    x = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    res = torch.zeros((tokens, 4, hidden), dtype=torch.bfloat16)
+    post = torch.zeros((tokens, 4), dtype=torch.float32)
+    comb = torch.zeros((tokens, 4, 4), dtype=torch.float32)
+    pre_mix = torch.zeros((tokens, 4), dtype=torch.float32)
+    pre_out = torch.zeros((tokens, 4), dtype=torch.float32)
+    weights = mhc_comp.MHCWeights(
+        fn=torch.zeros((24, 4 * hidden), dtype=torch.float32),
+        scale=torch.ones((3,), dtype=torch.float32),
+        base=torch.zeros((24,), dtype=torch.float32),
+        norm=torch.ones((hidden,), dtype=torch.bfloat16),
+    )
+    scratch = mhc_comp.MHCScratch.allocate(tokens, hidden, torch.device("cpu"))
+
+    monkeypatch.setattr(mhc_comp, "supports_finalize_mxfp8", lambda: False)
+    with pytest.raises(ValueError, match="does not support emit_mxfp8"):
+        mhc_comp.PreparedMHC(
+            (res,),
+            weights,
+            scratch,
+            session=None,
+            name="test.non_inplace",
+            workspace=None,
+            rms_eps=1e-6,
+            hc_eps=1e-6,
+            sinkhorn_iters=1,
+            norm_eps=1e-6,
+            emit_mxfp8=True,
+        )
+
+    # In-place lagged post_pre passes capability gating without bound_mxfp8_op.
+    declared = []
+    monkeypatch.setattr(mhc_comp, "declare", lambda session, reqs: declared.extend(reqs))
+    monkeypatch.setattr(mhc_comp, "register_finalizer", lambda session, fn: None)
+    monkeypatch.setattr(
+        mhc_comp.mhc,
+        "plan",
+        lambda caps, invocation: SimpleNamespace(request=lambda **kw: kw, handle=0),
+    )
+    op = mhc_comp.PreparedMHC(
+        (x, res, post, comb),
+        weights,
+        scratch,
+        session=None,
+        name="test.inplace_mxfp8",
+        workspace=None,
+        rms_eps=1e-6,
+        hc_eps=1e-6,
+        sinkhorn_iters=1,
+        norm_eps=1e-6,
+        pre_mix=pre_mix,
+        pre_out=pre_out,
+        in_place_post_pre=True,
+        emit_mxfp8=True,
+    )
+    assert op.emit_mxfp8 is True
+    assert op.in_place_post_pre is True
+    assert len(declared) == 1
+
+
+def test_async_csf_uncapped_and_prefill_wob_schedule():
+    assert moe_component._ASYNC_CSF_PERSISTENT_CTAS == 0
+
+    class _FakeDecoder:
+        def decode_all(self, out13, out2, *, plane_select=0, active=None, cta_cap=None):
+            pass
+
+    assert moe_component._probe_csf_decode_cta_cap(_FakeDecoder()) == ("cta_cap", 0)
+
+    pol = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=18432,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        packed_prefill=True,
+        vocabulary_parallel_sampling=True,
+    )
+    assert pol.prefill.l0_early_woa is False
+    assert pol.prefill.decollide_wob_unpack is True
+    assert pol.prefill.precompact_wob_mode == "l0"
+
+
+def test_split_lagged_mhc_fused_m18_arrive_counter(monkeypatch):
+    from b12x.norm import mhc as b12x_mhc
+    from hyperflare_recipes.components import mhc_overlap
+    from hyperflare_recipes.components.mhc import MHCWeights
+    from ignition.preparation.scratch import ScratchArena
+
+    assert mhc_overlap.supports_readonly_fn_fused_m18() is True
+
+    recorded_tensors: list[torch.Tensor] = []
+    monkeypatch.setattr(mhc_overlap, "record_numeric_tensor", lambda t: recorded_tensors.append(t))
+    monkeypatch.setattr(mhc_overlap, "register_finalizer", lambda session, fn: None)
+    monkeypatch.setattr(b12x_mhc, "supports_split_lagged", lambda *a, **kw: True)
+    monkeypatch.setattr(b12x_mhc, "split_lagged_partials_shape", lambda tok, hid: (tok, hid // 32, 32))
+
+    hidden = 5120
+    weights = MHCWeights(
+        fn=torch.zeros((24, 4 * hidden), dtype=torch.float32),
+        scale=torch.ones((3,), dtype=torch.float32),
+        base=torch.zeros((24,), dtype=torch.float32),
+        norm=torch.ones((hidden,), dtype=torch.bfloat16),
+    )
+    class _FakeArena(ScratchArena):
+        def __init__(self):
+            self.overlap = True
+
+        @property
+        def auxiliary_stream(self):
+            return SimpleNamespace(cuda_stream=0)
+
+    arena = _FakeArena()
+
+    seen_counters: list[torch.Tensor | None] = []
+    monkeypatch.setattr(
+        mhc_overlap,
+        "_start_mhc_fn_sinkhorn",
+        lambda *args: seen_counters.append(args[-1]),
+    )
+
+    # tokens <= 8 allocates a persistent self-resetting 4-byte int32 arrive_counter.
+    res_small = torch.zeros((5, 4, hidden), dtype=torch.bfloat16)
+    sl_small = mhc_overlap.SplitLaggedMHC(
+        (res_small,),
+        weights,
+        session=None,
+        workspace=arena,
+        rms_eps=1e-6,
+        hc_eps=1e-6,
+        sinkhorn_iters=1,
+        norm_eps=1e-6,
+    )
+    assert sl_small.arrive_counter is not None
+    assert sl_small.arrive_counter.shape == (1,)
+    assert sl_small.arrive_counter.dtype == torch.int32
+    assert int(sl_small.arrive_counter.item()) == 0
+    assert any(t is sl_small.arrive_counter for t in recorded_tensors)
+    sl_small.start_sinkhorn(res_small, torch.zeros((5, hidden), dtype=torch.bfloat16))
+    assert seen_counters[-1] is sl_small.arrive_counter
+
+    # tokens > 8 keeps arrive_counter=None (uses wide partial + finalize).
+    res_wide = torch.zeros((16, 4, hidden), dtype=torch.bfloat16)
+    sl_wide = mhc_overlap.SplitLaggedMHC(
+        (res_wide,),
+        weights,
+        session=None,
+        workspace=arena,
+        rms_eps=1e-6,
+        hc_eps=1e-6,
+        sinkhorn_iters=1,
+        norm_eps=1e-6,
+    )
+    assert sl_wide.arrive_counter is None
+    sl_wide.start_sinkhorn(res_wide, torch.zeros((16, hidden), dtype=torch.bfloat16))
+    assert seen_counters[-1] is None
+
+
+def test_deferred_attn_hc_start_inside_after_q_b():
+    from hyperflare_recipes.recipes.deepseek41 import decoder as ds_decoder
+
+    def _run_case(tokens: int) -> list[str]:
+        hidden = 16
+        events: list[str] = []
+
+        class _FakeSplitHC:
+            def post_y_norm(self, *incoming, pre_mix, **kw):
+                events.append("post_y_norm")
+                res = torch.zeros((tokens, 4, hidden), dtype=torch.bfloat16)
+                norm = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+                return res, norm, None, None
+
+            def start_sinkhorn(self, res, dep, *, wait_pdl: bool = True):
+                events.append(("start_sinkhorn", wait_pdl))
+                return SimpleNamespace(res=res, dep=dep)
+
+            def finish_sinkhorn(self, pending, dep):
+                events.append("finish_sinkhorn")
+                return (
+                    torch.zeros((tokens, 4), dtype=torch.float32),
+                    torch.zeros((tokens, 4, 4), dtype=torch.float32),
+                    torch.zeros((tokens, 4), dtype=torch.float32),
+                )
+
+        class _FakeAttention:
+            ratio = False
+
+            def _run(self, norm, meta, sel, *, after_q_b=None, **kw):
+                events.append("q_b")
+                if after_q_b is not None:
+                    after_q_b(norm)
+                events.append("h24_decode")
+                return norm, (), sel, {}
+
+        class _FakeFullMega:
+            def run_full_layer(self, attended, residual, post, comb, attn_mix, positions, **kw):
+                events.append("full_mega")
+                return attended, (residual, post, comb), attn_mix
+
+        stub = SimpleNamespace(
+            steering=None,
+            row_shard_dma=False,
+            row_shard_roce=False,
+            engram=None,
+            engram_side=None,
+            engram_side_post_megakernel=None,
+            engram_side_stage1=None,
+            engram_side_stage2=None,
+            engram_low_prio_mode="after_q_b",
+            incoming_post=None,
+            pipelined_ffn=False,
+            pipelined_attn_hc=False,
+            pipelined_attn=None,
+            defer_mlp_b=False,
+            split_mhc=True,
+            defer_mhc_join_max_m=18,
+            mega_post_norm_fused=False,
+            attn_fused_mhc=None,
+            ffn_fused_mhc=None,
+            cute_megakernel=_FakeFullMega(),
+            cute_megakernel_full_layer=True,
+            has_image_mask=False,
+            has_valid_tokens=False,
+            mega_post_norm_hc=None,
+            post=None,
+            attention_hc=_FakeSplitHC(),
+            attention=_FakeAttention(),
+        )
+        meta = SimpleNamespace(
+            steering_scale=None,
+            token_ids=torch.zeros((tokens,), dtype=torch.int64),
+            live_counts=torch.tensor([tokens], dtype=torch.int32),
+        )
+        indices = SimpleNamespace(angles={(False, 0): torch.zeros((tokens, 64), dtype=torch.float32)}, position=None)
+        x = torch.zeros((tokens, 4, hidden), dtype=torch.bfloat16)
+        pm = torch.zeros((tokens, 4), dtype=torch.float32)
+        ds_decoder.PreparedLayer.__call__(stub, (x,), pm, meta, indices, None)
+        return events
+
+    # M=5 (<= 18): start_sinkhorn deferred inside after_q_b with wait_pdl=False (overlapped with h24_decode), joined before full_mega!
+    assert _run_case(5) == [
+        "post_y_norm",
+        "q_b",
+        ("start_sinkhorn", False),
+        "h24_decode",
+        "finish_sinkhorn",
+        "full_mega",
+    ]
+    # M=24 (> 18): start_sinkhorn overlaps q_b with wait_pdl=True, joined inside after_q_b before h24_decode!
+    assert _run_case(24) == [
+        "post_y_norm",
+        ("start_sinkhorn", True),
+        "q_b",
+        "finish_sinkhorn",
+        "h24_decode",
+        "full_mega",
+    ]
+
+
+def test_split_lagged_mhc_wait_pdl_false_plumbing(monkeypatch):
+    from hyperflare_recipes.components import mhc_overlap
+    from b12x.norm import mhc as b12x_mhc
+
+    # Live b12x compile_readonly_fn_sinkhorn exposes wait_pdl: bool = True.
+    assert mhc_overlap._compile_readonly_fn_supports_wait_pdl()
+
+    seen_compile_calls: list[dict] = []
+
+    def _fake_compile(ordinal, hidden, rms_eps, hc_eps, sinkhorn_iters, *, max_tokens=None, wait_pdl=True):
+        seen_compile_calls.append({"max_tokens": max_tokens, "wait_pdl": wait_pdl})
+        return f"runner_{wait_pdl}"
+
+    monkeypatch.setattr(b12x_mhc, "compile_readonly_fn_sinkhorn", _fake_compile)
+    r_true, _ = mhc_overlap._compile_fn_sinkhorn(0, 5120, 1e-6, 1e-6, 20, 5)
+    r_false, _ = mhc_overlap._compile_fn_sinkhorn(0, 5120, 1e-6, 1e-6, 20, 5, wait_pdl=False)
+    assert r_true == "runner_True"
+    assert r_false == "runner_False"
+    assert [c["wait_pdl"] for c in seen_compile_calls] == [True, False]
+
+    # Verify SplitLaggedMHC.start_sinkhorn forwards wait_pdl=False explicitly and defaults to True.
+    seen_op_calls: list[tuple] = []
+    monkeypatch.setattr(mhc_overlap, "_start_mhc_fn_sinkhorn", lambda *args: seen_op_calls.append(args))
+    sl = object.__new__(mhc_overlap.SplitLaggedMHC)
+    sl.partials_shape = (5, 4, 24)
+    sl.arrive_counter = torch.zeros((1,), dtype=torch.int32)
+    sl.weights = SimpleNamespace(
+        fn=torch.zeros((5120, 24), dtype=torch.bfloat16),
+        scale=torch.ones((3,), dtype=torch.float32),
+        base=torch.zeros((24,), dtype=torch.float32),
+    )
+    sl.rms_eps = 1e-6
+    sl.hc_eps = 1e-6
+    sl.sinkhorn_iters = 20
+    sl.stream_handle = 77
+    res = torch.zeros((5, 4, 5120), dtype=torch.bfloat16)
+    dep = torch.zeros((5, 5120), dtype=torch.bfloat16)
+
+    sl.start_sinkhorn(res, dep)
+    sl.start_sinkhorn(res, dep, wait_pdl=False)
+    assert len(seen_op_calls[0]) == 15
+    assert seen_op_calls[0][-1] is sl.arrive_counter
+    assert len(seen_op_calls[1]) == 16
+    assert seen_op_calls[1][-2] is sl.arrive_counter
+    assert seen_op_calls[1][-1] is False
+
+    # Verify start_sinkhorn honors _fused_m18_max_tokens instead of a hardcoded 8-token limit.
+    sl._fused_m18_max_tokens = 16
+    seen_op_calls.clear()
+    sl.partials_shape = (12, 4, 24)
+    sl.start_sinkhorn(torch.zeros((12, 4, 5120), dtype=torch.bfloat16), torch.zeros((12, 5120), dtype=torch.bfloat16))
+    assert seen_op_calls[0][-1] is sl.arrive_counter
+    sl.partials_shape = (17, 4, 24)
+    sl.start_sinkhorn(torch.zeros((17, 4, 5120), dtype=torch.bfloat16), torch.zeros((17, 5120), dtype=torch.bfloat16))
+    assert seen_op_calls[1][-1] is None
+
+
+def test_vocabulary_channels_respects_row_shard_attn_min_tokens():
+    """vocabulary_channels expands for index_row_split capacities below row_shard_attn_min_tokens."""
+    from hyperflare_recipes.components.index_row_split import exchange_rows
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
+
+    base_pol = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=18432,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        vocabulary_parallel_sampling=True,
+    )
+    assert base_pol.prefill.row_shard_attn_min_tokens == 6144
+    assert base_pol.prefill.index_row_split == (18432,)
+
+    cfg_above = SimpleNamespace(
+        policy=base_pol,
+        vocabulary_parallel_sampling=True,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        prefill_chunk_size=18432,
+        prefill_capacities=(3072, 6144, 18432),
+        batch_capacities=(16,),
+        devices=(torch.device("cpu"),) * 3,
+        dspark=True,
+        is_dfly2=False,
+    )
+    # 18432 >= 6144 uses row-sharded attention, so vocabulary_channels stays trimmed to 1 row.
+    assert ds_bootstrap.vocabulary_channels(cfg_above, 96) == (1, False)
+
+    # A split capacity below row_shard_attn_min_tokens (3072 < 6144) runs non-RSA attention
+    # and must size vocabulary_collective for its index row-split exchange.
+    pol_with_small_split = replace(
+        base_pol,
+        prefill=replace(base_pol.prefill, index_row_split=(3072, 18432)),
+    )
+    cfg_below = SimpleNamespace(**{**cfg_above.__dict__, "policy": pol_with_small_split})
+    expected_rows = exchange_rows((3072,), 3)
+    assert expected_rows > 1
+    assert ds_bootstrap.vocabulary_channels(cfg_below, 96) == (expected_rows, False)

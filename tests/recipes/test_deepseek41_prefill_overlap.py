@@ -845,3 +845,530 @@ def test_run_ffn_gathered_packed_path_preserves_shared_residual_epilogue():
     out_plain, _ = layer._run_ffn_gathered(packed)
     assert seen_residuals[-1] is None
     assert torch.equal(out_plain, routed_val + shared_val)
+
+
+def test_paced_dsa_r2_shared_pcie_overlaps_kva_with_qb_and_cr1b_with_source():
+    """On shared PCIe runtime, paced DSA R2 overlaps kv_a with q_b(A) and cr_mlp_1b with Half-A source."""
+    tokens, half, world, st, hidden, kv_cols, top_k = 24, 12, 3, 4, 32, 2560, 4
+    events: list[str] = []
+
+    class _LoggedCollective:
+        def __init__(self, tag: str, fn, stream_handle: int = 777):
+            self.tag = tag
+            self.fn = fn
+            self.stream = stream_handle
+            self.stream_handle = stream_handle
+
+        def start(self, source, output=None, *, dependencies=(), copy_input=True):
+            events.append(f"{self.tag}.start")
+            out = self.fn(source) if output is None else output
+            return SimpleNamespace(output=out, source=source)
+
+        def finish(self, pending, dependency):
+            events.append(f"{self.tag}.finish")
+            return pending.output
+
+    layer = object.__new__(decoder.PreparedLayer)
+    layer.row_shard_dma = True
+    layer.row_shard_attention = True
+    layer.p2p_kv_gather = False
+    layer.kv_sep_from_mlp = False
+    layer.pipelined_attn = "mla_wo"
+    layer.pipelined_attn_hc = True
+    layer.defer_mlp_b = False
+    layer.defer_qb_half_b = True
+    layer.world_size = world
+    layer.half_tokens = half
+    layer.shard_tokens = st
+    layer.shard_offset_a = torch.tensor([0], dtype=torch.int32)
+    layer.shard_offset_b = torch.tensor([half], dtype=torch.int32)
+    layer.shard_rows_a = torch.arange(st, dtype=torch.int64)
+    layer.shard_rows_b = torch.arange(half, half + st, dtype=torch.int64)
+    layer.has_image_mask = False
+    layer.has_valid_tokens = False
+    layer.engram = None
+    layer.incoming_post = None
+    layer.engram_pre_post = False
+    layer.ffn_packed_gather = True
+    layer.ffn_quantizer_plan = None
+    layer.ffn_top_k = top_k
+    layer.ffn_vals_bf16_cols = hidden // 2
+    layer.dsa_r2_hoist_kva = True
+    layer.comp_early_kva = True
+    layer.comp_early_kva_overlap = True
+    layer.pace_comp_crmlp1 = True
+    layer.comp_pre_qb_half_b = True
+    layer._comp_kv_stream_holder = None
+    layer.steering = None
+    layer.post = None
+    layer.attention_hc = lambda *args, pre_mix, pre_out: (
+        events.append("attn_hc") or (args[1], args[2], args[3], args[0])
+    )
+    layer.ffn_hc = lambda att, r, p, c, *, pre_mix, pre_out: (
+        events.append("ffn_hc") or (r, p, c, att)
+    )
+    layer._prepare_ffn_shard = lambda norm, mask, valid: torch.ones((st, 16), dtype=torch.bfloat16)
+    layer._run_ffn_gathered = lambda packed, meta=None: (
+        torch.ones((half, hidden), dtype=torch.bfloat16),
+        torch.zeros((half, top_k), dtype=torch.int32),
+    )
+
+    local_call = [0]
+
+    def _fake_local(norm, **kw):
+        half_tag = local_call[0]
+        local_call[0] += 1
+        kv_sh = torch.ones((st, kv_cols), dtype=torch.bfloat16)
+        q_low = torch.ones((st, 16), dtype=torch.bfloat16)
+        if kw.get("on_kv_ready") is not None:
+            events.append(f"on_kv_ready_{half_tag}")
+            kw["on_kv_ready"](q_low, kv_sh)
+        events.append(f"q_b_{half_tag}")
+        q_out = torch.ones((st, 64, 512), dtype=torch.bfloat16)
+        if kw.get("on_qb_ready") is not None:
+            events.append(f"on_qb_ready_{half_tag}")
+            kw["on_qb_ready"](q_out, kv_sh)
+        return (
+            q_out,
+            kv_sh,
+            torch.ones((st, 32, 128), dtype=torch.bfloat16),
+            torch.ones((st, 32), dtype=torch.bfloat16),
+            torch.ones((st, 64), dtype=torch.float32),
+        )
+
+    def _fake_source(q, kv, iq, iw, m, sel, **kw):
+        events.append(f"source_{kw['half_idx']}")
+        return (
+            torch.ones((st, hidden), dtype=torch.bfloat16),
+            torch.zeros((st, 512), dtype=torch.int32),
+        )
+
+    layer.attention = SimpleNamespace(
+        mode="prefill",
+        use_attn_micro_tiling=False,
+        global_kv=SimpleNamespace(compressor=SimpleNamespace(init_pending=lambda m, d: "pending")),
+        init_window_cache=lambda m, d: "wc",
+        run_shard_mla_wo_local=_fake_local,
+        run_shard_mla_wo_source=_fake_source,
+        commit=lambda lengths, r, m: None,
+    )
+    layer.cr_kv_gather_0 = _LoggedCollective("kv_0", lambda sh: sh.repeat(world, 1), stream_handle=777)
+    layer.cr_kv_gather_1 = _LoggedCollective("kv_1", lambda sh: sh.repeat(world, 1), stream_handle=777)
+    layer.cr_ffn_packed_0 = _LoggedCollective("ffn_0", lambda sh: sh.repeat(world, 1), stream_handle=777)
+    layer.cr_ffn_packed_1 = _LoggedCollective("ffn_1", lambda sh: sh.repeat(world, 1), stream_handle=777)
+    layer.cr_mlp_0 = _LoggedCollective("mlp_0", lambda full: full[:st].clone(), stream_handle=777)
+    layer.cr_mlp_1 = _LoggedCollective("prev_mlp_b", lambda full: full[:st].clone(), stream_handle=777)
+
+    cr_1a = _LoggedCollective("cr_1a", lambda full: full[:st].clone(), stream_handle=777)
+    cr_1b = _LoggedCollective("cr_1b", lambda full: full[:st].clone(), stream_handle=777)
+    partial_b = torch.ones((half, hidden), dtype=torch.bfloat16)
+    p0 = SimpleNamespace(output=torch.ones((st, hidden), dtype=torch.bfloat16), source=partial_b)
+    p_mlp_b = decoder._PacedPendingMlpB(p0, partial_b, cr_1a, cr_1b, zero_copy=True)
+
+    mlp_a = torch.ones((st, hidden), dtype=torch.bfloat16)
+    res_a = torch.zeros((st, 4, hidden), dtype=torch.bfloat16)
+    res_b = torch.zeros((st, 4, hidden), dtype=torch.bfloat16)
+    post = torch.zeros((st, 4), dtype=torch.float32)
+    comb = torch.zeros((st, 4, 4), dtype=torch.float32)
+    pm = (torch.zeros((st, 4), dtype=torch.float32), torch.zeros((st, 4), dtype=torch.float32))
+    metadata = Metadata.allocate(tokens, 1, 10, "cpu")
+    metadata.live_counts[0] = tokens
+    metadata.lengths[0] = tokens
+
+    layer._run_row_shard_dma(
+        (mlp_a, res_a, post, comb, p_mlp_b, res_b, post, comb),
+        pm,
+        metadata,
+        "indices",
+        ((None, None), None, None),
+    )
+
+    assert "on_qb_ready_0" in events
+    cr1a_finish = events.index("cr_1a.finish")
+    cr1b_start = events.index("cr_1b.start")
+    qb0 = events.index("q_b_0")
+    cr1b_finish = events.index("cr_1b.finish")
+    kv0_start = events.index("kv_0.start")
+    kv0_finish = events.index("kv_0.finish")
+    src0 = events.index("source_0")
+    kv1_start = events.index("kv_1.start")
+    qb1 = events.index("q_b_1")
+    # Pool0 peak invariant: cr_1b overlaps q_b(A) and finishes BEFORE kv_0/source_0 to avoid holding partial_b (+68 MiB pool0).
+    assert cr1a_finish < cr1b_start < qb0 < cr1b_finish < kv0_start < kv0_finish < src0 < kv1_start < qb1
+
+
+def test_unpaced_dsa_r2_overlaps_kva_with_qb():
+    """Unpaced DSA R2 fallback finishes p_mlp_b and starts kv_0 at on_kv_ready so kv_0 overlaps q_b(A)."""
+    tokens, half, world, st, hidden, kv_cols, top_k = 24, 12, 3, 4, 32, 2560, 4
+    events: list[str] = []
+
+    class _LoggedCollective:
+        def __init__(self, tag: str, fn):
+            self.tag = tag
+            self.fn = fn
+
+        def start(self, source, *, dependencies=(), copy_input=True):
+            events.append(f"{self.tag}.start")
+            return SimpleNamespace(output=self.fn(source), source=source)
+
+        def finish(self, pending, dependency):
+            events.append(f"{self.tag}.finish")
+            return pending.output
+
+    layer = object.__new__(decoder.PreparedLayer)
+    layer.row_shard_dma = True
+    layer.row_shard_attention = True
+    layer.p2p_kv_gather = False
+    layer.pipelined_attn = "mla_wo"
+    layer.pipelined_attn_hc = True
+    layer.defer_mlp_b = False
+    layer.world_size = world
+    layer.half_tokens = half
+    layer.shard_tokens = st
+    layer.shard_offset_a = torch.tensor([0], dtype=torch.int32)
+    layer.shard_offset_b = torch.tensor([half], dtype=torch.int32)
+    layer.shard_rows_a = torch.arange(st, dtype=torch.int64)
+    layer.shard_rows_b = torch.arange(half, half + st, dtype=torch.int64)
+    layer.has_image_mask = False
+    layer.has_valid_tokens = False
+    layer.engram = None
+    layer.incoming_post = None
+    layer.engram_pre_post = False
+    layer.ffn_packed_gather = True
+    layer.ffn_quantizer_plan = None
+    layer.ffn_top_k = top_k
+    layer.ffn_vals_bf16_cols = hidden // 2
+    layer.dsa_r2_hoist_kva = True
+    layer.comp_early_kva = True
+    layer.comp_early_kva_overlap = True
+    layer.pace_comp_crmlp1 = False
+    layer.comp_pre_qb_half_b = False
+    layer._comp_kv_stream_holder = None
+    layer.steering = None
+    layer.post = None
+    layer.attention_hc = lambda *args, pre_mix, pre_out: (
+        events.append("attn_hc") or (args[1], args[2], args[3], args[0])
+    )
+    layer.ffn_hc = lambda att, r, p, c, *, pre_mix, pre_out: (
+        events.append("ffn_hc") or (r, p, c, att)
+    )
+    layer._prepare_ffn_shard = lambda norm, mask, valid: torch.ones((st, 16), dtype=torch.bfloat16)
+    layer._run_ffn_gathered = lambda packed, meta=None: (
+        torch.ones((half, hidden), dtype=torch.bfloat16),
+        torch.zeros((half, top_k), dtype=torch.int32),
+    )
+
+    def _fake_local(norm, **kw):
+        kv_sh = torch.ones((st, kv_cols), dtype=torch.bfloat16)
+        q_low = torch.ones((st, 16), dtype=torch.bfloat16)
+        if kw.get("on_kv_ready") is not None:
+            events.append("on_kv_ready")
+            kw["on_kv_ready"](q_low, kv_sh)
+        events.append("q_b")
+        q_out = torch.ones((st, 64, 512), dtype=torch.bfloat16)
+        if kw.get("on_qb_ready") is not None:
+            events.append("on_qb_ready")
+            kw["on_qb_ready"](q_out, kv_sh)
+        return (
+            q_out,
+            kv_sh,
+            torch.ones((st, 32, 128), dtype=torch.bfloat16),
+            torch.ones((st, 32), dtype=torch.bfloat16),
+            torch.ones((st, 64), dtype=torch.float32),
+        )
+
+    layer.attention = SimpleNamespace(
+        mode="prefill",
+        use_attn_micro_tiling=False,
+        global_kv=SimpleNamespace(compressor=SimpleNamespace(init_pending=lambda m, d: "pending")),
+        init_window_cache=lambda m, d: "wc",
+        run_shard_mla_wo_local=_fake_local,
+        run_shard_mla_wo_source=lambda q, kv, iq, iw, m, sel, **kw: (
+            torch.ones((st, hidden), dtype=torch.bfloat16),
+            torch.zeros((st, 512), dtype=torch.int32),
+        ),
+        commit=lambda lengths, r, m: None,
+    )
+    layer.cr_kv_gather_0 = _LoggedCollective("kv_0", lambda sh: sh.repeat(world, 1))
+    layer.cr_kv_gather_1 = _LoggedCollective("kv_1", lambda sh: sh.repeat(world, 1))
+    layer.cr_ffn_packed_0 = _LoggedCollective("ffn_0", lambda sh: sh.repeat(world, 1))
+    layer.cr_ffn_packed_1 = _LoggedCollective("ffn_1", lambda sh: sh.repeat(world, 1))
+    layer.cr_mlp_0 = _LoggedCollective("mlp_0", lambda full: full[:st].clone())
+    layer.cr_mlp_1 = _LoggedCollective("prev_mlp_b", lambda full: full[:st].clone())
+
+    p_mlp_b = SimpleNamespace(output=torch.ones((st, hidden), dtype=torch.bfloat16))
+    mlp_a = torch.ones((st, hidden), dtype=torch.bfloat16)
+    res_a = torch.zeros((st, 4, hidden), dtype=torch.bfloat16)
+    res_b = torch.zeros((st, 4, hidden), dtype=torch.bfloat16)
+    post = torch.zeros((st, 4), dtype=torch.float32)
+    comb = torch.zeros((st, 4, 4), dtype=torch.float32)
+    pm = (torch.zeros((st, 4), dtype=torch.float32), torch.zeros((st, 4), dtype=torch.float32))
+    metadata = Metadata.allocate(tokens, 1, 10, "cpu")
+    metadata.live_counts[0] = tokens
+    metadata.lengths[0] = tokens
+
+    layer._run_row_shard_dma(
+        (mlp_a, res_a, post, comb, p_mlp_b, res_b, post, comb),
+        pm,
+        metadata,
+        "indices",
+        ((None, None), None, None),
+    )
+
+    assert "on_qb_ready" not in events
+    on_kv_idx = events.index("on_kv_ready")
+    mlp_finish_idx = events.index("prev_mlp_b.finish")
+    kv0_start_idx = events.index("kv_0.start")
+    qb_idx = events.index("q_b")
+    assert on_kv_idx < mlp_finish_idx < kv0_start_idx < qb_idx
+
+
+@pytest.mark.parametrize("proj_stream_k", (4, 3))
+def test_pace_engram_cr_mlp1_mode2_finishes_cr1b_before_qb_and_mix_half(proj_stream_k: int):
+    """pace_engram_cr_mlp1=2 finishes cr_1b strictly before finish_qb/start_wo_a/mix_half_from_post (once)."""
+    tokens, half, world, st, hidden, kv_cols, top_k = 24, 12, 3, 4, 32, 2560, 4
+    events: list[str] = []
+
+    class _LoggedCollective:
+        def __init__(self, tag: str, fn):
+            self.tag = tag
+            self.fn = fn
+
+        def start(self, source, *, output=None, dependencies=(), copy_input=True):
+            events.append(f"{self.tag}.start")
+            out = output if output is not None else self.fn(source)
+            return SimpleNamespace(output=out, source=source)
+
+        def finish(self, pending, dependency):
+            events.append(f"{self.tag}.finish")
+            return pending.output
+
+    layer = object.__new__(decoder.PreparedLayer)
+    layer.index = 14
+    layer.row_shard_dma = True
+    layer.row_shard_attention = True
+    layer.p2p_kv_gather = False
+    layer.pipelined_attn = "mla_wo"
+    layer.pipelined_attn_hc = True
+    layer.defer_mlp_b = False
+    layer.world_size = world
+    layer.half_tokens = half
+    layer.shard_tokens = st
+    layer.shard_offset_a = torch.tensor([0], dtype=torch.int32)
+    layer.shard_offset_b = torch.tensor([half], dtype=torch.int32)
+    layer.shard_rows_a = torch.arange(st, dtype=torch.int64)
+    layer.shard_rows_b = torch.arange(half, half + st, dtype=torch.int64)
+    layer.has_image_mask = False
+    layer.has_valid_tokens = False
+    layer.incoming_post = lambda mlp, res, post, comb: res
+    layer.engram_pre_post = False
+    layer.engram_overlap_cr_mlp1 = True
+    layer.decouple_engram_dma = True
+    layer.pace_engram_cr_mlp1 = 2
+    layer.phased_wg_l1_19 = True
+    layer.defer_engram_qb_woa = True
+    layer.ffn_packed_gather = True
+    layer.ffn_quantizer_plan = None
+    layer.ffn_top_k = top_k
+    layer.ffn_vals_bf16_cols = hidden // 2
+    layer.dsa_r2_hoist_kva = False
+    layer.comp_early_kva = False
+    layer.comp_early_kva_overlap = False
+    layer.pace_comp_crmlp1 = False
+    layer.comp_pre_qb_half_b = False
+    layer._comp_kv_stream_holder = None
+    layer.steering = None
+    layer.post = None
+
+    def _fake_stream_project_dual(full, **kw):
+        on_after = kw["on_after_block_done"]
+        proj_a = torch.ones((st, hidden), dtype=torch.bfloat16)
+        proj_b = torch.ones((st, hidden), dtype=torch.bfloat16)
+        for k in range(proj_stream_k):
+            events.append(f"eng_blk_{k}")
+            on_after(k, proj_b)
+        return proj_a, proj_b
+
+    def _fake_mix_half_from_post(mlp, res, post, comb, proj, metadata, half_idx, **kw):
+        events.append(f"mix_half_from_post_{half_idx}")
+        return res
+
+    layer.engram = SimpleNamespace(
+        use_projection_gather=True,
+        projection_half=object(),
+        has_stream_dual_block_projection=True,
+        has_stream_dual_k6144_seg=True,
+        cr_proj_block_packed=object(),
+        proj_stream_k=proj_stream_k,
+        supports_fused_post_mix_half=True,
+        assemble_gathered=lambda g: g,
+        stream_project_dual=_fake_stream_project_dual,
+        mix_half_from_post=_fake_mix_half_from_post,
+    )
+
+    qb_val = SimpleNamespace(weight=SimpleNamespace(values=torch.ones((1,), dtype=torch.bfloat16)))
+    wo_a_val = SimpleNamespace(values=torch.ones((1,), dtype=torch.bfloat16))
+    wo_b_val = SimpleNamespace(values=torch.ones((1,), dtype=torch.bfloat16))
+
+    class _FakeWeightGather:
+        replicated_wob = frozenset()
+
+        def start_qb(self, layer_idx, deps, **kw):
+            events.append("wg.start_qb")
+            return SimpleNamespace(layer_idx=layer_idx)
+
+        def finish_qb(self, pending, deps):
+            events.append("wg.finish_qb")
+            return qb_val
+
+        def start_wo_a(self, layer_idx, deps, **kw):
+            events.append("wg.start_wo_a")
+            return SimpleNamespace(layer_idx=layer_idx)
+
+        def wait_wo_a(self, pending, deps):
+            events.append("wg.wait_wo_a")
+            return [wo_a_val.values]
+
+        def assemble_wo_a_from_pending(self, pending):
+            return wo_a_val
+
+        def start_wo_b_only(self, layer_idx, deps, **kw):
+            events.append("wg.start_wo_b_only")
+            return SimpleNamespace(layer_idx=layer_idx)
+
+        def finish_wo_b_only(self, pending, deps):
+            events.append("wg.finish_wo_b_only")
+            return wo_b_val
+
+        def assemble_wo_weights(self, a, b):
+            return (a, b)
+
+    layer.attention_hc = lambda src, *, pre_mix, pre_out: (src, torch.zeros((st, 4)), torch.zeros((st, 4, 4)), src[:, 0])
+    layer.ffn_hc = lambda att, r, p, c, *, pre_mix, pre_out: (r, p, c, att)
+    layer._prepare_ffn_shard = lambda norm, mask, valid: torch.ones((st, 16), dtype=torch.bfloat16)
+    layer._run_ffn_gathered = lambda packed, meta=None: (
+        torch.ones((half, hidden), dtype=torch.bfloat16),
+        torch.zeros((half, top_k), dtype=torch.int32),
+    )
+    def _fake_source(q, kv, iq, iw, m, sel, **kw):
+        att = torch.ones((st, hidden), dtype=torch.bfloat16)
+        if kw.get("output_weight_fn") is not None:
+            kw["output_weight_fn"](att)
+        return att, torch.zeros((st, 512), dtype=torch.int32)
+
+    layer.attention = SimpleNamespace(
+        mode="prefill",
+        use_attn_micro_tiling=False,
+        global_kv=None,
+        init_window_cache=lambda m, d: "wc",
+        run_shard_mla_wo_local=lambda norm, **kw: (
+            torch.ones((st, 64, 512), dtype=torch.bfloat16),
+            torch.ones((st, kv_cols), dtype=torch.bfloat16),
+            torch.ones((st, 32, 128), dtype=torch.bfloat16),
+            torch.ones((st, 32), dtype=torch.bfloat16),
+            torch.ones((st, 64), dtype=torch.float32),
+        ),
+        run_shard_mla_wo_source=_fake_source,
+        commit=lambda lengths, r, m: None,
+    )
+    layer.cr_kv_gather_0 = _LoggedCollective("kv_0", lambda sh: sh.repeat(world, 1))
+    layer.cr_kv_gather_1 = _LoggedCollective("kv_1", lambda sh: sh.repeat(world, 1))
+    layer.cr_ffn_packed_0 = _LoggedCollective("ffn_0", lambda sh: sh.repeat(world, 1))
+    layer.cr_ffn_packed_1 = _LoggedCollective("ffn_1", lambda sh: sh.repeat(world, 1))
+    layer.cr_mlp_0 = _LoggedCollective("mlp_0", lambda full: full[:st].clone())
+    layer.cr_mlp_1 = _LoggedCollective("prev_mlp_b", lambda full: full[:st].clone())
+
+    cr_1a = _LoggedCollective("cr_1a", lambda full: full[:st].clone())
+    cr_1b = _LoggedCollective("cr_1b", lambda full: full[:st].clone())
+    partial_b = torch.ones((half, hidden), dtype=torch.bfloat16)
+    p0 = SimpleNamespace(output=torch.ones((st, hidden), dtype=torch.bfloat16), source=partial_b)
+    p_mlp_b = decoder._PacedPendingMlpB(p0, partial_b, cr_1a, cr_1b, zero_copy=True)
+
+    mlp_a = torch.ones((st, hidden), dtype=torch.bfloat16)
+    res_a = torch.zeros((st, 4, hidden), dtype=torch.bfloat16)
+    res_b = torch.zeros((st, 4, hidden), dtype=torch.bfloat16)
+    post = torch.zeros((st, 4), dtype=torch.float32)
+    comb = torch.zeros((st, 4, 4), dtype=torch.float32)
+    pm = (torch.zeros((st, 4), dtype=torch.float32), torch.zeros((st, 4), dtype=torch.float32))
+    metadata = Metadata.allocate(tokens, 1, 10, "cpu")
+    metadata.live_counts[0] = tokens
+    metadata.lengths[0] = tokens
+
+    layer._run_row_shard_dma(
+        (mlp_a, res_a, post, comb, p_mlp_b, res_b, post, comb),
+        pm,
+        metadata,
+        "indices",
+        ((None, None), None, None),
+        engram_gathered=torch.ones((tokens, hidden), dtype=torch.bfloat16),
+        engram_prefetched_blk0=object(),
+        engram_prefetched_blk1=object(),
+        weight_gather=_FakeWeightGather(),
+        weight_channel_token=torch.zeros((1,), dtype=torch.int32),
+    )
+
+    assert events.count("cr_1b.finish") == 1
+    cr1a_finish = events.index("cr_1a.finish")
+    cr1b_start = events.index("cr_1b.start")
+    cr1b_finish = events.index("cr_1b.finish")
+    finish_qb = events.index("wg.finish_qb")
+    start_woa = events.index("wg.start_wo_a")
+    mix_a = events.index("mix_half_from_post_0")
+    mix_b = events.index("mix_half_from_post_1")
+    # Pool0 peak invariant: cr_1b must finish and release partial_1 (90 MiB) strictly
+    # BEFORE finish_qb / start_wo_a (wo_a) and mix_half_from_post_0 (src_a, ~120 MiB).
+    assert cr1a_finish < cr1b_start < cr1b_finish < finish_qb < start_woa < mix_a < mix_b
+
+
+def test_embed_incoming_split_decollide_l0_h2d_requires_weight_gather():
+    """decollide_l0_h2d only skips eager Half-B host-embed start when weight_gather is active."""
+    st, width = 8, 16
+    launches: list[str] = []
+
+    class _FakeTaskB:
+        def launch(self, anchor, inputs, outputs):
+            launches.append("launch")
+
+        def join(self, dep, inputs, outputs):
+            launches.append("join")
+
+    def _make_dec(weight_gather):
+        dec = object.__new__(decoder.PreparedDecoder)
+        dec.shard_tokens = st
+        dec.shard_offset_a = torch.tensor([0], dtype=torch.int32)
+        dec.shard_offset_b = torch.tensor([st], dtype=torch.int32)
+        dec.shard_rows_a = torch.arange(st, dtype=torch.int64)
+        dec.shard_rows_b = torch.arange(st, 2 * st, dtype=torch.int64)
+        dec.vision = None
+        dec.glue_pass2 = False
+        dec.decollide_l0_h2d = True
+        dec.weight_gather = weight_gather
+        dec.layers = [SimpleNamespace(row_shard_dma=True, decollide_l0_h2d=True)]
+        dec._shard_host_rows_b_task = _FakeTaskB()
+        dec.host_rows = SimpleNamespace(
+            table=torch.zeros((32, width), dtype=torch.bfloat16),
+            gather_half=lambda tok, live, off, s, streams=4: torch.zeros((s, 4, width), dtype=torch.bfloat16),
+        )
+        return dec
+
+    metadata = Metadata.allocate(2 * st, 1, 10, "cpu")
+    metadata.live_counts[0] = 2 * st
+
+    # Non-RSA bucket (< 6144) has weight_gather=None -> must eagerly start Half-B overlap!
+    launches.clear()
+    dec_no_wg = _make_dec(weight_gather=None)
+    dec_no_wg._embed_incoming_split(metadata)
+    assert launches == ["launch"]
+
+    # RSA bucket with weight_gather active -> defers Half-B start to decollide with L0 q_b DMA.
+    launches.clear()
+    dec_with_wg = _make_dec(weight_gather=object())
+    _, _, (start_b, finish_b) = dec_with_wg._embed_incoming_split(metadata)
+    assert launches == []
+    finish_b(torch.zeros((1,), dtype=torch.bfloat16))
+    assert launches == ["launch", "join"]
+
+    # Dead .stream properties on asymmetric concurrent wrappers were removed.
+    assert not hasattr(decoder._AsymConcurrentGatherShards, "stream")
+    assert not hasattr(decoder._AsymConcurrentReduceScatter, "stream")
+

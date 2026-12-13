@@ -210,7 +210,8 @@ jobs:
             tests/recipes/test_glm53_steering_sidecar.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py \
             tests/recipes/test_deepseek41_staged.py \
-            tests/recipes/test_deepseek41_tp3_clean_port.py
+            tests/recipes/test_deepseek41_tp3_clean_port.py \
+            tests/recipes/test_deepseek41_prefill_overlap.py
       - name: Run CPU external draft snapshot contracts
         env:
           CUDA_VISIBLE_DEVICES: ""

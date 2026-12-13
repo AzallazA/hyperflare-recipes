@@ -379,7 +379,8 @@ def test_memory_placement_policy_host_embed_validation_and_tp3_defaults():
     )
     assert pol_rs.memory.embed_host is True
     assert pol_rs.memory.embed_rows is True
-    assert pol_rs.memory.host_embed_max_ctas == DEFAULT_HOST_EMBED_MAX_CTAS
+    assert pol_rs.memory.host_embed_max_ctas == 256
+    assert pol_rs.memory.host_embed_overlap_max_ctas == 64
     assert pol_rs.memory.shard_host_embed is True
     assert pol_rs.memory.vision_stage_copy == "kernel"
     assert pol_rs.decode.overlap_host_embed is True
@@ -398,8 +399,82 @@ def test_memory_placement_policy_host_embed_validation_and_tp3_defaults():
     assert pol_no_rs.memory.shard_host_embed is False
     assert pol_no_rs.memory.vision_stage_copy == "kernel"
 
-    legacy = DeepSeek41TP3Policy.resolve(world_size=4, prefill_chunk_size=16384)
+    legacy = DeepSeek41TP3Policy.resolve(world_size=4, prefill_chunk_size=16384, shared_extents=True)
     assert legacy.has_non_legacy_target_weight_layout() is False
     with_embed = replace(legacy, memory=replace(legacy.memory, embed_host=True, embed_rows=True))
     assert with_embed.has_non_legacy_target_weight_layout() is True
     assert with_embed.target_weight_layout_fingerprint() != legacy.target_weight_layout_fingerprint()
+
+
+def test_split_half_embed_incoming_overlap_and_disjoint_pins():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.deepseek41.decoder import PreparedDecoder
+
+    token_capacity = 12
+    shard_tokens = 2
+    vocab, hidden = 16, 8
+    table = torch.arange(vocab * hidden, dtype=torch.float32).reshape(vocab, hidden).to(torch.bfloat16)
+    tokens = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], dtype=torch.int64)
+    live = torch.tensor([11], dtype=torch.int32)
+    off_a = torch.tensor([2], dtype=torch.int32)
+    off_b = torch.tensor([8], dtype=torch.int32)
+    gather = HostRowGather(table, rows=token_capacity, max_ctas=256, overlap_max_ctas=48)
+
+    from hyperflare_recipes.components import side_streams
+
+    events: list[str] = []
+
+    class _FakeSideTask:
+        def launch(self, anchor, inputs, outputs):
+            side_streams._check_disjoint(anchor, inputs, outputs, check_storage=True)
+            events.append("launch")
+            ids_in, live_in, off_in = inputs
+            (out_b,) = outputs
+            gather.run_half_into(ids_in, live_in, off_in, out_b, streams=4)
+            return outputs
+
+        def join(self, dep, inputs, outputs):
+            side_streams._check_disjoint(dep, inputs, outputs, check_storage=True)
+            events.append("join")
+            return outputs
+
+    vision_calls: list[str] = []
+
+    class _FakeVision:
+        def inject_rows(self, metadata, target, shard_rows):
+            vision_calls.append(f"inject:{int(shard_rows[0].item())}")
+
+    dec = PreparedDecoder.__new__(PreparedDecoder)
+    dec.weights = SimpleNamespace(embedding=table)
+    dec.vision = _FakeVision()
+    dec.host_rows = gather
+    dec.shard_tokens = shard_tokens
+    dec.shard_offset_a = off_a
+    dec.shard_offset_b = off_b
+    dec.shard_rows_a = torch.tensor([2, 3], dtype=torch.int64)
+    dec.shard_rows_b = torch.tensor([8, 9], dtype=torch.int64)
+    dec.glue_pass2 = True
+    dec.layers = [SimpleNamespace(row_shard_dma=True, decollide_l0_h2d=False)]
+    dec._shard_host_rows_b_task = _FakeSideTask()
+
+    meta = SimpleNamespace(token_ids=tokens, live_counts=live)
+    incoming, pre_mix, deferred_src_b = dec._embed_incoming_split(meta)
+    assert len(incoming) == 2 and incoming[0] is not None and incoming[1] is None
+    assert len(pre_mix) == 2
+    assert isinstance(deferred_src_b, tuple) and len(deferred_src_b) == 2
+    assert events == ["launch"]
+    assert vision_calls == ["inject:2"]
+
+    start_b, finish_b = deferred_src_b
+    # start_b is idempotent once launched.
+    start_b(incoming[0])
+    assert events == ["launch"]
+
+    dep = torch.zeros((1,), dtype=torch.float32)
+    res_b = finish_b(dep)
+    assert events == ["launch", "join"]
+    assert vision_calls == ["inject:2", "inject:8"]
+    ref_a, ref_b = gather.gather_sharded(tokens, live, off_a, off_b, shard_tokens, streams=4)
+    assert torch.equal(incoming[0], ref_a)
+    assert torch.equal(res_b, ref_b)
+    assert res_b.data_ptr() != incoming[0].data_ptr()

@@ -23,6 +23,10 @@ import torch
 import triton
 import triton.language as tl
 from b12x.norm import hyperconnection
+try:
+    from b12x.norm.hyperconnection import _cute as _b12x_hc_cute
+except Exception:
+    _b12x_hc_cute = None
 from b12x.preparation import PreparedCall
 from b12x.sequence import engram
 
@@ -3561,17 +3565,19 @@ class PreparedEngram:
                 ),
             )
             if want_fused_post and self.row_shard is not None and device.type == "cuda":
-                try:
-                    from b12x.norm.hyperconnection import _cute as _hc_cute
+                _hc_cute = _b12x_hc_cute
+                if _hc_cute is None:
+                    try:
+                        from b12x.norm.hyperconnection import _cute as _hc_cute
+                    except ImportError:
+                        _hc_cute = None
+                if _hc_cute is not None and getattr(_hc_cute, "supports_fused_post_engram_mix_blocks4", lambda: False)():
                     from b12x.norm.hyperconnection import _preparation as _hc_prep
 
-                    if getattr(_hc_cute, "supports_fused_post_engram_mix_blocks4", lambda: False)():
-                        _hc_prep.prepare_fused_post_engram_mix_blocks4(
-                            hidden_size=5120, has_mask=True, device=device, eps=float(self.eps)
-                        )
-                        self.supports_fused_post_mix_half = True
-                except Exception:
-                    self.supports_fused_post_mix_half = False
+                    _hc_prep.prepare_fused_post_engram_mix_blocks4(
+                        hidden_size=5120, has_mask=True, device=device, eps=float(self.eps)
+                    )
+                    self.supports_fused_post_mix_half = True
 
     def enable_side(self, *, split: bool = False, stage1_only: bool = False, low_priority: bool = True):
         from hyperflare_recipes.components.side_streams import register
@@ -4443,6 +4449,13 @@ class PreparedEngram:
         self, mlp_out, prev_res, prev_post, prev_comb, projected, metadata, half_idx, *, fallback_post
     ):
         """Fused ``incoming_post + mix_half`` via native b12x CuTe kernel when supported, else clean fallback."""
+        if self.supports_fused_post_mix_half and not hasattr(
+            torch.ops.b12x, "hyperconnection_fused_post_engram_mix_blocks4"
+        ):
+            try:
+                from b12x.norm.hyperconnection import _cute as _hc_cute  # noqa: F401
+            except ImportError:
+                pass
         if (
             self.supports_fused_post_mix_half
             and self.row_shard_indices is not None

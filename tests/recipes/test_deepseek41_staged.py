@@ -2449,3 +2449,128 @@ def test_typed_policy_controls_and_clean_fallbacks():
         setattr(dec_fb, attr, val)
         gen_fb = _FakePreparedGeneration(dec_fb, _FakeBatch(8, 8))
         assert wrap_staged_forward(gen_fb, kind="decode", name="decode8") is gen_fb
+
+
+def test_stage_signatures_invalidate_on_fx_graph_knobs():
+    """Every FX-graph-mutating knob must invalidate affected stage cache signatures."""
+    from hyperflare_recipes.recipes.deepseek41.staged import (
+        _attention_sig,
+        _layer_structural_signature,
+    )
+
+    # 1. _attention_sig tracks strided_compressor_gemm (comp.fuse_vg / comp.strided_vg).
+    comp = SimpleNamespace(ratio=2, deferred=True, skip_deferred_commit=False, fuse_vg=False, strided_vg=False)
+    attn = SimpleNamespace(mode="prefill", ratio=2, global_kv=SimpleNamespace(compressor=comp))
+    sig_no_vg = _attention_sig(attn)
+    comp.fuse_vg = True
+    assert _attention_sig(attn) != sig_no_vg
+    sig_vg = _attention_sig(attn)
+    comp.strided_vg = True
+    assert _attention_sig(attn) != sig_vg
+
+    # 2. _layer_structural_signature tracks fused_swiglu_up_quant, shdn_dp_tactics, l0_decouple_qb, decollide_l0_h2d.
+    up_proj = SimpleNamespace(is_fused_swiglu_up_quant=False)
+    down_proj = SimpleNamespace(is_fused_swiglu_down=False, use_dp_contract=False)
+    layer = SimpleNamespace(
+        tokens=768,
+        shared=SimpleNamespace(supports_residual=False, up_projection=up_proj, down_projection=down_proj),
+        attention=attn,
+        l0_decouple_qb=False,
+        decollide_l0_h2d=False,
+    )
+    base_layer_sig = _layer_structural_signature(layer, in_mode="rs_two", out_mode="rs_two")
+    for mutate in (
+        lambda: setattr(up_proj, "is_fused_swiglu_up_quant", True),
+        lambda: setattr(down_proj, "is_fused_swiglu_down", True),
+        lambda: setattr(down_proj, "use_dp_contract", True),
+        lambda: setattr(layer, "l0_decouple_qb", True),
+        lambda: setattr(layer, "decollide_l0_h2d", True),
+    ):
+        prev_sig = _layer_structural_signature(layer, in_mode="rs_two", out_mode="rs_two")
+        mutate()
+        assert _layer_structural_signature(layer, in_mode="rs_two", out_mode="rs_two") != prev_sig
+    assert _layer_structural_signature(layer, in_mode="rs_two", out_mode="rs_two") != base_layer_sig
+
+    # 3. Row-shard per-layer / stem / pair signatures track host_embed_max_ctas and WG knobs.
+    pol_staged = DeepSeek41TP3Policy(
+        world_size=3,
+        prefill_chunk_size=18432,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        prefill=PrefillSchedulePolicy(staged_compile=True, staged_row_shard_max_tokens=4096, phased_wg_l1_19=True),
+    )
+    dec = _build_ds41_row_shard_decoder(tokens=768, encoder_only=True, with_suffix128=False, hidden=64, policy=pol_staged)
+    dec.host_rows = SimpleNamespace(max_ctas=256, overlap_max_ctas=64)
+    dec.weight_gather.policy = SimpleNamespace(
+        direct_dst_wg=False, precompact_wob_mode="off", unpack_evict_first=False
+    )
+    dec.weight_gather._direct_dst_wg_enabled = False
+    dec.weight_gather._precompact_wob_layers = frozenset()
+    dec.weight_gather._wob_hiprio_compact = False
+    dec.weight_gather._unpack_evict_first = False
+
+    def _rs_keys():
+        gen = _FakePreparedGeneration(dec, _FakeBatch(768, 1), sample=False, with_context=False)
+        stages = wrap_staged_forward(gen, kind="prefill", name="prefill768", encoder_only=True, policy=pol_staged).compiled_stages()
+        assert stages is not None
+        return [s.key for s in stages]
+
+    base_keys = _rs_keys()
+    # host_embed_max_ctas changes stem_sig
+    dec.host_rows.max_ctas = 128
+    k_ctas = _rs_keys()
+    assert k_ctas[0] != base_keys[0]
+    assert k_ctas[1:] == base_keys[1:]
+
+    # direct_dst_wg, precompact_wob_mode, unpack_evict_first change stem, pair, and layer sigs
+    for wg_mutate in (
+        lambda: setattr(dec.weight_gather, "_direct_dst_wg_enabled", True),
+        lambda: setattr(dec.weight_gather.policy, "precompact_wob_mode", "l0"),
+        lambda: setattr(dec.weight_gather, "_precompact_wob_layers", frozenset({0})),
+        lambda: setattr(dec.weight_gather, "_unpack_evict_first", True),
+    ):
+        prev_k = _rs_keys()
+        wg_mutate()
+        new_k = _rs_keys()
+        assert new_k[0] != prev_k[0]
+        assert new_k[1] != prev_k[1]
+
+    # 4. Monolithic encoder boundary (mono_sig) tracks all FX-graph-mutating knobs.
+    def _mono_key(pf_overrides: dict | None = None, *, host_max_ctas: int = 256):
+        pf = PrefillSchedulePolicy(
+            staged_compile=True,
+            staged_row_shard_max_tokens=512,
+            **(pf_overrides or {}),
+        )
+        pol = DeepSeek41TP3Policy(
+            world_size=3,
+            prefill_chunk_size=18432,
+            row_shard_prefill=True,
+            row_shard_attention=True,
+            prefill=pf,
+        )
+        dec_m = _build_ds41_row_shard_decoder(tokens=768, encoder_only=False, with_suffix128=True, hidden=64, policy=pol)
+        dec_m.policy = pol
+        dec_m.host_rows = SimpleNamespace(max_ctas=host_max_ctas, overlap_max_ctas=64)
+        gen_m = _FakePreparedGeneration(dec_m, _FakeBatch(768, 1), sample=True, with_context=True)
+        stages = wrap_staged_forward(gen_m, kind="terminal_prefill", name="terminal_prefill768", policy=pol).compiled_stages()
+        assert stages is not None and stages[0].key.startswith("ds41_rs_mono_enc_c768_")
+        return stages[0].key
+
+    base_mono = _mono_key()
+    assert _mono_key(host_max_ctas=128) != base_mono
+    for knob_override in (
+        {"fused_swiglu_up_quant": True},
+        {"shdn_dp_tactics": True},
+        {"strided_compressor_gemm": True},
+        {"direct_dst_wg": True},
+        {"precompact_wob_mode": "l0"},
+        {"unpack_evict_first": True},
+        {"decollide_l0_h2d": True},
+        {"l0_decouple_qb": True},
+        {"l0_decouple_h2d_wob": True},
+        {"decollide_l0_qb_h2d": True},
+        {"hide_wob_max_h": 7680},
+    ):
+        assert _mono_key(knob_override) != base_mono, f"mono_sig did not change for {knob_override}"
+

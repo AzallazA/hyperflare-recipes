@@ -438,3 +438,79 @@ def test_concurrent_shared_fused_up_quant_shrinks_unused_outputs_and_splits_down
     assert events[3] == ("down", anchor_csf, 101, 101)
     assert len(events) == 4
 
+
+def test_run_ffn_gathered_preinit_uses_split_start_up_csf_start_down_order():
+    from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer
+
+    def _run_case(half_tokens: int):
+        events = []
+        seen = {}
+
+        class _FakeShared:
+            stream_handle = 101
+            down_stream_handle = 202
+
+            def start_up(self, source, *, encoded_bases=None, anchors=(), **kw):
+                events.append("start_up")
+                seen["anchors"] = anchors
+                out = torch.zeros((4, 8), dtype=torch.bfloat16)
+                return SimpleNamespace(outputs=[torch.zeros((1, 1)), torch.zeros((1, 1)), out])
+
+            def start_down(self, pending, *, anchor=None, **kw):
+                events.append("start_down")
+                seen["down_anchor"] = anchor
+                seen["use_up_stream"] = kw.get("use_up_stream", False)
+                return pending.outputs[2]
+
+            def release_preinit(self, pending, routed):
+                events.append("release_preinit")
+                return routed
+
+        csf_buf = torch.zeros((1,), dtype=torch.uint8)
+
+        class _FakeExperts:
+            def join_async_csf_w1(self, pending, dep):
+                events.append("join_csf")
+                return [csf_buf]
+
+            def __call__(self, *args, **kwargs):
+                events.append("experts")
+                seen["pre_phase2_stream"] = kwargs.get("pre_phase2_stream")
+                seen["skip_zero_scatter"] = kwargs.get("skip_zero_scatter")
+                return kwargs["output"]
+
+        layer = SimpleNamespace(
+            steering=None,
+            concurrent_shared=_FakeShared(),
+            prefill_shared_preinit_scatter=True,
+            ffn_packed_gather=True,
+            half_tokens=half_tokens,
+            experts=_FakeExperts(),
+        )
+        vals = torch.zeros((4, 8), dtype=torch.float8_e4m3fn)
+        srows = torch.zeros((1, 4, 1), dtype=torch.uint8)
+        smma = torch.zeros((1, 1, 1), dtype=torch.uint8)
+        rids = torch.zeros((4, 2), dtype=torch.int32)
+        rwts = torch.ones((4, 2), dtype=torch.float32)
+
+        out, ret_ids = PreparedLayer._run_ffn_gathered(
+            layer, (vals, srows, smma, rids, rwts), pending_csf=("tok",)
+        )
+        assert ret_ids is rids
+        assert out.shape == (4, 8)
+        assert events == ["start_up", "join_csf", "start_down", "experts", "release_preinit"]
+        assert seen["anchors"] == ()
+        assert seen["down_anchor"] is csf_buf
+        assert seen["skip_zero_scatter"] is True
+        return seen
+
+    # Small halves (<= 4224, e.g., 8k) keep low-priority down stream (202).
+    small = _run_case(4096)
+    assert small["use_up_stream"] is False
+    assert small["pre_phase2_stream"] == 202
+
+    # Large halves (>= 4608, e.g., 10.7k/14.5k/18.4k) use normal-priority up stream (101)
+    # to avoid low-priority starvation behind W4A8 Phase 1.
+    large = _run_case(9216)
+    assert large["use_up_stream"] is True
+    assert large["pre_phase2_stream"] == 101

@@ -17,7 +17,7 @@ from hyperflare_recipes.components.host_embedding import HostRowGather
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.tuning import register_finalizer
 
-from .attention import AttentionGeometry, AttentionIndices, Rotary
+from .attention import AttentionGeometry, AttentionIndices, Rotary, should_use_split_swa_h24
 from .decoder import (
     PreparedLayer,
     _collapse_and_normalize,
@@ -83,6 +83,7 @@ class PreparedDraft:
             self.host_rows = backbone.host_rows
             self.embedding = backbone.embedding
             self.glue_pass2 = backbone.glue_pass2
+            self.split_swa_h24 = bool(getattr(backbone, "split_swa_h24", False))
             self.window_metadata = backbone.window_metadata
             self.layers = backbone.layers
             self.mma_pad_layouts = backbone.mma_pad_layouts
@@ -103,9 +104,20 @@ class PreparedDraft:
             ).functional(session=session, dynamic_inputs=True)
             rotary = Rotary(weights.config, scratch.embedding.device)
             self.glue_pass2 = bool(policy is not None and policy.decode.glue_pass2)
+            _attn_scratch = getattr(scratch, "attention", None)
+            _q_buf = None if _attn_scratch is None else getattr(_attn_scratch, "query", None)
+            self.split_swa_h24 = should_use_split_swa_h24(
+                metadata.positions.numel(),
+                mode="draft",
+                max_query_tokens=metadata.max_query_tokens,
+                num_q_heads=int(_q_buf.shape[1]) if _q_buf is not None else 0,
+                mla_compute_mode=mla_compute_mode,
+                device=metadata.positions.device,
+            )
             page_size = 128 + metadata.max_query_tokens
             self.window_metadata = AttentionIndices(metadata, mode="draft",
-                tokens=metadata.positions.numel(), page_size=page_size, width=page_size)
+                tokens=metadata.positions.numel(), page_size=page_size, width=page_size,
+                **({"compact_slots": True} if self.split_swa_h24 else {}))
             draft_layers: list[PreparedLayer] = []
             for i, layer in enumerate(weights.draft.layers):
                 draft_layers.append(

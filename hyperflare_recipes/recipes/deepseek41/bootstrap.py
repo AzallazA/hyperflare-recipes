@@ -76,6 +76,12 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
+from hyperflare_recipes.components.index_row_split import (
+    context_variant_name,
+    exchange_rows,
+    split_capacities,
+    split_variants,
+)
 from hyperflare_recipes.components.packed_prefill import (
     NON_AR_PACKED_PREFILL_MAX_TOKENS,
     has_terminal_prefill_op,
@@ -179,18 +185,26 @@ def _dma_all_reduce_capable_target():
     return None, None
 
 
-def _dma_memop_sync_kwargs(target, use_memop_sync: bool) -> dict[str, bool]:
-    """Return ``{"use_memop_sync": bool}`` when accepted by ``target``."""
+def _dma_runtime_kwargs(target, *, use_memop_sync: bool, sym_ag_fast_mode: int = 1) -> dict[str, object]:
+    """Return ``use_memop_sync`` / ``sym_ag_fast_mode`` kwargs accepted by ``target``."""
+    kwargs: dict[str, object] = {}
     try:
         callable_obj = target.__init__ if isinstance(target, type) else target
         params = inspect.signature(callable_obj).parameters
-        if "use_memop_sync" in params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-        ):
-            return {"use_memop_sync": bool(use_memop_sync)}
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "use_memop_sync" in params or has_var_kw:
+            kwargs["use_memop_sync"] = bool(use_memop_sync)
+        if "sym_ag_fast_mode" in params or has_var_kw:
+            kwargs["sym_ag_fast_mode"] = int(sym_ag_fast_mode)
     except (TypeError, ValueError):
         pass
-    return {}
+    return kwargs
+
+
+def _dma_memop_sync_kwargs(target, use_memop_sync: bool) -> dict[str, bool]:
+    """Return ``{"use_memop_sync": bool}`` when accepted by ``target``."""
+    kw = _dma_runtime_kwargs(target, use_memop_sync=use_memop_sync)
+    return {"use_memop_sync": bool(kw["use_memop_sync"])} if "use_memop_sync" in kw else {}
 
 
 def prefill_collective_all_reduce_capable(config, *, dma_ar_mode=None) -> bool:
@@ -256,10 +270,32 @@ def vocabulary_channels(config, sample_rows):
     parallel = config.vocabulary_parallel_sampling
     rows = sample_rows
     if parallel and (policy is None or policy.memory.trim_vocab_gather):
-        if config.dspark and config.mtp_only and policy is not None and policy.memory.trim_vocab_gather:
+        if policy is not None and policy.memory.trim_vocab_gather:
+            # Under vocabulary-parallel sampling, decode/verify/prefill heads never gather logits
+            # (gather=False), and PreparedResume chunks its gather by runtime.max_batch_size,
+            # so a 1-row channel packs cleanly inside small_peer_slab (-16 MiB PeerStorage).
             rows = 1
         else:
             rows = min(sample_rows, max(1, *config.batch_capacities))
+    # Only expand vocabulary_collective for indexer row-split exchanges on prefill capacities
+    # where row-sharded attention is OFF (when row_shard_attention & row_shard_prefill are ON
+    # and cap >= row_shard_attn_min_tokens, each rank runs its own row-sharded indexer without
+    # using vocabulary_collective).
+    if policy is not None and policy.prefill.index_row_split:
+        prefill_caps = getattr(config, "prefill_capacities", None)
+        if prefill_caps is not None:
+            split = split_capacities(
+                policy.prefill.index_row_split,
+                prefill_caps,
+                chunk=config.prefill_chunk_size,
+            )
+            if config.row_shard_attention and config.row_shard_prefill:
+                min_tok = int(getattr(policy.prefill, "row_shard_attn_min_tokens", 0) or 0)
+                non_rsa_splits = tuple(cap for cap in split if min_tok > 0 and cap < min_tok)
+            else:
+                non_rsa_splits = split
+            if non_rsa_splits:
+                rows = max(rows, exchange_rows(non_rsa_splits, len(config.devices)))
     skip_draft = bool(policy is not None and policy.memory.skip_draft_vocab_gather and parallel)
     return rows, bool(config.dspark and not config.is_dfly2) and not (parallel or skip_draft)
 
@@ -309,7 +345,39 @@ class _PushV2Inbox:
             pass
 
 
-def _allocate_push_v2_inbox(policy: DeepSeek41TP3Policy | None, *, group, coordinator, device, core_storage, world: int):
+def _push_v2_inbox_aligned_bytes(policy: DeepSeek41TP3Policy | None, world: int) -> int:
+    """Return 256-byte-aligned Push-v2 inbox byte size, or 0 when inactive/unsupported."""
+    if (
+        policy is None
+        or not policy.decode.use_cute_megakernel
+        or not policy.decode.cute_megakernel_full_layer
+        or world <= 1
+    ):
+        return 0
+    try:
+        from b12x.moe.persistent import PUSH_V2_SUPPORTED_WORLD_SIZES, persistent_layer_inbox_nbytes
+        from hyperflare_recipes.components.ds41_trellismx_megakernel import (
+            supported_trellismx_layer_world_sizes,
+        )
+    except ImportError:
+        return 0
+    supported_worlds = set(PUSH_V2_SUPPORTED_WORLD_SIZES) | set(supported_trellismx_layer_world_sizes())
+    if world not in supported_worlds:
+        return 0
+    max_rows = int(policy.decode.cute_megakernel_max_rows)
+    return ((int(persistent_layer_inbox_nbytes(max_rows, world, hidden=5120)) + 255) // 256) * 256
+
+
+def _allocate_push_v2_inbox(
+    policy: DeepSeek41TP3Policy | None,
+    *,
+    group,
+    coordinator,
+    device,
+    core_storage,
+    world: int,
+    small_ipc=None,
+):
     """Allocate per-rank IPC-exchanged Push-v2 inboxes when full-layer CuTe megakernel is active."""
     if (
         policy is None
@@ -337,7 +405,7 @@ def _allocate_push_v2_inbox(policy: DeepSeek41TP3Policy | None, *, group, coordi
         return None
     import torch.distributed as dist
 
-    ipc = core_storage.peer_storage
+    ipc = core_storage.peer_storage if small_ipc is None else small_ipc
     max_rows = int(policy.decode.cute_megakernel_max_rows)
     nbytes = ((int(persistent_layer_inbox_nbytes(max_rows, world, hidden=5120)) + 255) // 256) * 256
     local_ptr = int(ipc.cudaMalloc(nbytes))
@@ -733,7 +801,7 @@ class PreparationConfig(BasePreparationConfig):
         if kept is None:
             return ladder
         allowed = set(ladder)
-        allowed.update((16, 64, 128))
+        allowed.update((16, 32, 64, 128))
         if self.prefill_chunk_size % 768 == 0:
             allowed.update(range(768, self.prefill_chunk_size + 1, 768))
         if self.prefill_chunk_size % 512 == 0:
@@ -973,11 +1041,11 @@ def _prefill_dma_tokens(config) -> int:
 
 
 def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int:
-    """Compute exact 2 MiB-aligned PeerSlab capacity packing small collectives + context_collective.
+    """Compute exact 2 MiB-aligned PeerSlab capacity packing small collectives + Push-v2 inbox.
 
     Uses ``b12x.comm.pcie.pcie_dcp_a2a._staging_layout`` (including WordExchange chunk banks and
-    per-entry 256-byte PeerSlab alignment) so small peer allocations never overflow the slab into
-    an extra 16 MiB VMM chunk.
+    per-entry 256-byte PeerSlab alignment) so ``push_v2_inbox`` never overflows the slab into an
+    extra 16 MiB VMM chunk.
     """
     from .weights import main_projection_partition
 
@@ -1053,6 +1121,9 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
         if max_kv_shard_rows > 0:
             shard_bytes = _align256(max_kv_shard_rows * 512 * 2)
             total += _align256((world - 1) * shard_bytes + 272 * 128 + 4096)
+    push_v2_bytes = _push_v2_inbox_aligned_bytes(policy, world)
+    if push_v2_bytes > 0:
+        total += _align256(push_v2_bytes)
     if total <= 0:
         return 2 << 20
     gran = 2 << 20
@@ -1148,18 +1219,19 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             else:
                 dma_tokens = _prefill_dma_tokens(config) + row_pad
             use_memop_sync = bool(policy is not None and policy.prefill.use_memop_sync)
+            sym_ag_fast_mode = 1 if policy is None else int(policy.prefill.sym_ag_fast_mode)
             if rs_only_prefill and dma_ar_mode == "wrapper":
                 prefill = dma_ar_target(group, device,
                     max_tokens=dma_tokens, hidden_size=5120, ipc=ipc, all_reduce_capable=False,
-                    **_dma_memop_sync_kwargs(dma_ar_target, use_memop_sync))
+                    **_dma_runtime_kwargs(dma_ar_target, use_memop_sync=use_memop_sync, sym_ag_fast_mode=sym_ag_fast_mode))
             elif rs_only_prefill and dma_ar_mode == "direct":
                 prefill = dma_ar_target(exchange_group=group, device=device,
                     max_bytes=dma_tokens * 5120 * 2, ipc=ipc, all_reduce_capable=False,
-                    **_dma_memop_sync_kwargs(dma_ar_target, use_memop_sync))
+                    **_dma_runtime_kwargs(dma_ar_target, use_memop_sync=use_memop_sync, sym_ag_fast_mode=sym_ag_fast_mode))
             else:
                 prefill = create_dma_all_reduce_runtime(group, device,
                     max_tokens=dma_tokens, hidden_size=5120, ipc=ipc,
-                    **_dma_memop_sync_kwargs(create_dma_all_reduce_runtime, use_memop_sync))
+                    **_dma_runtime_kwargs(create_dma_all_reduce_runtime, use_memop_sync=use_memop_sync, sym_ag_fast_mode=sym_ag_fast_mode))
         else:
             prefill = None
     _, local_vocab = TensorParallelShard(0, world).padded_partition(129280, alignment=64)
@@ -2453,7 +2525,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 ipc=small_ipc))
         push_v2_inbox = _allocate_push_v2_inbox(
             policy, group=group, coordinator=coordinator, device=device,
-            core_storage=core_storage, world=shard.world_size,
+            core_storage=core_storage, world=shard.world_size, small_ipc=small_ipc,
         )
         engram_readiness = (
             None if (policy is not None and policy.prefill.engram_no_readiness_barrier) else collective
@@ -2680,6 +2752,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
              + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
              + (len(config.batch_capacities) if False in modes else 0))
     count += len(PATCH_CAPACITIES) if vision_state is not None else 0
+    count += len(modes) * (
+        sum(
+            len(split_variants(policy, mode="prefill", capacity=capacity, scoring=None, world=shard.world_size, graph="prefill")) - 1
+            for capacity in config.prefill_capacities
+        )
+        + sum(
+            len(split_variants(policy, mode="prefill", capacity=capacity, scoring=None, world=shard.world_size, graph="terminal_prefill")) - 1
+            for capacity in terminal_capacities
+        )
+    )
     catalog_bytes = {}
     catalog_previous = torch.cuda.memory_allocated(device)
     _wrap_staged = None
@@ -2729,71 +2811,82 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         else ((kind, False, True),)
                     )
                     for graph_kind, encoder_only, sample in variants:
-                        rows = 1 if mode == "prefill" else capacity
-                        name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
-                        metadata[name] = Metadata.allocate(
-                            capacity, rows, blocks, device, steering=has_steering,
-                        )
-                        storage = prefill_storage if mode == "prefill" else decoder_storage
-                        if graph_kind == "scored_prefill":
-                            storage = scored_storage
-                        scratch[name] = storage.rows(capacity, rows)
-                        from b12x.comm import pcie
-                        cap_pad_bytes = ((capacity + shard.world_size - 1) // shard.world_size * shard.world_size) * 5120 * 2
-                        use_prefill_collective = (
-                            prefill_collective is not None
-                            and mode == "prefill"
-                            and (
-                                (
-                                    capacity >= 512
-                                    if prefill_ar_capable
-                                    else (
-                                        (capacity >= 768 and capacity % (2 * shard.world_size * 128) == 0)
-                                        or (
-                                            prefill_half_slot_ar
-                                            and capacity >= 512
-                                            and cap_pad_bytes <= prefill_ar_max_bytes
+                        for variant in split_variants(
+                            policy,
+                            mode=mode,
+                            capacity=capacity,
+                            scoring=scoring if graph_kind == "scored_prefill" else None,
+                            world=shard.world_size,
+                            graph=graph_kind,
+                        ):
+                            rows = 1 if mode == "prefill" else capacity
+                            name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                            if variant:
+                                name = context_variant_name(name, policy.prefill.index_row_split_min_context)
+                            metadata[name] = Metadata.allocate(
+                                capacity, rows, blocks, device, steering=has_steering,
+                            )
+                            storage = prefill_storage if mode == "prefill" else decoder_storage
+                            if graph_kind == "scored_prefill":
+                                storage = scored_storage
+                            scratch[name] = storage.rows(capacity, rows)
+                            from b12x.comm import pcie
+                            cap_pad_bytes = ((capacity + shard.world_size - 1) // shard.world_size * shard.world_size) * 5120 * 2
+                            use_prefill_collective = (
+                                prefill_collective is not None
+                                and mode == "prefill"
+                                and (
+                                    (
+                                        capacity >= 512
+                                        if prefill_ar_capable
+                                        else (
+                                            (capacity >= 768 and capacity % (2 * shard.world_size * 128) == 0)
+                                            or (
+                                                prefill_half_slot_ar
+                                                and capacity >= 512
+                                                and cap_pad_bytes <= prefill_ar_max_bytes
+                                            )
                                         )
                                     )
-                                )
-                                and (
-                                    not isinstance(prefill_collective, pcie.DmaAllReduce)
-                                    or _prefill_uses_dma(capacity, shard.world_size, stream_overlap=config.stream_overlap)
+                                    and (
+                                        not isinstance(prefill_collective, pcie.DmaAllReduce)
+                                        or _prefill_uses_dma(capacity, shard.world_size, stream_overlap=config.stream_overlap)
+                                    )
                                 )
                             )
-                        )
-                        decoder = decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
-                            mode=mode,
-                            scoring=scoring if graph_kind == "scored_prefill" else None,
-                            runtime=prefill_collective if use_prefill_collective else collective,
-                            suffix_runtime=collective if use_prefill_collective else None,
-                            vocabulary_runtime=vocabulary_collective,
-                            coordinator=coordinator, session=session, name=name, workspace=arena,
-                            encoder_only=encoder_only,
-                            lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None)
-                        batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
-                            input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
-                            validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
-                            fuse_decode_prologue=bool(policy is not None and policy.decode.fuse_decode_prologue),
+                            decoder = decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
+                                mode=mode,
+                                scoring=scoring if graph_kind == "scored_prefill" else None,
+                                runtime=prefill_collective if use_prefill_collective else collective,
+                                suffix_runtime=collective if use_prefill_collective else None,
+                                vocabulary_runtime=vocabulary_collective,
+                                coordinator=coordinator, session=session, name=name, workspace=arena,
+                                encoder_only=encoder_only,
+                                index_split_variant=variant,
+                                lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None)
+                            batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
+                                input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
+                                validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
+                                fuse_decode_prologue=bool(policy is not None and policy.decode.fuse_decode_prologue),
+                                )
+                            if glue_pass2:
+                                batch.functional_validation = True
+                            ctx_factory = (
+                                (PreparedDFly2Context if graph_kind == "scored_prefill" else _CONTEXT_DFLY2)
+                                if config.is_dfly2 else
+                                (scored_context_factory if graph_kind == "scored_prefill" else context_factory)
                             )
-                        if glue_pass2:
-                            batch.functional_validation = True
-                        ctx_factory = (
-                            (PreparedDFly2Context if graph_kind == "scored_prefill" else _CONTEXT_DFLY2)
-                            if config.is_dfly2 else
-                            (scored_context_factory if graph_kind == "scored_prefill" else context_factory)
-                        )
-                        forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
-                            coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                            context_factory=ctx_factory,
-                            sample=sample)
-                        if getattr(decoder, "is_asym_row_shard", False):
-                            forward.compilation_variant = f"rank{shard.rank}"
-                        fields = (*forward_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else forward_inputs
-                        if graph_kind == "prefill" and lookahead_inputs is not None:
-                            fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
-                        add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields,
-                            enabled=enabled, encoder_only=encoder_only)
+                            forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
+                                coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
+                                context_factory=ctx_factory,
+                                sample=sample)
+                            if getattr(decoder, "is_asym_row_shard", False):
+                                forward.compilation_variant = f"rank{shard.rank}"
+                            fields = (*forward_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else forward_inputs
+                            if graph_kind == "prefill" and lookahead_inputs is not None:
+                                fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
+                            add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields,
+                                enabled=enabled, encoder_only=encoder_only)
             if examples_pools:
                 if flush_declaration_pool is not None:
                     flush_declaration_pool(examples, next_pool=_new_examples_pool())
@@ -3187,7 +3280,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab, push_v2_inbox, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, push_v2_inbox, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, push_v2_inbox, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:
