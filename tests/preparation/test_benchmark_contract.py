@@ -132,8 +132,12 @@ _REVIEWED: dict[str, dict[str, int]] = {
     "recipes.deepseek41.decoder": {
         "PreparedLayer:self.attn_quantizer_plan": 1,
         "PreparedLayer:self.ffn_quantizer_plan": 2,  # routed and shared FFN quantizer plans
+        "_PreparedRankMajorKVGather": 1,  # pcie.plan collective with plan-owned benchmark
     },
-    "recipes.deepseek41.engram": {"PreparedEngram:self.mix_plan": 1},
+    "recipes.deepseek41.engram": {
+        "PreparedEngram:self.mix_plan": 1,
+        "PreparedEngram:self.mix_blocks4_plan": 1,  # fixed single-candidate hyperconnection plan
+    },
     "recipes.glm53.indexer": {
         "PreparedGlmIndexer:self.query_plan": 1,
         "PreparedGlmIndexer:self.pool_plan": 1,
