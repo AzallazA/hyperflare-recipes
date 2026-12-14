@@ -5790,7 +5790,12 @@ class PreparedLayer:
         mega_post_norm_out=None,
         packed_engram_blk0_prefetch=None,
     ):
-        incoming, next_mix, records, selection, _ = self._run(
+        run_fn = getattr(self, "_run", None)
+        incoming, next_mix, records, selection, _ = (
+            run_fn
+            if run_fn is not None
+            else (lambda *args, **kwargs: PreparedLayer._run(self, *args, **kwargs))
+        )(
             incoming,
             pre_mix,
             metadata,
@@ -5865,7 +5870,7 @@ class PreparedLayer:
         logits = self.router_projection(normalized)
         route = self.router(logits, image_mask=mask, num_valid_tokens=num_valid_tokens)
         ids = route.ids
-        if self.hot_map is not None:
+        if getattr(self, "hot_map", None) is not None:
             safe = ids.clamp_min(0)
             mapped = torch.index_select(self.hot_map, 0, safe.reshape(-1)).view(ids.shape)
             ids = torch.where(ids >= 0, mapped, ids)
@@ -5910,6 +5915,7 @@ class PreparedLayer:
         vals_full_bf16,
         meta_full=None,
         *,
+        token_scale=None,
         half_scale=None,
         reuse_w1_storage=None,
         capture_w1_storage: bool = False,
@@ -5917,14 +5923,13 @@ class PreparedLayer:
         return_csf_storage: bool = False,
         out_partial=None,
     ):
-        steering = self.steering
+        if token_scale is None:
+            token_scale = half_scale
+        steering = getattr(self, "steering", None)
+        if steering is not None and token_scale is None:
+            raise ValueError("steering-enabled decoder layer requires per-token scale")
         concurrent_shared = getattr(self, "concurrent_shared", None)
-        first_tensor = vals_full_bf16[0] if isinstance(vals_full_bf16, tuple) else vals_full_bf16
-        preinit_scatter = bool(
-            getattr(self, "prefill_shared_preinit_scatter", False)
-            and (steering is None or (half_scale is not None and first_tensor.is_cuda))
-        )
-        steer_kw = {"steering": steering, "half_scale": half_scale} if (preinit_scatter and steering is not None) else {}
+        preinit_scatter = bool(getattr(self, "prefill_shared_preinit_scatter", False) and steering is None)
         csf_kw = {}
         joined_csf_storage = reuse_w1_storage
         if reuse_w1_storage is not None:
@@ -5961,7 +5966,7 @@ class PreparedLayer:
 
         def _combine(routed_out, shared_out):
             if steering is not None:
-                return routed_out + steer_shared_expert(shared_out, steering, half_scale)
+                return routed_out + steer_shared_expert(shared_out, steering, token_scale)
             return routed_out + shared_out
 
         if getattr(self, "ffn_packed_gather", False):
@@ -5981,7 +5986,7 @@ class PreparedLayer:
             if concurrent_shared is not None:
                 out_proj_kw = {"out_projected": out_partial} if (preinit_scatter and out_partial is not None) else {}
                 pending_shared = concurrent_shared.start(
-                    full_vals, encoded_bases=ffn_encoded_bases, anchors=(route_ids,), **steer_kw, **out_proj_kw
+                    full_vals, encoded_bases=ffn_encoded_bases, anchors=(route_ids,), **out_proj_kw
                 )
                 if preinit_scatter:
                     _join_pending_csf(pending_shared.outputs[2])
@@ -6039,7 +6044,7 @@ class PreparedLayer:
             if concurrent_shared is not None:
                 out_proj_kw = {"out_projected": out_partial} if (preinit_scatter and out_partial is not None) else {}
                 pending_shared = concurrent_shared.start(
-                    full_vals, encoded_bases=ffn_encoded_bases, anchors=(route_ids,), **steer_kw, **out_proj_kw
+                    full_vals, encoded_bases=ffn_encoded_bases, anchors=(route_ids,), **out_proj_kw
                 )
                 if preinit_scatter:
                     routed = _call_experts(
@@ -6086,7 +6091,7 @@ class PreparedLayer:
         route_weights = route_words[:, top_k:].contiguous().view(torch.float32)
         if concurrent_shared is not None:
             out_proj_kw = {"out_projected": out_partial} if (preinit_scatter and out_partial is not None) else {}
-            pending_shared = concurrent_shared.start(vals_full_bf16, anchors=(route_ids,), **steer_kw, **out_proj_kw)
+            pending_shared = concurrent_shared.start(vals_full_bf16, anchors=(route_ids,), **out_proj_kw)
             if preinit_scatter:
                 routed = _call_experts(
                     vals_full_bf16,
@@ -6221,7 +6226,7 @@ class PreparedLayer:
                 pending_engrams.append((cr_e, p_eng, st_e))
                 eng_dep = p_eng.output
         partial, route_ids = self._run_ffn_gathered(
-            vals_full, meta_full, **({} if steering is None else {"half_scale": token_scale})
+            vals_full, meta_full, **({} if steering is None else {"token_scale": token_scale})
         )
         if pending_engrams:
             mlp_dep = partial
@@ -6272,7 +6277,9 @@ class PreparedLayer:
     ):
         s_tok = self.shard_tokens
         h = self.half_tokens
-        steering = self.steering
+        steering = getattr(self, "steering", None)
+        if token_scale is None:
+            token_scale = getattr(metadata, "steering_scale", None)
         if steering is not None and token_scale is None:
             raise ValueError("steering-enabled decoder layer requires per-token scale")
         incoming_post = getattr(self, "incoming_post", None)
@@ -9039,10 +9046,12 @@ class PreparedLayer:
         early_blk0 = bool(
             ffn_engram_blk0_prefetches is not None
             and len(ffn_engram_blk0_prefetches) > 0
-            and self.engram_early_kconcat_prefetch
+            and getattr(self, "engram_early_kconcat_prefetch", False)
             and not blk0_in_mla_b
         )
-        early_blk0_dma_only = self.engram_prefetch_blk0_mode_val == 3 and not (prefetch_next and not phased_next)
+        early_blk0_dma_only = getattr(self, "engram_prefetch_blk0_mode_val", 0) == 3 and not (
+            prefetch_next and not phased_next
+        )
         pending_next_qb_woa = None
         pending_next_qb = None
         if pending_blk0_mla:
@@ -9138,14 +9147,14 @@ class PreparedLayer:
                     meta_a_full,
                     pending_csf=pending_csf_a,
                     return_csf_storage=True,
-                    **({} if token_scale is None else {"half_scale": token_scale[:h]}),
+                    **({} if token_scale is None else {"token_scale": token_scale[:h]}),
                 )
             else:
                 partial_a, route_ids_a = self._run_ffn_gathered(
                     vals_a_full,
                     meta_a_full,
                     pending_csf=pending_csf_a,
-                    **({} if token_scale is None else {"half_scale": token_scale[:h]}),
+                    **({} if token_scale is None else {"token_scale": token_scale[:h]}),
                 )
             pending_csf_a = None
         elif reuse_w1_scales:
@@ -9153,11 +9162,11 @@ class PreparedLayer:
                 vals_a_full,
                 meta_a_full,
                 capture_w1_storage=True,
-                **({} if token_scale is None else {"half_scale": token_scale[:h]}),
+                **({} if token_scale is None else {"token_scale": token_scale[:h]}),
             )
         else:
             partial_a, route_ids_a = self._run_ffn_gathered(
-                vals_a_full, meta_a_full, **({} if token_scale is None else {"half_scale": token_scale[:h]})
+                vals_a_full, meta_a_full, **({} if token_scale is None else {"token_scale": token_scale[:h]})
             )
         # FC29-3b: Drop Half-A gathered inputs immediately before Half-B joins & staging.
         vals_a_full = meta_a_full = None
@@ -9242,7 +9251,7 @@ class PreparedLayer:
         early_woa_rep = bool(
             phased_next
             and next_phased_qb is not None
-            and self.early_woa_ffnb
+            and getattr(self, "early_woa_ffnb", False)
             and hasattr(weight_gather, "wait_wob")
             and next_layer_index in getattr(weight_gather, "replicated_wob", ())
             and _early_woa_engram_ok
@@ -9251,8 +9260,8 @@ class PreparedLayer:
             phased_next
             and next_phased_qb is not None
             and not early_woa_rep
-            and self.early_woa_ffnb
-            and self.early_woa_ffnb_nonrep
+            and getattr(self, "early_woa_ffnb", False)
+            and getattr(self, "early_woa_ffnb_nonrep", False)
             and hasattr(weight_gather, "start_wo_a")
             and hasattr(weight_gather, "wait_wo_a")
             and hasattr(weight_gather, "assemble_wo_a_from_pending")
@@ -9272,13 +9281,15 @@ class PreparedLayer:
             dependencies=tuple(mlp0_deps),
             copy_input=False,
         )
-        hoist_eng_dma = self.hoist_kv_engram_dma
+        hoist_eng_dma = bool(getattr(self, "hoist_kv_engram_dma", False))
         pending_eng_1 = []
         pending_pw_1 = []
         pending_blk0 = []
         pending_blk1 = []
         blk0_dma_only = (
-            self.engram_prefetch_blk0_mode_val == 3 and not (prefetch_next and not phased_next) and not early_woa_next
+            getattr(self, "engram_prefetch_blk0_mode_val", 0) == 3
+            and not (prefetch_next and not phased_next)
+            and not early_woa_next
         )
         blk1_in_ffnb = bool(
             blk0_in_mla_b
@@ -9420,7 +9431,7 @@ class PreparedLayer:
             vals_b_full,
             meta_b_full,
             **({} if w1_scale_storage is None else {"reuse_w1_storage": w1_scale_storage}),
-            **({} if token_scale is None else {"half_scale": token_scale[h:]}),
+            **({} if token_scale is None else {"token_scale": token_scale[h:]}),
             **({} if partial_b_out is None else {"out_partial": partial_b_out}),
         )
         vals_b_full = meta_b_full = w1_scale_storage = None
@@ -9476,7 +9487,7 @@ class PreparedLayer:
                     pending_next_woa = replace(pending_next_woa, pack_bufs=())
 
         if (
-            self.pace_mlp_b
+            getattr(self, "pace_mlp_b", False)
             and self.defer_mlp_b
             and getattr(self, "cr_mlp_1a", None) is not None
             and getattr(self, "cr_mlp_1b", None) is not None
@@ -9671,10 +9682,10 @@ class PreparedLayer:
             )
             return incoming_r, next_mix_r, records_r, selection_r, {}
         has_engram_side = (
-            self.engram_side is not None
-            or self.engram_side_post_megakernel is not None
-            or self.engram_side_stage1 is not None
-            or self.engram_side_stage2 is not None
+            getattr(self, "engram_side", None) is not None
+            or getattr(self, "engram_side_post_megakernel", None) is not None
+            or getattr(self, "engram_side_stage1", None) is not None
+            or getattr(self, "engram_side_stage2", None) is not None
         )
         defer_engram_side = bool(
             has_engram_side
@@ -9718,7 +9729,9 @@ class PreparedLayer:
                 incoming = (self.engram.mix(incoming[0], engram_projected, metadata),)
             else:
                 incoming = (self.engram(incoming[0], metadata, **blk0_kw),)
-        steering = self.steering
+        steering = getattr(self, "steering", None)
+        if token_scale is None:
+            token_scale = getattr(metadata, "steering_scale", None)
         if steering is not None and token_scale is None:
             raise ValueError("steering-enabled decoder layer requires per-token scale")
         h = getattr(self, "half_tokens", 0)
@@ -9992,7 +10005,7 @@ class PreparedLayer:
                 engram_handoff.append(self.engram_side_stage2.finish_stage2(side, attended))
 
         # Native b12x CuTe DSL full-layer persistent megakernel (invRoPE + wo_a/wo_b + Push-v2 AR + mHC + MoE + Shared).
-        if self.cute_megakernel is not None and self.cute_megakernel_full_layer:
+        if getattr(self, "cute_megakernel", None) is not None and getattr(self, "cute_megakernel_full_layer", False):
             if self.has_image_mask and image_mask is None:
                 image_mask = metadata.token_ids >= 129280
             if pending_attn_hc is not None:
@@ -10091,7 +10104,7 @@ class PreparedLayer:
             if valid is not None:
                 route_a_kwargs["num_valid_tokens"] = valid.clamp(0, h).to(torch.int32)
             route_a = self.router(logits_a, **route_a_kwargs)
-            if self.hot_map is not None:
+            if getattr(self, "hot_map", None) is not None:
                 safe_a = route_a.ids.clamp_min(0)
                 mapped_a = torch.index_select(self.hot_map, 0, safe_a.reshape(-1)).view(route_a.ids.shape)
                 ids_a = torch.where(route_a.ids >= 0, mapped_a, route_a.ids)
@@ -10129,7 +10142,7 @@ class PreparedLayer:
             if valid is not None:
                 route_b_kwargs["num_valid_tokens"] = (valid - h).clamp(0, h).to(torch.int32)
             route_b = self.router(logits_b, **route_b_kwargs)
-            if self.hot_map is not None:
+            if getattr(self, "hot_map", None) is not None:
                 safe_b = route_b.ids.clamp_min(0)
                 mapped_b = torch.index_select(self.hot_map, 0, safe_b.reshape(-1)).view(route_b.ids.shape)
                 ids_b = torch.where(route_b.ids >= 0, mapped_b, route_b.ids)
@@ -10236,7 +10249,7 @@ class PreparedLayer:
                 )
 
         # Native b12x CuTe DSL FFN-only persistent megakernel (M=1..96, TP=3/TP=4, dense+CSF).
-        if self.cute_megakernel is not None and not self.cute_megakernel_full_layer:
+        if getattr(self, "cute_megakernel", None) is not None and not getattr(self, "cute_megakernel_full_layer", False):
             mlp_deps = ()
             if split_mhc and pending_ffn_hc is None:
                 pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, normalized)
@@ -10284,7 +10297,7 @@ class PreparedLayer:
             router_kwargs["num_valid_tokens"] = metadata.live_counts[:1]
         route = self.router(router_logits, **router_kwargs)
         ids = route.ids
-        if self.hot_map is not None:
+        if getattr(self, "hot_map", None) is not None:
             safe = ids.clamp_min(0)
             mapped = torch.index_select(self.hot_map, 0, safe.reshape(-1)).view(ids.shape)
             ids = torch.where(ids >= 0, mapped, ids)
