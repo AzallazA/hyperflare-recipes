@@ -158,6 +158,7 @@ from .attention import (
     PreparedGlobalKV,
     Rotary,
     ShardAttentionInputs,
+    _slice_shard_page_table,
     _split_kv_pack_r1_views3,
     _split_kv_pack_r2,
     _split_kv_pack_r2_views3,
@@ -6790,10 +6791,20 @@ class PreparedLayer:
 
         pre_mix_a, pre_mix_b = pre_mix
         if self.has_image_mask:
-            if image_mask is None:
-                image_mask = metadata.token_ids >= 129280
-            mask_a = torch.index_select(image_mask, 0, self.shard_rows_a)
-            mask_b = torch.index_select(image_mask, 0, self.shard_rows_b)
+            if isinstance(image_mask, tuple):
+                if len(image_mask) != 2 or any(
+                    half_mask is not None and (half_mask.ndim != 1 or half_mask.shape[0] != s_tok)
+                    for half_mask in image_mask
+                ):
+                    raise ValueError(
+                        f"pre-sharded row_shard_dma image_mask must be a 2-tuple of 1D length-{s_tok} tensors or None"
+                    )
+                mask_a, mask_b = image_mask
+            else:
+                if image_mask is None:
+                    image_mask = metadata.token_ids >= 129280
+                mask_a = torch.index_select(image_mask, 0, self.shard_rows_a)
+                mask_b = torch.index_select(image_mask, 0, self.shard_rows_b)
         else:
             mask_a = mask_b = None
         valid_a = (metadata.live_counts[:1] - self.shard_offset_a).clamp(0, s_tok).to(torch.int32)
@@ -12261,11 +12272,14 @@ class PreparedDecoder:
                     torch.index_select(metadata.requests, 0, ra).to(torch.int32).contiguous(),
                     torch.index_select(metadata.requests, 0, rb).to(torch.int32).contiguous(),
                 )
-                if not _compressed_mla_supports_request_ids():
-                    sh_pt = (
-                        torch.index_select(metadata.token_page_table, 0, ra),
-                        torch.index_select(metadata.token_page_table, 0, rb),
+                if not _compressed_mla_supports_request_ids() or getattr(metadata, "page_table", None) is None:
+                    pt_a = _slice_shard_page_table(metadata.token_page_table, self.shard_tokens, ra)
+                    pt_b = (
+                        pt_a
+                        if pt_a.stride() == (0, 1)
+                        else _slice_shard_page_table(metadata.token_page_table, self.shard_tokens, rb)
                     )
+                    sh_pt = (pt_a, pt_b)
                 active_a = r2.lengths[: self.half_tokens].amax().view(1)
             shard_inputs = ShardAttentionInputs(
                 window_indices=_shard_pair(indices.window_indices, realized=False),
@@ -12283,7 +12297,10 @@ class PreparedDecoder:
             sh_angles = {key: torch.index_select(val, 0, rs) for key, val in (indices.angles or {}).items() if key[1] == 0}
             sh_idx_len = {ratio: torch.index_select(geom.index_lengths, 0, rs) for ratio, geom in indices.ratios.items()}
             sh_comp_len = {ratio: torch.index_select(geom.lengths, 0, rs) for ratio, geom in indices.ratios.items()}
-            sh_pt = torch.index_select(metadata.token_page_table, 0, rs) if indices.ratios else None
+            sh_pt = (
+                _slice_shard_page_table(metadata.token_page_table, self.shard_tokens, rs)
+                if indices.ratios else None
+            )
             needs_req = any(
                 getattr(getattr(layer, "attention", None), "use_request_page_table", False)
                 for layer in self.layers[:decoder_start_r]
@@ -12329,6 +12346,14 @@ class PreparedDecoder:
         image_mask_sh = (
             torch.index_select(image_mask, 0, self.shard_rows)
             if image_mask is not None and getattr(self, "row_shard_roce", False)
+            else None
+        )
+        image_mask_dma = (
+            (
+                torch.index_select(image_mask, 0, self.shard_rows_a),
+                torch.index_select(image_mask, 0, self.shard_rows_b),
+            )
+            if image_mask is not None and getattr(self, "row_shard_dma", False)
             else None
         )
         engram_states = {
@@ -12481,7 +12506,12 @@ class PreparedDecoder:
                 layer_kw["next_layer_index"] = next_layer_index
                 layer_kw["weight_channel_token"] = weight_channel_token
                 layer_kw["weight_handoff"] = weight_handoff
-            layer_image_mask = image_mask_sh if getattr(layer, "row_shard_roce", False) else image_mask
+            if getattr(layer, "row_shard_dma", False):
+                layer_image_mask = image_mask_dma
+            elif getattr(layer, "row_shard_roce", False):
+                layer_image_mask = image_mask_sh
+            else:
+                layer_image_mask = image_mask
             incoming, pre_mix, record, selection = layer(
                 incoming,
                 pre_mix,

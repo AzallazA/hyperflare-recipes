@@ -412,6 +412,20 @@
     supported configuration exports and passes native serving validation or
     remains explicitly rejected by planning.
 
+[ ] Complete isolated single-PR TP4 SM120 exported-core baseline-versus-PR
+    serving A/B for DeepSeek V4.1 stride-(0, 1) `token_page_table` slicing and
+    hoisted `row_shard_dma` `image_mask` sharding
+    (`hyperflare_recipes/recipes/deepseek41/{attention,decoder}.py`). A
+    combined-stack 4x RTX PRO 6000 SM120 TP4 export (`gb202-tp4-202612141516`,
+    `--row-shard-prefill --row-shard-attention`) passed live `flare run`
+    functional validation (21/21 streamed chat and responses multi-turn and
+    tool cases plus 1,698/1,698 BFCL v4 cases with zero server errors), and
+    single-GPU SM120 compiled `make_fx` and `torch.cuda.CUDAGraph`
+    `PreparedDecoder` parity passes, while an isolated baseline-versus-PR TP4
+    serving A/B remains pending while the four-GPU host serves live production
+    traffic. Close when matched TP4 SM120 PCIe baseline and PR cores pass
+    exported-core prefill parity and timing checks under `flare run`.
+
 [ ] Qualify a YaRN-scaled Qwen3.8 Flash Next context on SM103. Planning and
     preparation reject it because the SM103 sparse-attention score workspace
     grows with context and is unmeasured beyond 262144 tokens. Remove the

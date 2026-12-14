@@ -862,6 +862,17 @@ def normalize(source, weight, out, eps):
     out.copy_((value * torch.rsqrt(value.square().mean(-1, keepdim=True) + eps)) * weight.float())
 
 
+def _slice_shard_page_table(
+    table: torch.Tensor,
+    shard_tokens: int,
+    shard_rows: torch.Tensor,
+) -> torch.Tensor:
+    """Return a zero-copy prefix view for broadcast (0, 1)-stride page tables; gather otherwise."""
+    if table.stride() == (0, 1) and table.shape[0] >= shard_tokens:
+        return table[:shard_tokens]
+    return torch.index_select(table, 0, shard_rows)
+
+
 @triton.jit
 def _q_kv_norm_rope_kernel(X, QW, KW, ANGLES, Q_OUT, KV_OUT, EPS: tl.constexpr):
     """Fused Q RMSNorm (1280) + KV RMSNorm (512) + KV RoPE (last 64), bit-exact BF16 seam."""
@@ -3775,7 +3786,7 @@ class PreparedAttention:
                 pt_sh = (
                     shard_inputs.page_table[half_idx]
                     if shard_inputs is not None and shard_inputs.page_table is not None
-                    else torch.index_select(m.token_page_table, 0, shard_rows)
+                    else _slice_shard_page_table(m.token_page_table, self.shard_tokens, shard_rows)
                 )
                 req_sh = None
         else:
@@ -3935,6 +3946,9 @@ class PreparedAttention:
             geometry = indices.compressed(self.ratio)
             if shard_inputs is not None and shard_inputs.page_table is not None:
                 pt_sh = shard_inputs.page_table[half_idx]
+                req_sh = None
+            elif getattr(metadata, "page_table", None) is None:
+                pt_sh = _slice_shard_page_table(metadata.token_page_table, self.shard_tokens, shard_rows)
                 req_sh = None
             elif metadata.page_table.shape[0] == 1:
                 pt_sh = None
@@ -4324,6 +4338,12 @@ class PreparedAttention:
                 return tensor
             return torch.index_select(tensor, 0, shard_rows)
 
+        def rank_page_table(table):
+            shard_rows = getattr(self, "shard_rows", None)
+            if shard_rows is None:
+                return table
+            return _slice_shard_page_table(table, shard_rows.shape[0], shard_rows)
+
         qkv = self.projections["qkv_a"]
         _is_qp = isinstance(QuantizedProjection, type) and isinstance(qkv, QuantizedProjection)
         qkv_prequantized = (
@@ -4364,7 +4384,7 @@ class PreparedAttention:
             else (
                 shard_inputs.page_table
                 if shard_inputs is not None and shard_inputs.page_table is not None
-                else rank_rows(m.token_page_table)
+                else rank_page_table(m.token_page_table)
             )
         )
         kv_rotated = False
