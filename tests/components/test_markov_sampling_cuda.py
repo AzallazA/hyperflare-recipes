@@ -354,7 +354,9 @@ def test_packed_proposal_capacity_matches_full_prefix_under_replay(capacity, voc
     (16, False, 256, 16),
     (16, True, 256, 11),
     (32, False, 256, 32),
+    (32, True, 256, 7),
     (32, True, 256, 19),
+    (64, False, 256, 19),
     (64, False, 256, 47),
     (64, True, 64, 64),
     (128, False, 256, 128),
@@ -391,6 +393,13 @@ def test_markov_step_tiled_2d_matches_batched8(batch, fp8, rank, live_count):
     )
     got.prepare()
     assert got.step_ops[0].kernel is ms._markov_step_tiled_2d
+    # Poison scratch maxima/arguments to catch any OOB read on inactive rows (BLOCKS < PAD).
+    for scratch_buf in got.scratch.values():
+        if scratch_buf.is_floating_point():
+            scratch_buf.fill_(float("nan"))
+        else:
+            scratch_buf.fill_(-1)
+    got()
 
     # Reuse one batch=8 reference op across all slices so comparison stays fast while checking every row.
     s_base = torch.empty((8, depth, vocab), device="cuda", dtype=ref.base.dtype)
@@ -478,3 +487,33 @@ def test_markov_step_tiled_2d_padded_base_stride(batch, fp8):
     assert torch.equal(pad_tok, contig_tok)
     assert torch.equal(pad_val, contig_val)
     assert torch.equal(pad_prob.view(torch.int32), contig_prob.view(torch.int32))
+
+
+@torch.no_grad()
+def test_markov_step_tiled_2d_cuda_graph_replay_with_shrinking_live_rows():
+    """CUDA-graph replay must stay zero-alloc and OOB-safe when live_rows drops below row_base."""
+    batch, vocab, depth, rank = 64, 1091, 4, 256
+    ref = fixture(batch=batch, depth=depth, vocab=vocab, rank=rank, random=True, fp8=False)
+    ref.live_rows.fill_(47)
+    got = PreparedMarkovProposals(
+        ref.base, ref.embedding, ref.head, ref.pending, ref.tokens, ref.probabilities, ref.valid,
+        ref.state, ref.slots, ref.generations, ref.live_rows, ref.seeds, ref.offsets,
+    )
+    got.prepare()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got()
+    for live_count in (47, 19, 0, 32):
+        ref.live_rows.fill_(live_count)
+        for scratch_buf in got.scratch.values():
+            if scratch_buf.is_floating_point():
+                scratch_buf.fill_(float("nan"))
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+        assert not ref.valid[live_count:].any()
+        assert (ref.tokens[live_count:] == 0).all()
+    graph.reset()

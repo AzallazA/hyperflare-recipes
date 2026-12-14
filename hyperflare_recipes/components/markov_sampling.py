@@ -107,8 +107,11 @@ def _token_noise(Seed, Offset, token):
 def _previous(Maximum, Arg, row, BLOCKS: tl.constexpr, PAD: tl.constexpr):
     index = tl.arange(0, PAD)
     maximum = tl.load(Maximum + row * BLOCKS + index, index < BLOCKS, other=-float("inf"))
+    # Inactive rows can leave NaN in scratch["maxima"] when _markov_step_tiled_2d skips
+    # row >= live_rows; sanitize NaN before argmax and guard the Arg load on BLOCKS < PAD.
+    maximum = tl.where(maximum == maximum, maximum, -float("inf"))
     selected = tl.argmax(maximum, 0, tie_break_left=True)
-    return tl.load(Arg + row * BLOCKS + selected)
+    return tl.load(Arg + row * BLOCKS + selected, mask=selected < BLOCKS, other=0)
 
 
 @triton.jit
@@ -903,8 +906,9 @@ def _markov_step_tiled_2d(
 
     Invariant: rows at ``row >= live_rows`` are skipped and their scratch slots
     (``lse_max``, ``lse_sum``, ``bad``, ``maximum``, ``arg``) are left untouched;
-    downstream ``_reduce_lse_kernel`` (via ``_row_live``) and ``_normalize_fast``
-    (via its early exit on ``not valid``) never read scratch for inactive rows.
+    downstream ``_previous`` sanitizes ``NaN`` maxima and masks ``Arg`` loads by
+    ``selected < BLOCKS``, ``_resolve_previous`` / ``_reduce_lse_kernel`` gate
+    outputs on ``_row_live``, and ``_normalize_fast`` exits early on ``not valid``.
     """
     row_base = tl.program_id(0) * ROW_TILE
     block = tl.program_id(1)
