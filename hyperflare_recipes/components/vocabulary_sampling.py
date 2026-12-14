@@ -512,7 +512,8 @@ def _score_tiles(
         mass2 = tl.sum(exp_val * exp_val, 0)
     choice = value
     if SAMPLE:
-        choice += _token_noise(tl.load(Seeds + request_row), tl.load(Offsets + request_row) + 4 * STEP, global_id)
+        if temperature > 0:
+            choice += _token_noise(tl.load(Seeds + request_row), tl.load(Offsets + request_row) + 4 * STEP, global_id)
     winner = tl.argmax(choice, 0, tie_break_left=True)
     # Scores are consumed before this same region becomes retained probabilities.
     tl.store(Probabilities + phys * LOCAL + local_id, value, local_id < LOCAL)
@@ -816,13 +817,18 @@ def _score_tiles_markov_batched(
     if HAS_CONFIDENCE:
         mass2 = tl.sum(exp_val * exp_val, axis=0)
     if SAMPLE:
-        seeds = tl.load(Seeds + r_idx, row_active, other=0)
-        offsets = tl.load(Offsets + r_idx, row_active, other=0) + 4 * STEP
-        choice = value + _token_noise(
-            tl.broadcast_to(seeds[None, :], (BLOCK, 16)),
-            tl.broadcast_to(offsets[None, :], (BLOCK, 16)),
-            tl.broadcast_to(global_id[:, None], (BLOCK, 16)),
-        )
+        stochastic = row_active & (temperature > 0)
+        if tl.sum(stochastic.to(tl.int32), 0) != 0:
+            seeds = tl.load(Seeds + r_idx, row_active, other=0)
+            offsets = tl.load(Offsets + r_idx, row_active, other=0) + 4 * STEP
+            noise = _token_noise(
+                tl.broadcast_to(seeds[None, :], (BLOCK, 16)),
+                tl.broadcast_to(offsets[None, :], (BLOCK, 16)),
+                tl.broadcast_to(global_id[:, None], (BLOCK, 16)),
+            )
+            choice = tl.where(stochastic[None, :], value + noise, value)
+        else:
+            choice = value
     else:
         choice = value
     choice_max, winner = tl.max(choice, axis=0, return_indices=True, return_indices_tie_break_left=True)
@@ -1156,13 +1162,18 @@ def _score_tiles_markov_batched_t(
     if HAS_CONFIDENCE:
         mass2 = tl.sum(exp_val * exp_val, axis=1)
     if SAMPLE:
-        seeds = tl.load(Seeds + r_idx, row_active, other=0)
-        offsets = tl.load(Offsets + r_idx, row_active, other=0) + 4 * STEP
-        choice = value + _token_noise(
-            tl.broadcast_to(seeds[:, None], (16, BLOCK)),
-            tl.broadcast_to(offsets[:, None], (16, BLOCK)),
-            tl.broadcast_to(global_id[None, :], (16, BLOCK)),
-        )
+        stochastic = row_active & (temperature > 0)
+        if tl.sum(stochastic.to(tl.int32), 0) != 0:
+            seeds = tl.load(Seeds + r_idx, row_active, other=0)
+            offsets = tl.load(Offsets + r_idx, row_active, other=0) + 4 * STEP
+            noise = _token_noise(
+                tl.broadcast_to(seeds[:, None], (16, BLOCK)),
+                tl.broadcast_to(offsets[:, None], (16, BLOCK)),
+                tl.broadcast_to(global_id[None, :], (16, BLOCK)),
+            )
+            choice = tl.where(stochastic[:, None], value + noise, value)
+        else:
+            choice = value
     else:
         choice = value
     choice_max, winner = tl.max(choice, axis=1, return_indices=True, return_indices_tie_break_left=True)
@@ -1298,6 +1309,7 @@ def _extract_and_stage_markov(
     VocabularyOffset,
     NormStats,
     Confidence=None,
+    Params=None,
     VOCAB: tl.constexpr = 1,
     WIDTH: tl.constexpr = 1,
     STEP: tl.constexpr = 0,
@@ -1314,6 +1326,7 @@ def _extract_and_stage_markov(
     LOCAL: tl.constexpr = 1,
     WRITE_NORM_STATS: tl.constexpr = False,
     HAS_CONFIDENCE: tl.constexpr = False,
+    PARAMETERS: tl.constexpr = 6,
 ):
     """Extract the sampled draft token for ``STEP`` directly from the gathered summary, optionally
     copy its Markov embedding row into ``StagedNext`` and/or record compact per-step normalization
@@ -1363,7 +1376,12 @@ def _extract_and_stage_markov(
         my_max = tl.sum(tl.where(rank == my_rank, maxima, 0.0), 0)
         my_mass = tl.sum(tl.where(rank == my_rank, masses, 0.0), 0)
         my_scaled = tl.where(my_mass > 0.0, my_mass * tl.exp(my_max - origin), 0.0)
-        norm_mass = tl.where(valid, my_scaled / total, tl.where(my_offset == 0, 1.0, 0.0))
+        local_mass = my_scaled / total
+        slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+        temp = tl.load(Params + slot * PARAMETERS)
+        in_shard = (token >= my_offset) & (token < my_offset + LOCAL) & (token < VOCAB)
+        local_mass = tl.where(temp > 0, local_mass, in_shard.to(tl.float32))
+        norm_mass = tl.where(valid, local_mass, tl.where(my_offset == 0, 1.0, 0.0))
         norm_mass = tl.where(active_step, norm_mass, 0.0)
         ns_base = (row * WIDTH + STEP) * 4
         tl.store(NormStats + ns_base, maximum)
@@ -1594,9 +1612,8 @@ def _finish_distribution(
     destination = Probabilities + prob_row * LOCAL + col
     score = tl.load(destination, col < LOCAL, other=-float("inf"))
     probability = tl.exp(score - maximum) / total
-    if not SAMPLE:
-        slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
-        probability = tl.where(tl.load(Params + slot * PARAMETERS) > 0, probability, (token_id == token).to(tl.float32))
+    slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+    probability = tl.where(tl.load(Params + slot * PARAMETERS) > 0, probability, (token_id == token).to(tl.float32))
     final_prob = tl.where(valid, probability, (token_id == 0).to(tl.float32))
     tl.store(destination, final_prob, col < LOCAL)
     if HAS_MASSES:
@@ -1642,6 +1659,7 @@ def _finish_distribution_batched(
     LiveRows,
     Generation,
     Status,
+    Params,
     StepGates,
     step_offset,
     LOCAL: tl.constexpr,
@@ -1656,6 +1674,7 @@ def _finish_distribution_batched(
     HAS_MASSES: tl.constexpr = False,
     HAS_LIMITS: tl.constexpr = False,
     HAS_CONFIDENCE: tl.constexpr = False,
+    PARAMETERS: tl.constexpr = 6,
     HAS_GATE: tl.constexpr = False,
 ):
     """Normalize sampled Markov steps in one launch from step-major ``Gathered[step, row]``."""
@@ -1702,6 +1721,8 @@ def _finish_distribution_batched(
     destination = Probabilities + (row * WIDTH + position) * LOCAL + col
     score = tl.load(destination, col < LOCAL, other=-float("inf"))
     probability = tl.exp(score - maximum) / total
+    slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+    probability = tl.where(tl.load(Params + slot * PARAMETERS) > 0, probability, (token_id == token).to(tl.float32))
     final_prob = tl.where(valid, probability, (token_id == 0).to(tl.float32))
     tl.store(destination, final_prob, col < LOCAL)
     if HAS_MASSES:
@@ -1827,11 +1848,10 @@ def _finalize_distribution_stats(
     my_mass = tl.sum(tl.where(rank == my_rank, masses, 0.0), 0)
     my_scaled = tl.where(my_mass > 0.0, my_mass * tl.exp(my_max - origin), 0.0)
     local_mass = my_scaled / total
-    if not SAMPLE:
-        slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
-        temp = tl.load(Params + slot * PARAMETERS)
-        in_shard = (token >= my_offset) & (token < my_offset + LOCAL) & (token < VOCAB)
-        local_mass = tl.where(temp > 0, local_mass, in_shard.to(tl.float32))
+    slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+    temp = tl.load(Params + slot * PARAMETERS)
+    in_shard = (token >= my_offset) & (token < my_offset + LOCAL) & (token < VOCAB)
+    local_mass = tl.where(temp > 0, local_mass, in_shard.to(tl.float32))
     local_mass = tl.where(valid, local_mass, (my_offset == 0).to(tl.float32))
     tl.store(NormStats + ns_base, maximum)
     tl.store(NormStats + ns_base + 1, total)
@@ -1988,9 +2008,11 @@ def _selected_records_deferred(
                         qmass = tl.load(q_ns + 2)
                         q_max = tl.load(q_ns)
                         q_total = tl.load(q_ns + 1)
+                        q_winner = tl.load(q_ns + 3).to(tl.int64)
                         q_valid = tl.load(DraftValid + row * (WIDTH - 1) + step)
                         q_score = tl.load(Q + (row * (WIDTH - 1) + step) * LOCAL + local_token, present, other=-float("inf"))
                         q_prob = tl.exp(q_score - q_max) / q_total
+                        q_prob = tl.where(temp > 0, q_prob, (draft_token == q_winner).to(tl.float32))
                         q = tl.where(present, tl.where(q_valid, q_prob, (draft_token == 0).to(tl.float32)), 0.0)
                     tl.store(Summary + row * WORDS + 3 * (WORDS // 4) + step, qmass)
                     p_row = tl.load(SampleIndices + row * WIDTH + step) if HAS_INDICES else (row * WIDTH + step)
@@ -2126,8 +2148,10 @@ def _correction_tiles_deferred(
         q_ns = DraftNormStats + (row * (WIDTH - 1) + position) * 4
         q_max = tl.load(q_ns, q_pos, other=0.0)
         q_total = tl.load(q_ns + 1, q_pos, other=1.0)
+        q_winner = tl.load(q_ns + 3, q_pos, other=0.0).to(tl.int64)
         q_valid = tl.load(DraftValid + row * (WIDTH - 1) + position, q_pos, other=False)
         q_prob = tl.exp(q_score - q_max[:, None]) / q_total[:, None]
+        q_prob = tl.where(temp > 0, q_prob, (token[None, :].to(tl.int64) == q_winner[:, None]).to(tl.float32))
         q = tl.where(q_mask, tl.where(q_valid[:, None], q_prob, (token[None, :] == 0).to(tl.float32)), 0.0)
     correction = tl.where(position[:, None] < limit - 1, tl.maximum(prefix[:, None] * p - q, 0.0), p)
     seed = tl.load(Seeds + slot).to(tl.int64) ^ _TARGET_DOMAIN
@@ -2883,6 +2907,7 @@ class PreparedVocabularySoftmax:
                             self.vocabulary_offset if self.deferred_normalize else None,
                             self.norm_stats if self.deferred_normalize else None,
                             self.confidence if write_conf else None,
+                            state.parameters if self.deferred_normalize else None,
                         ),
                         (b, 1, 1),
                         VOCAB=state.vocab_size,
@@ -2901,6 +2926,7 @@ class PreparedVocabularySoftmax:
                         LOCAL=local,
                         WRITE_NORM_STATS=self.deferred_normalize,
                         HAS_CONFIDENCE=write_conf,
+                        PARAMETERS=state.parameters.shape[1],
                         num_warps=1,
                     )
                 else:
@@ -3012,6 +3038,7 @@ class PreparedVocabularySoftmax:
                     self.live_rows,
                     state.generation,
                     state.status,
+                    state.parameters,
                     s["step_gates"] if self.step_gated else None,
                     0,
                 ),
@@ -3028,6 +3055,7 @@ class PreparedVocabularySoftmax:
                 HAS_MASSES=self.has_masses,
                 HAS_LIMITS=self.has_token_limits,
                 HAS_CONFIDENCE=self.has_confidence,
+                PARAMETERS=state.parameters.shape[1],
                 HAS_GATE=self.step_gated,
                 num_warps=4,
                 enable_fp_fusion=False,

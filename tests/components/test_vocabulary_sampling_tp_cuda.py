@@ -162,7 +162,12 @@ def _rank(rank, rendezvous, fp8, use_worker=True):
                 previous = pending
                 for step in range(d):
                     score = full_base[:, step].double() + embedding[previous].double() @ head.double().T
-                    expected_q = score.softmax(-1)
+                    if temp <= 0.:
+                        expected_q = torch.zeros_like(score)
+                        expected_q.scatter_(-1, score.argmax(-1, keepdim=True), 1.0)
+                        assert int(tokens[0, step].item()) == int(score[0].argmax(-1).item())
+                    else:
+                        expected_q = score.softmax(-1)
                     torch.testing.assert_close(q[0, step, :covered].double(), expected_q[0, start:start + covered],
                                                rtol=3e-5, atol=1e-8)
                     previous = tokens[:, step]
