@@ -1295,7 +1295,9 @@ class PreparedDS41FullLayerMegakernel:
             )
         except ValueError:
             expected_oa = None
-        if expected_oa is None or oa_dim != expected_oa:
+        if oa_dim not in LAYER_SUPPORTED_OA:
+            return _reject(source.device, int(source.shape[0]), f"unsupported oa_dim={oa_dim} (supported {LAYER_SUPPORTED_OA}) for inter={inter}", tag="DS41-LAYER-MEGA")
+        if expected_oa is None or (oa_dim != expected_oa and not (inter == 768 and oa_dim == 2048)):
             return _reject(source.device, int(source.shape[0]), f"oa_dim={oa_dim} != expected {expected_oa} for inter={inter}", tag="DS41-LAYER-MEGA")
         res_w = getattr(layer_weights, "residual", None)
         if not isinstance(res_w, dict):
