@@ -2737,7 +2737,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 policy is not None
                 and policy.memory.rotate_attention_groups
                 and shard.world_size > 1
-                and not hasattr(forward, "compilation_stages")
                 and getattr(forward, "compilation_variant", "shared") == "shared"
                 and kind != "vision"
             ):

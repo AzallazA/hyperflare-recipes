@@ -818,3 +818,296 @@ def test_staged_row_shard_prefill_cross_rank_aot_catalog_invariant(rs_max_tokens
         assert any("_r0" in st.variant for st in rank_stages[0])
         assert any("_r1" in st.variant for st in rank_stages[1])
         assert any("_r2" in st.variant for st in rank_stages[2])
+
+
+def _apply_rotated_head_dependent_attrs(
+    decoder,
+    *,
+    rank: int,
+    world: int = 3,
+    layer_offset: int = 0,
+    start_idx: int = 0,
+) -> None:
+    """Populate realistic rank-divergent head-dependent attrs (oa=2048/3072, MLA flags, scratch) on rotated layers."""
+    for i in range(start_idx, len(decoder.layers)):
+        layer = decoder.layers[i]
+        g0, g1 = rotated_attention_group_range(8, rank, world, layer_offset + i)
+        local_g = g1 - g0
+        heads = local_g * 8
+        tokens = int(getattr(layer, "tokens", 16))
+        attn = layer.attention
+        attn.query_shape = (tokens, heads, 512)
+        # Deliberately flip every head-dependent MLA/WO flag between 24h and 16h!
+        is_full = heads == 24
+        attn.mla_fused_q_rope = is_full
+        attn.mla_fuses_mxfp8_wo = not is_full
+        attn.supports_split_wo_wait = (lambda _v=not is_full: _v)
+        attn.output_projection = SimpleNamespace(scratch=None if is_full else torch.empty(1))
+        mega = getattr(layer, "cute_megakernel", None)
+        if mega is not None and getattr(layer, "cute_megakernel_full_layer", False):
+            mega.oa = heads * 128  # 3072 on 3-group ranks, 2048 on 2-group rank!
+
+
+def _collect_aot_local_catalog(
+    named_forwards: list[tuple[str, object]],
+    *,
+    rank: int,
+    bucket_head_sigs: dict[tuple[object, str], set[tuple]],
+) -> dict[object, str]:
+    """Replicate ignition/preparation/aot.py:_prepare_ranks local_catalog construction & collision checks."""
+    from hyperflare_recipes.recipes.deepseek41.staged import _layer_rotated_head_sig
+
+    local_catalog: dict[object, str] = {}
+    for name, fwd in named_forwards:
+        stages = fwd.compiled_stages() if hasattr(fwd, "compiled_stages") else None
+        if stages is None:
+            variant = str(getattr(fwd, "compilation_variant", "shared"))
+            prev = local_catalog.get(name)
+            if prev is not None:
+                assert prev == variant, f"rank {rank}: unstaged collision on {name!r}: {prev!r} vs {variant!r}"
+            local_catalog[name] = variant
+            continue
+        for st in stages:
+            item_key = st.item_key
+            prev = local_catalog.get(item_key)
+            if prev is not None:
+                assert prev == st.variant, (
+                    f"rank {rank}: intra-rank AOT catalog collision on item_key={item_key!r}: "
+                    f"{prev!r} vs {st.variant!r} (from forward {name!r})"
+                )
+            local_catalog[item_key] = st.variant
+            fwd_layer = getattr(st.forward, "layer", None)
+            if fwd_layer is not None and getattr(fwd_layer, "attention", None) is not None:
+                h = _layer_attn_heads(fwd_layer)
+                if h in (16, 24):
+                    bucket_head_sigs.setdefault((item_key, st.variant), set()).add(
+                        _layer_rotated_head_sig(fwd_layer)
+                    )
+    return local_catalog
+
+
+@pytest.mark.parametrize("rs_max_tokens", [6144, 512])
+def test_full_catalog_cross_rank_aot_keys_with_oa2048_and_mla_flags(rs_max_tokens):
+    """Regression test for aot.py:2078 ('ranks prepared different forward catalogs') across ALL staged families.
+
+    With rotated (3, 3, 2) attention groups, 24-head and 16-head layers have different:
+      - full-layer megakernel ``oa`` (3072 vs 2048)
+      - ``mla_fused_q_rope`` (True vs False)
+      - ``mla_fuses_mxfp8_wo`` (False vs True)
+      - ``supports_split_wo_wait()`` & ``output_projection.scratch``
+    Every rank MUST still emit the EXACT same ``local_catalog.keys()`` (``CompiledStage.item_key`` set)
+    with zero intra-rank variant collisions and zero mixed head-sig buckets!
+    """
+    from dataclasses import replace
+
+    from hyperflare_recipes.recipes.deepseek41.staged import (
+        StagedPackedSpeculativeForward,
+        StagedParallelDraftForward,
+    )
+    from tests.recipes.test_deepseek41_staged import (
+        _FakeBatch,
+        _FakeCuteMegakernel,
+        _FakePackedProposalSource,
+        _FakePackedRound,
+        _FakePackedTarget,
+        _FakePreparedGeneration,
+        _build_ds41_40layer_standard_decoder,
+        _build_ds41_row_shard_decoder,
+        _make_fake_spec_owner,
+    )
+
+    base_pol = DeepSeek41TP3Policy.resolve(world_size=3)
+    pol_tp3 = replace(
+        base_pol,
+        prefill=replace(base_pol.prefill, staged_row_shard_max_tokens=rs_max_tokens),
+    )
+
+    catalogs: dict[int, dict[object, str]] = {}
+    bucket_head_sigs: dict[tuple[object, str], set[tuple]] = {}
+
+    for rank in range(3):
+        named_forwards: list[tuple[str, object]] = []
+
+        # 1. Plain decode16 with full-layer CuTe megakernel (oa=3072 vs oa=2048!)
+        dec_decode = _build_ds41_40layer_standard_decoder(
+            mode="decode",
+            tokens=16,
+            rows=16,
+            use_cute_megakernel=True,
+            cute_full_layer=True,
+            hidden=128,
+            policy=pol_tp3,
+        )
+        dec_decode.weights.shard = TensorParallelShard(rank, 3)
+        _apply_rotated_head_dependent_attrs(dec_decode, rank=rank)
+        gen_decode = _FakePreparedGeneration(dec_decode, _FakeBatch(tokens=16, rows=16))
+        named_forwards.append(
+            ("decode16", StagedNonDmaGenerationForward(gen_decode, name="decode16", policy=pol_tp3))
+        )
+
+        # 2. Unpacked prefill128
+        dec_pf128 = _build_ds41_40layer_standard_decoder(
+            mode="prefill",
+            tokens=128,
+            rows=1,
+            hidden=128,
+            policy=pol_tp3,
+        )
+        dec_pf128.weights.shard = TensorParallelShard(rank, 3)
+        _apply_rotated_head_dependent_attrs(dec_pf128, rank=rank)
+        gen_pf128 = _FakePreparedGeneration(dec_pf128, _FakeBatch(tokens=128, rows=1))
+        named_forwards.append(
+            ("prefill128", StagedNonDmaGenerationForward(gen_pf128, name="prefill128", policy=pol_tp3))
+        )
+
+        # 3. Packed non-DMA prefill256 + shared suffix128
+        dec_pf256 = _build_ds41_40layer_standard_decoder(
+            mode="prefill",
+            tokens=256,
+            rows=1,
+            packing_window=128,
+            hidden=128,
+            policy=pol_tp3,
+        )
+        dec_pf256.weights.shard = TensorParallelShard(rank, 3)
+        _apply_rotated_head_dependent_attrs(dec_pf256, rank=rank)
+        gen_pf256 = _FakePreparedGeneration(dec_pf256, _FakeBatch(tokens=256, rows=1))
+        named_forwards.append(
+            ("prefill256", StagedNonDmaGenerationForward(gen_pf256, name="prefill256", policy=pol_tp3))
+        )
+
+        # 4. Parallel draft speculative1x1 with full-layer megakernel (oa=3072 vs oa=2048!)
+        owner = _make_fake_spec_owner(max_batch=16, hidden=64)
+        target_1x1 = _FakePackedTarget(
+            owner, 1, 2, 2, use_cute_megakernel=True, cute_full_layer=True, generate_proposals=True
+        )
+        target_1x1.decoder.weights.shard = TensorParallelShard(rank, 3)
+        _apply_rotated_head_dependent_attrs(target_1x1.decoder, rank=rank)
+        named_forwards.append(
+            (
+                "speculative1x1",
+                StagedParallelDraftForward(target_1x1, name="speculative1x1", policy=pol_tp3),
+            )
+        )
+
+        # 5. Packed speculative4x6 with 3-layer rotated draft (global layers 40..42) + 40-layer full-layer target
+        prop_src = _FakePackedProposalSource(owner, 4, 6, draft_uses_cute=True)
+        draft_layers = []
+        for d_idx in range(3):
+            dg0, dg1 = rotated_attention_group_range(8, rank, 3, 40 + d_idx)
+            d_heads = (dg1 - dg0) * 8
+            d_mega = _FakeCuteMegakernel(9100 + d_idx, tokens=4, full_layer=True)
+            d_mega.oa = d_heads * 128
+            draft_layers.append(
+                SimpleNamespace(
+                    cute_megakernel=d_mega,
+                    attention=SimpleNamespace(query_shape=(4, d_heads, 512)),
+                )
+            )
+        prop_src.draft = SimpleNamespace(layers=tuple(draft_layers))
+        target_4x6 = _FakePackedTarget(
+            owner, 4, 6, 16, use_cute_megakernel=True, cute_full_layer=True, generate_proposals=False
+        )
+        target_4x6.decoder.weights.shard = TensorParallelShard(rank, 3)
+        _apply_rotated_head_dependent_attrs(target_4x6.decoder, rank=rank)
+        packed_round = _FakePackedRound(prop_src, target_4x6)
+        named_forwards.append(
+            (
+                "packed-speculative4x6-drafts5-tokens16",
+                StagedPackedSpeculativeForward(
+                    packed_round, name="packed-speculative4x6-drafts5-tokens16", policy=pol_tp3
+                ),
+            )
+        )
+
+        # 6. Row-sharded DMA prefill768 (encoder-only) & terminal_prefill768 (+ shared suffix128)
+        for fwd_name, enc_only in (("prefill768", True), ("terminal_prefill768", False)):
+            dec_rs = _build_ds41_row_shard_decoder(
+                tokens=768,
+                encoder_only=enc_only,
+                with_suffix128=(not enc_only),
+                hidden=128,
+                policy=pol_tp3,
+            )
+            dec_rs.weights.shard = TensorParallelShard(rank, 3)
+            dec_rs.weight_gather.rank = rank
+            dec_rs.weight_gather.has_rotated_groups = True
+            dec_rs.weight_gather.layer_rank_groups = lambda idx: rotated_attention_rank_groups(8, 3, idx)
+            dec_rs.weight_gather.layer_local_groups = (
+                lambda idx, r=rank: rotated_attention_rank_groups(8, 3, idx)[r]
+            )
+            for i, slot in enumerate(dec_rs.weight_gather._layer_slots):
+                slot.rank_groups = rotated_attention_rank_groups(8, 3, i)
+            if not enc_only:
+                _apply_rotated_head_dependent_attrs(dec_rs, rank=rank, start_idx=20)
+            gen_rs = _FakePreparedGeneration(dec_rs, _FakeBatch(tokens=768, rows=1))
+            named_forwards.append(
+                (fwd_name, StagedRowShardPrefillForward(gen_rs, name=fwd_name, policy=pol_tp3))
+            )
+
+        catalogs[rank] = _collect_aot_local_catalog(
+            named_forwards, rank=rank, bucket_head_sigs=bucket_head_sigs
+        )
+
+    # Exact ignition/preparation/aot.py:2077 check: chosen.keys() == selections[0].keys() for all ranks!
+    for rank in (1, 2):
+        only_r0 = sorted(repr(k) for k in (catalogs[0].keys() - catalogs[rank].keys()))
+        only_rr = sorted(repr(k) for k in (catalogs[rank].keys() - catalogs[0].keys()))
+        assert catalogs[rank].keys() == catalogs[0].keys(), (
+            f"rank {rank} catalog key mismatch vs rank 0!\n"
+            f"  only in rank 0 ({len(only_r0)}): {only_r0[:5]}\n"
+            f"  only in rank {rank} ({len(only_rr)}): {only_rr[:5]}"
+        )
+
+    # Every (item_key, variant) bucket across all 3 ranks must contain ONE unique _layer_rotated_head_sig!
+    assert bucket_head_sigs, "expected rotated layer buckets to be recorded"
+    for (ikey, var), sigs in bucket_head_sigs.items():
+        assert len(sigs) == 1, (
+            f"bucket ({ikey!r}, {var!r}) mixed distinct rotated head signatures: {sigs}"
+        )
+
+
+def test_non_rotated_sigs_preserve_oa_and_mla_flags():
+    """With exclude_head_dependent=False (non-rotated TP4/TP3), oa and MLA flags remain in structural sigs."""
+    from hyperflare_recipes.recipes.deepseek41.staged import (
+        _attention_sig,
+        _cute_megakernel_sig,
+    )
+
+    mega_2048 = SimpleNamespace(
+        cute_megakernel=SimpleNamespace(oa=2048),
+        cute_megakernel_full_layer=True,
+    )
+    mega_3072 = SimpleNamespace(
+        cute_megakernel=SimpleNamespace(oa=3072),
+        cute_megakernel_full_layer=True,
+    )
+    assert _cute_megakernel_sig(mega_2048, exclude_head_dependent=False) != _cute_megakernel_sig(
+        mega_3072, exclude_head_dependent=False
+    )
+    assert _cute_megakernel_sig(mega_2048, exclude_head_dependent=True) == _cute_megakernel_sig(
+        mega_3072, exclude_head_dependent=True
+    )
+
+    attn_a = SimpleNamespace(
+        mla_fused_q_rope=True,
+        mla_fuses_mxfp8_wo=False,
+        split_swa_h24=False,
+        concurrent_query=None,
+        supports_split_wo_wait=lambda: False,
+        output_projection=SimpleNamespace(scratch=None),
+    )
+    attn_b = SimpleNamespace(
+        mla_fused_q_rope=False,
+        mla_fuses_mxfp8_wo=True,
+        split_swa_h24=True,
+        concurrent_query=object(),
+        supports_split_wo_wait=lambda: True,
+        output_projection=SimpleNamespace(scratch=object()),
+    )
+    assert _attention_sig(attn_a, exclude_head_dependent=False) != _attention_sig(
+        attn_b, exclude_head_dependent=False
+    )
+    assert _attention_sig(attn_a, exclude_head_dependent=True) == _attention_sig(
+        attn_b, exclude_head_dependent=True
+    )
