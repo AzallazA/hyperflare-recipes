@@ -2733,6 +2733,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 forward = _wrap_staged(
                     forward, kind=kind, name=name, encoder_only=encoder_only, policy=policy,
                 )
+            if (
+                policy is not None
+                and policy.memory.rotate_attention_groups
+                and shard.world_size > 1
+                and not hasattr(forward, "compilation_stages")
+                and getattr(forward, "compilation_variant", "shared") == "shared"
+                and kind != "vision"
+            ):
+                forward.compilation_variant = f"rank{shard.rank}"
             forwards[name] = forward
             signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled,
                                               packed_token_capacity=packed_tokens, draft_tokens=draft_tokens,

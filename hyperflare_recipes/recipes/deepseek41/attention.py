@@ -2528,6 +2528,31 @@ def _should_use_request_page_table(
     )
 
 
+def layer_attention_heads(
+    weights: Mapping | None,
+    *,
+    default_heads: int = 0,
+    head_dim: int = 512,
+    heads_per_group: int = 8,
+) -> int:
+    """Infer a layer's local attention head count from its sharded weights (e.g. 24 or 16 on TP=3)."""
+    if isinstance(weights, Mapping):
+        sink = weights.get("sink")
+        if isinstance(sink, torch.Tensor) and sink.ndim == 1 and int(sink.shape[0]) > 0:
+            return int(sink.shape[0])
+        out = weights.get("output")
+        out_groups = getattr(out, "groups", None)
+        if type(out_groups) is int and out_groups > 0:
+            return out_groups * int(heads_per_group)
+        qb = weights.get("q_b")
+        if isinstance(qb, torch.Tensor) and qb.ndim == 2 and int(qb.shape[0]) > 0 and int(qb.shape[0]) % head_dim == 0:
+            return int(qb.shape[0]) // int(head_dim)
+        qb_out = getattr(qb, "out_features", None)
+        if type(qb_out) is int and qb_out > 0 and qb_out % head_dim == 0:
+            return qb_out // int(head_dim)
+    return int(default_heads)
+
+
 def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device):
     """Return True when SM120/SM121 prefill can fuse inv-RoPE MXFP8 WO into the MLA epilogue."""
     return (
@@ -2781,8 +2806,22 @@ class PreparedAttention:
             q_b_weight = weights["q_b"]
             output_weight = weights["output"]
             sink_weight = weights["sink"]
-            query_buf = scratch.query[:prefix_tokens]
-            attended_buf = scratch.attended[:mla_tokens]
+            scratch_heads = int(scratch.query.shape[1])
+            if num_q_heads > scratch_heads:
+                raise ValueError(
+                    f"layer attention heads ({num_q_heads}) exceed AttentionScratch capacity ({scratch_heads})"
+                )
+            if 0 < num_q_heads < scratch_heads:
+                q_head_dim = int(scratch.query.shape[2])
+                query_buf = scratch.query.reshape(-1)[: prefix_tokens * num_q_heads * q_head_dim].view(
+                    prefix_tokens, num_q_heads, q_head_dim
+                )
+                attended_buf = scratch.attended.reshape(-1)[: mla_tokens * num_q_heads * q_head_dim].view(
+                    mla_tokens, num_q_heads, q_head_dim
+                )
+            else:
+                query_buf = scratch.query[:prefix_tokens]
+                attended_buf = scratch.attended[:mla_tokens]
         mla_mode = "decode" if mode in ("decode", "verify", "draft") else "extend"
         has_valid_output_weight = not (
             self.external_tail

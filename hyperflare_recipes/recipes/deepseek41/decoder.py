@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
 import inspect
@@ -163,6 +164,7 @@ from .attention import (
     _split_kv_pack_r2,
     _split_kv_pack_r2_views3,
     commit_compressor_pending_3l,
+    layer_attention_heads,
     normalize,
     query_dep_tensor,
 )
@@ -176,7 +178,7 @@ from .engram import (
     _engram_order_after,
 )
 from .steering import LayerSteering, steer_attention, steer_shared_expert
-from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits
+from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits, rotated_attention_rank_groups
 from .trellismx import has_trellismx_p8_attachment
 
 _mxfp8_scale_mma = pack_mxfp8_scale_mma
@@ -11813,10 +11815,26 @@ class PreparedDecoder:
                 and isinstance(weights.replicated_attention.get(i), dict)
                 and weights.replicated_attention[i].get("wo_b_full") is not None
             }
+            _o_groups = int(weights.config.text["o_groups"])
+            _enc_groups = tuple(
+                int(getattr(layer.attention.get("output"), "groups", 0) or 0)
+                for layer in weights.layers[:decoder_start]
+            )
+            _use_rotated_wg = bool(
+                _o_groups % world != 0
+                and (mem_pol.rotate_attention_groups or len(set(_enc_groups)) > 1)
+            )
+            _rank_groups_per_layer = (
+                tuple(rotated_attention_rank_groups(_o_groups, world, i) for i in range(decoder_start))
+                if _use_rotated_wg
+                else None
+            )
             self.weight_gather = DS41AttentionWeightGatherer(
                 [layer.attention for layer in weights.layers[:decoder_start]],
                 weights.config.text,
                 world_size=world,
+                rank=getattr(weights.shard, "rank", None),
+                rank_groups_per_layer=_rank_groups_per_layer,
                 runtime=runtime,
                 coordinator=coordinator,
                 session=session,

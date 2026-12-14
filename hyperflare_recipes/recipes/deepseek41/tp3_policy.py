@@ -203,6 +203,71 @@ def compute_row_shard_splits(
     return splits, tuple(offsets)
 
 
+def rotated_attention_rank_groups(
+    o_groups: int,
+    world_size: int,
+    layer_index: int,
+) -> tuple[int, ...]:
+    """Return per-rank contiguous attention group counts summing to ``o_groups`` for ``layer_index``.
+
+    For DeepSeek-V4.1 (``o_groups=8``) at ``world_size=3``:
+      - ``layer_index % 3 == 0`` -> ``(3, 3, 2)`` (R0=[0,3), R1=[3,6), R2=[6,8))
+      - ``layer_index % 3 == 1`` -> ``(3, 2, 3)`` (R0=[0,3), R1=[3,5), R2=[5,8))
+      - ``layer_index % 3 == 2`` -> ``(2, 3, 3)`` (R0=[0,2), R1=[2,5), R2=[5,8))
+
+    Every rank owns a contiguous slice in strictly increasing group order across ranks ``0..world-1``,
+    eliminating zero-padded attention weights and balancing group counts across GPUs.
+    """
+    g = int(o_groups)
+    w = int(world_size)
+    if w < 1 or g < w:
+        raise ValueError(f"invalid attention group partition: o_groups={g}, world_size={w}")
+    base, rem = divmod(g, w)
+    counts = (base + 1,) * rem + (base,) * (w - rem)
+    if rem == 0:
+        return counts
+    shift = int(layer_index) % w
+    return counts[shift:] + counts[:shift]
+
+
+def rotated_attention_group_range(
+    o_groups: int,
+    rank: int,
+    world_size: int,
+    layer_index: int,
+) -> tuple[int, int]:
+    """Return ``(first_group, last_group)`` for ``rank`` at ``layer_index``."""
+    r = int(rank)
+    w = int(world_size)
+    if not 0 <= r < w:
+        raise ValueError(f"rank {r} out of range for world_size={w}")
+    counts = rotated_attention_rank_groups(o_groups, w, layer_index)
+    first = sum(counts[:r])
+    return first, first + counts[r]
+
+
+def rotated_attention_group_bytes(
+    *,
+    num_attention_heads: int = 64,
+    head_dim: int = 512,
+    q_lora_rank: int = 1280,
+    o_groups: int = 8,
+    o_lora_rank: int = 1024,
+    hidden_size: int = 5120,
+    include_scale_rows: bool = False,
+) -> int:
+    """Device byte size of one DS4.1 attention group across ``q_b``, ``wo_a``, ``wo_b``, and ``attn_sink``."""
+    heads_per_group = num_attention_heads // o_groups
+    group_width = heads_per_group * head_dim
+    scale_copies = 2 if include_scale_rows else 1
+    # Values (1 byte/elem FP8) + scale_mma (1 byte/32 elems UE8M0; + optional scale_rows).
+    qb_bytes = group_width * q_lora_rank + scale_copies * (group_width * q_lora_rank // 32)
+    woa_bytes = o_lora_rank * group_width + scale_copies * (o_lora_rank * group_width // 32)
+    wob_bytes = hidden_size * o_lora_rank + scale_copies * (hidden_size * o_lora_rank // 32)
+    sink_bytes = heads_per_group * 4
+    return qb_bytes + woa_bytes + wob_bytes + sink_bytes
+
+
 @dataclass(frozen=True)
 class MemoryPlacementPolicy:
     """Typed memory placement, host-offload, VRAM reclaim, and VMM pool policy."""
@@ -235,8 +300,10 @@ class MemoryPlacementPolicy:
     share_vocab_columns: bool = False
     share_engram_residual: bool = False
 
-    # Zero-replication encoder attention weight gather (-2.32 GiB/rank) & sharded Engram wkv (-206 MiB/rank).
+    # Zero-replication encoder attention weight gather (-2.32 GiB/rank), rotated unpadded
+    # (3, 3, 2) attention groups (-~207 MiB/GPU avg on TP=3), & sharded Engram wkv (-206 MiB/rank).
     zero_rep_attention: bool = False
+    rotate_attention_groups: bool = False
     rep_wob: bool = False
     engram_projection_gather: bool = False
     engram_full_projection: bool = True
@@ -541,6 +608,7 @@ class DeepSeek41TP3Policy:
         "embed_host": False,
         "vision_host": False,
         "zero_rep_attention": False,
+        "rotate_attention_groups": False,
         "rep_wob": False,
         "weight_prepack": False,
         "engram_full_projection": True,
@@ -548,6 +616,7 @@ class DeepSeek41TP3Policy:
     }
     _LEGACY_DRAFT_WEIGHT_FIELDS: ClassVar[dict[str, Any]] = {
         "markov_embed_host": False,
+        "rotate_attention_groups": False,
     }
 
     world_size: int
@@ -757,6 +826,7 @@ class DeepSeek41TP3Policy:
                 share_vocab_columns=use_vp,
                 share_engram_residual=True,
                 zero_rep_attention=use_rsa,
+                rotate_attention_groups=not multi_tp,
                 rep_wob=False,
                 engram_projection_gather=True,
                 engram_full_projection=True,
@@ -1258,6 +1328,7 @@ class DeepSeek41TP3Policy:
             "embed_host": self.memory.embed_host,
             "vision_host": self.memory.vision_host,
             "zero_rep_attention": self.memory.zero_rep_attention,
+            "rotate_attention_groups": self.memory.rotate_attention_groups,
             "rep_wob": self.memory.rep_wob,
             "weight_prepack": self.prefill.weight_prepack,
             "engram_full_projection": self.memory.engram_full_projection,
@@ -1268,6 +1339,7 @@ class DeepSeek41TP3Policy:
         """Return TP-invariant draft-weight-layout fields for ``--reuse-weights`` & LCM combine checks."""
         return {
             "markov_embed_host": self.memory.markov_embed_host,
+            "rotate_attention_groups": self.memory.rotate_attention_groups,
         }
 
     def has_non_legacy_target_weight_layout(self, *, steering_sidecar_sha256: str | None = None) -> bool:

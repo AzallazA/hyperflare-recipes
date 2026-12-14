@@ -4,6 +4,7 @@
 
 """Block drafts conditioned on accepted target states, with sequential Markov logits."""
 
+from collections.abc import Mapping
 import dataclasses
 from weakref import WeakKeyDictionary
 
@@ -14,7 +15,7 @@ from hyperflare_recipes.components.host_embedding import HostRowGather
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.tuning import register_finalizer
 
-from .attention import AttentionGeometry, AttentionIndices, Rotary
+from .attention import AttentionGeometry, AttentionIndices, Rotary, layer_attention_heads
 from .decoder import (
     PreparedLayer,
     _collapse_and_normalize,
