@@ -430,8 +430,9 @@ class DeepSeek41Parameters(RecipeParameters):
         offload_enabled = bool(self.tiered_moe_offload.enabled)
         shared_extents = bool(not offload_enabled and self.tiered_moe_offload.uses_shared_extents)
         spec = self.speculation
+        is_exl3 = bool(context is not None and _is_exl3_checkpoint(context.checkpoint))
         is_exl3_parked = bool(
-            (context is None or _is_exl3_checkpoint(context.checkpoint))
+            (context is None or is_exl3)
             and self._resolved_exl3_hot_experts() is not None
             and self._resolved_exl3_hot_experts() < 384
         )
@@ -453,6 +454,7 @@ class DeepSeek41Parameters(RecipeParameters):
             multi_tp=multi_tp,
             trellismx=is_trellismx,
             exl3_parked=is_exl3_parked,
+            is_exl3=is_exl3,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
         )

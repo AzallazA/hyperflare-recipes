@@ -580,20 +580,23 @@ class DeepSeek41TP3Policy:
         multi_tp: bool = False,
         trellismx: bool = False,
         exl3_parked: bool = False,
+        is_exl3: bool = False,
         speculative_graph_budget: int = 64,
         resident_budget_bytes: int | None = None,
         staged_compile: bool = True,
     ) -> "DeepSeek41TP3Policy":
-        """Automatically resolve optimal SM120 / TP=1..4 (MXFP4, TrellisMX & parked EXL3) policies."""
+        """Automatically resolve optimal SM120 / TP=1..4 (MXFP4, TrellisMX & EXL3) policies."""
         world = int(world_size)
         chunk = int(prefill_chunk_size)
-        if exl3_parked and not is_sm103 and not is_roce:
+        if (exl3_parked or is_exl3) and not is_sm103 and not is_roce:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             use_rsa = bool(row_shard_prefill and row_shard_attention)
             use_rs = bool(row_shard_prefill and stream_overlap)
-            tight_exl3 = world == 2 and (
-                resident_budget_bytes is None or resident_budget_bytes <= (100 << 30)
+            tight_exl3 = bool(
+                exl3_parked
+                and world == 2
+                and (resident_budget_bytes is None or resident_budget_bytes <= (100 << 30))
             )
             memory = MemoryPlacementPolicy(
                 embed_host=tight_exl3,
