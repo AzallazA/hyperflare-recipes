@@ -4332,6 +4332,7 @@ class PreparedAttention:
             world = self.dcp_degree
             tiles_per_half = rows // tile
             half_offset = tiles_per_half if half_idx == 1 else 0
+            prev_dep: torch.Tensor | None = None
             for tile_idx, t in enumerate(range(0, rows, tile)):
                 g_parts = [global_selected[off + t : off + t + tile] for off in self._dcp_rank_offsets]
                 tile_gidx = torch.cat(g_parts, dim=0).contiguous()
@@ -4342,24 +4343,28 @@ class PreparedAttention:
                     tile_req = None
                 gather_op = self.dcp_kv_gather_tiles[(self.dcp_gather_slot + half_offset + tile_idx) & 1]
                 gathered_view, _ = gather_op(
-                    tile_gidx, self.dcp_latent_cache, metadata.page_table, request_ids=tile_req,
+                    tile_gidx,
+                    self.dcp_latent_cache,
+                    metadata.page_table,
+                    request_ids=tile_req,
+                    dependencies=() if prev_dep is None else (prev_dep,),
                 )
                 rank_slot_offset = rank_idx.to(torch.int32) * (tile * 512)
                 my_gidx = torch.index_select(tile_gidx.view(world, tile, 512), 0, rank_idx).squeeze(0)
                 my_scratch_idx = torch.where(my_gidx >= 0, self._dcp_local_flat_slots + rank_slot_offset, -1)
-                out[t : t + tile].copy_(
-                    self.attention(
-                        query_block[t : t + tile],
-                        win_idx[t : t + tile],
-                        win_len[t : t + tile],
-                        indexed=gathered_view,
-                        indexed_indices=my_scratch_idx,
-                        indexed_lengths=idx_len[t : t + tile],
-                        page_table=None,
-                        window=window_cache,
-                        **({"q_angles": layer_angles[t : t + tile]} if self.mla_fused_q_rope else {}),
-                    )
+                tile_out = self.attention(
+                    query_block[t : t + tile],
+                    win_idx[t : t + tile],
+                    win_len[t : t + tile],
+                    indexed=gathered_view,
+                    indexed_indices=my_scratch_idx,
+                    indexed_lengths=idx_len[t : t + tile],
+                    page_table=None,
+                    window=window_cache,
+                    **({"q_angles": layer_angles[t : t + tile]} if self.mla_fused_q_rope else {}),
                 )
+                out[t : t + tile].copy_(tile_out)
+                prev_dep = tile_out
             return out
         req_base = (
             (metadata.requests[row_slice] if row_slice is not None else metadata.requests).to(torch.int32).contiguous()
@@ -4369,6 +4374,7 @@ class PreparedAttention:
         tiles_per_half = rows // tile
         is_second_half = half_idx == 1 or (row_slice is not None and row_slice.start not in (None, 0))
         half_offset = tiles_per_half if is_second_half else 0
+        prev_dep = None
         for tile_idx, t in enumerate(range(0, rows, tile)):
             gather_op = self.dcp_kv_gather_tiles[(self.dcp_gather_slot + half_offset + tile_idx) & 1]
             tile_req = None if req_base is None else req_base[t : t + tile].contiguous()
@@ -4377,20 +4383,21 @@ class PreparedAttention:
                 self.dcp_latent_cache,
                 metadata.page_table,
                 request_ids=tile_req,
+                dependencies=() if prev_dep is None else (prev_dep,),
             )
-            out[t : t + tile].copy_(
-                self.attention(
-                    query_block[t : t + tile],
-                    win_idx[t : t + tile],
-                    win_len[t : t + tile],
-                    indexed=tile_kv_view,
-                    indexed_indices=tile_scratch_idx,
-                    indexed_lengths=idx_len[t : t + tile],
-                    page_table=None,
-                    window=window_cache,
-                    **({"q_angles": layer_angles[t : t + tile]} if self.mla_fused_q_rope else {}),
-                )
+            tile_out = self.attention(
+                query_block[t : t + tile],
+                win_idx[t : t + tile],
+                win_len[t : t + tile],
+                indexed=tile_kv_view,
+                indexed_indices=tile_scratch_idx,
+                indexed_lengths=idx_len[t : t + tile],
+                page_table=None,
+                window=window_cache,
+                **({"q_angles": layer_angles[t : t + tile]} if self.mla_fused_q_rope else {}),
             )
+            out[t : t + tile].copy_(tile_out)
+            prev_dep = tile_out
         return out
 
     def run_shard_mla_only(self, query_shard, window_values_full, metadata, selection, *,

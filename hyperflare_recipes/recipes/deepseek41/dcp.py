@@ -325,6 +325,7 @@ class _KVGatherCaptureAdapter:
             # Call 0 inside capture() always issues an entry block_pair_barrier,
             # so slot 0 is guaranteed idle and deterministic across all captured graphs.
             self.runtime._next_slot = 0
+            self.runtime._last_slot = None
             yield self.runtime
 
 
@@ -349,6 +350,7 @@ def _dcp_kv_gather_op(
         local_page_records=op.local_page_records,
         scratch_indices=scratch_indices,
         request_ids=request_ids,
+        slot=op.slot,
     )
     if actual_kv.data_ptr() != gathered_kv.data_ptr():
         raise RuntimeError(

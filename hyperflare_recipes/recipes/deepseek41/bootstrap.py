@@ -3180,6 +3180,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 def _before_run(_name):
                     if dcp_context is not None:
                         dcp_context.kv_gather._next_slot = 0
+                        dcp_context.kv_gather._last_slot = None
                     if tight_tp3_resident:
                         torch.cuda.empty_cache()
                         if (torch.cuda.mem_get_info(device)[0] >> 20) < 768:
