@@ -61,6 +61,7 @@ DCP_GATHER_INDEXED_PAGE_SIZE = 64
 DCP_PREFILL_TILE_ROWS = 256
 DCP_RSA_TILE_ROWS = 128  # 128 * 3 = 384 rows => 108 MiB ping-pong Memory::Peer scratch
 DCP_GATHER_MAX_ROWS = DCP_RSA_TILE_ROWS * 3
+DCP_IQ_GATHER_MAX_SHARD_ROWS = 1024  # 1024 * 1152 * 2 B = 2.25 MiB/shard (~4.5 MiB AG-only DMA slab)
 
 
 def dcp_tile_rows(total_rows: int, max_tile: int) -> int:
@@ -532,15 +533,17 @@ class PreparedDCPTopK:
         if rows == self.tile_rows:
             return self.owner(global_ids, scores, active.contiguous(), dependencies=dependencies)
         parts = []
+        prev_dep: torch.Tensor | None = None
         for start in range(0, rows, self.tile_rows):
             end = min(rows, start + self.tile_rows)
             chunk_n = end - start
+            tile_deps = dependencies if prev_dep is None else (prev_dep,)
             if chunk_n == self.tile_rows:
                 part = self.owner(
                     global_ids[start:end].contiguous(),
                     scores[start:end].contiguous(),
                     active[start:end].contiguous(),
-                    dependencies=dependencies if start == 0 else (),
+                    dependencies=tile_deps,
                 )
             else:
                 pad = self.tile_rows - chunk_n
@@ -551,8 +554,9 @@ class PreparedDCPTopK:
                     torch.cat((global_ids[start:end], pad_ids), dim=0).contiguous(),
                     torch.cat((scores[start:end], pad_sc), dim=0).contiguous(),
                     torch.cat((active[start:end], pad_act), dim=0).contiguous(),
-                    dependencies=dependencies if start == 0 else (),
+                    dependencies=tile_deps,
                 )[:chunk_n]
+            prev_dep = part
             parts.append(part)
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
@@ -565,9 +569,11 @@ class DCPContext:
     kv_gather: PCIeDCPKVGather
     topk_512: object  # PCIeDCPTopKOwnerExchange(topk=512)
     topk_2048: object  # PCIeDCPTopKOwnerExchange(topk=2048)
-    reduction_runtime: object  # PCIe AllReduce for PreparedOwnedRowBroadcast
+    reduction_runtime: object  # Dedicated PCIe AllReduce for PreparedOwnedRowBroadcast
     coordinator: object
     local_flat_slots: torch.Tensor | None = None
+    iq_gather_runtime: object = None  # Dedicated AG-only PCIe DMA runtime for RSA dcp_iq_gather
+    owned_extra_runtimes: tuple[object, ...] = ()
 
     @property
     def degree(self) -> int:
@@ -584,8 +590,11 @@ class DCPContext:
     def capture_adapter(self) -> _KVGatherCaptureAdapter:
         return _KVGatherCaptureAdapter(self.kv_gather)
 
+    def capture_collectives(self) -> tuple[object, ...]:
+        return (self.capture_adapter(), *self.owned_extra_runtimes)
+
     def close_resources(self) -> tuple[object, ...]:
-        return (self.kv_gather, self.topk_512, self.topk_2048)
+        return (self.kv_gather, self.topk_512, self.topk_2048, *self.owned_extra_runtimes)
 
 
 def dcp_topk_merge_reference(
@@ -640,6 +649,7 @@ __all__ = [
     "DCP_GATHER_INDEXED_PAGE_SIZE",
     "DCP_GATHER_MAX_ROWS",
     "DCP_GROUP_BLOCKS",
+    "DCP_IQ_GATHER_MAX_SHARD_ROWS",
     "DCP_PREFILL_TILE_ROWS",
     "DCP_RSA_TILE_ROWS",
     "DCP_TOPK",

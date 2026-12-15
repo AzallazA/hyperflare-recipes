@@ -24,7 +24,11 @@ from hyperflare_recipes.components.attention_output import (
     PreparedGroupedOutputProjection,
     supports_wo_prequantized_out,
 )
-from hyperflare_recipes.components.collectives import ConcurrentGatherShards, PreparedGatherShards
+from hyperflare_recipes.components.collectives import (
+    ConcurrentGatherShards,
+    PreparedChunkedGatherShards,
+    PreparedGatherShards,
+)
 from hyperflare_recipes.components.compressed_mla import (
     PreparedCompressedCacheWriter,
     PreparedCompressedMLA,
@@ -3323,12 +3327,16 @@ class PreparedAttention:
                 iq_pack_out = declaration_tensor(
                     examples, "dcp.rsa_iq_pack_out", (self.half_tokens, 1152), torch.bfloat16, device,
                 )
-                iq_gather_rt = runtime if runtime is not None else self.dcp_context.reduction_runtime
+                iq_gather_rt = (
+                    self.dcp_context.iq_gather_runtime
+                    if self.dcp_context.iq_gather_runtime is not None
+                    else (runtime if runtime is not None else self.dcp_context.reduction_runtime)
+                )
                 iq_gather_coord = coordinator if coordinator is not None else self.dcp_context.coordinator
-                self.dcp_iq_gather = PreparedGatherShards(
+                self.dcp_iq_gather = PreparedChunkedGatherShards(
                     iq_pack_in, iq_pack_out,
                     runtime=iq_gather_rt, session=session, coordinator=iq_gather_coord,
-                    name=f"{name}.dcp_iq_gather",
+                    name=f"{name}.dcp_iq_gather", examples=examples,
                 ).functional(session=session)
             decl_request_ids = (
                 metadata.requests[:selector_rows].clamp(0, num_requests - 1).to(torch.int32).contiguous()

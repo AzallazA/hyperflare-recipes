@@ -100,6 +100,7 @@ from .dcp import (
     DCPShards,
     DCP_BLOCK_TOPK,
     DCP_GATHER_MAX_ROWS,
+    DCP_IQ_GATHER_MAX_SHARD_ROWS,
     DCP_RSA_TILE_ROWS,
     DCP_TOPK,
     NVFP4_LATENT_RECORD_BYTES,
@@ -1077,6 +1078,19 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
     if config.dcp:
         dcp_rows = max(config.decode_tokens, 96)
         total += 2 * world * dcp_rows * (DCP_TOPK + DCP_BLOCK_TOPK) * 8 + (512 << 10)
+        # Dedicated AG-only DMA channel for RSA dcp_iq_gather (avoids colliding with aux on prefill_collective).
+        if (
+            getattr(config, "row_shard_attention", False)
+            and getattr(config, "prefill_chunk_size", 0) >= 768
+            and world > 1
+            and _dma_all_reduce_capable_target()[0] is not None
+        ):
+            max_iq_shard = min(
+                DCP_IQ_GATHER_MAX_SHARD_ROWS,
+                max(1, config.prefill_chunk_size // (2 * world)),
+            )
+            iq_shard_bytes = ((max_iq_shard * 1152 * 2 + 255) // 256) * 256
+            total += (world - 1) * iq_shard_bytes + 272 * 128 + 4096
     if (
         policy is not None
         and policy.prefill.defer_cr_mlp1_mode == "512"
@@ -2562,14 +2576,61 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 torch.arange(DCP_RSA_TILE_ROWS * DCP_TOPK, dtype=torch.int32, device=device)
             )
             record_numeric_tensor(dcp_local_flat_slots)
+            dcp_owned_extra: list[object] = []
+            if coordinator is not None and not coordinator.spans_hosts:
+                # Dedicated AllReduce isolates DCP main-stream broadcasts from engram_side / cr_engram on `collective`.
+                dcp_reduction_runtime = create_all_reduce_runtime(
+                    group,
+                    device,
+                    max_tokens=dcp_topk_max_rows,
+                    hidden_size=DCP_BLOCK_TOPK * 4,
+                    ipc=core_storage.peer_storage,
+                )
+                dcp_owned_extra.append(dcp_reduction_runtime)
+            else:
+                dcp_reduction_runtime = collective
+            dcp_iq_gather_runtime = None
+            if (
+                coordinator is not None
+                and not coordinator.spans_hosts
+                and config.row_shard_attention
+                and config.prefill_chunk_size >= 768
+            ):
+                # Dedicated AG-only DMA channel isolates RSA dcp_iq_gather from aux side streams on `prefill_collective`.
+                dma_ar_mode, dma_ar_target = _dma_all_reduce_capable_target()
+                max_iq_shard = min(
+                    DCP_IQ_GATHER_MAX_SHARD_ROWS,
+                    max(1, config.prefill_chunk_size // (2 * shard.world_size)),
+                )
+                if dma_ar_mode == "wrapper":
+                    dcp_iq_gather_runtime = dma_ar_target(
+                        group,
+                        device,
+                        max_tokens=shard.world_size * max_iq_shard,
+                        hidden_size=1152,
+                        ipc=small_ipc,
+                        all_reduce_capable=False,
+                    )
+                elif dma_ar_mode == "direct":
+                    dcp_iq_gather_runtime = dma_ar_target(
+                        exchange_group=group,
+                        device=device,
+                        max_bytes=shard.world_size * max_iq_shard * 1152 * 2,
+                        ipc=small_ipc,
+                        all_reduce_capable=False,
+                    )
+                if dcp_iq_gather_runtime is not None:
+                    dcp_owned_extra.append(dcp_iq_gather_runtime)
             dcp_context = DCPContext(
                 shards=DCPShards.on(shard.rank, shard.world_size, device),
                 kv_gather=dcp_kv_gather,
                 topk_512=dcp_topk_512,
                 topk_2048=dcp_topk_2048,
-                reduction_runtime=collective,
+                reduction_runtime=dcp_reduction_runtime,
                 coordinator=coordinator,
                 local_flat_slots=dcp_local_flat_slots,
+                iq_gather_runtime=dcp_iq_gather_runtime,
+                owned_extra_runtimes=tuple(dcp_owned_extra),
             )
         engram_readiness = (
             None if (policy is not None and policy.prefill.engram_no_readiness_barrier) else collective
@@ -3190,7 +3251,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if prefill_collective is not None and prefill_collective is not collective:
                 cap_collectives.append(prefill_collective)
             if dcp_context is not None:
-                cap_collectives.append(dcp_context.capture_adapter())
+                cap_collectives.extend(dcp_context.capture_collectives())
             capture_collectives = cap_collectives[0] if len(cap_collectives) == 1 else tuple(cap_collectives)
             graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
                 pool=graph_pool, collective=capture_collectives, coordinator=coordinator, compile_decoder=config.compile_decoder,
@@ -3354,8 +3415,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, push_v2_inbox,
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective,
              *(dcp_context.close_resources() if dcp_context is not None else ()),
+             small_peer_slab, push_v2_inbox,
              getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
