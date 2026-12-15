@@ -2307,6 +2307,32 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             )
         release_unused()
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
+    if exl3_plan is not None:
+        from .exl3_parked.experts import Exl3Experts, preallocate_scratch
+
+        exl3_layers = [
+            layer.experts.experts
+            for layer in weights.layers
+            if isinstance(getattr(layer.experts, "experts", None), Exl3Experts)
+        ]
+        if exl3_layers:
+            if config.row_shard_prefill:
+                max_exl3_rows = max(64, config.prefill_chunk_size // shard.world_size)
+            elif policy is not None and policy.prefill.half_slot_prefill_ar:
+                max_exl3_rows = max(64, config.prefill_chunk_size // 2)
+            else:
+                max_exl3_rows = max(64, config.prefill_chunk_size)
+            has_parked = any(layer.parked for layer in exl3_layers)
+            for local_inter in sorted({layer.local_intermediate for layer in exl3_layers}):
+                preallocate_scratch(
+                    device,
+                    max_prefill_rows=max_exl3_rows,
+                    local_intermediate=local_inter,
+                    num_experts=exl3_layers[0].num_experts,
+                    top_k=int(getattr(weights.config, "top_k", 6)),
+                    prefill_mode_name=config.exl3_prefill_mode,
+                    has_parked=has_parked,
+                )
     if progress is not None:
         progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
     prefill_scratch_pools = scored_scratch_pools = ()

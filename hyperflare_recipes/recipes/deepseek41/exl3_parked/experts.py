@@ -524,7 +524,9 @@ def _ensure_side(device, experts: Exl3Experts, rows: int, groups: int) -> None:
         num_sms = torch.cuda.get_device_properties(device).multi_processor_count
         hot_sms, cold_sms = side_budgets(num_sms, k)
         _SIDE[device.index] = (torch.cuda.Stream(device=device), hot_sms, cold_sms)
-    _scratch(device, rows, experts.local_intermediate, groups, side=True)
+    # Side-stream decode scratch is only used for rows <= 64; size once at peak (64)
+    # so ascending decode graph shapes never leak smaller persistent_empty slabs.
+    _scratch(device, max(rows, 64), experts.local_intermediate, groups, side=True)
 
 
 def _ensure_prefill_side(device, experts: Exl3Experts, rows: int, mode: str) -> None:
@@ -550,13 +552,17 @@ def _ensure_locks(device) -> None:
 
 
 def _scratch(device, rows: int, local: int, groups: int, *, decode_once: bool = False, side: bool = False, cold_side: bool = False):
+    # Reserve cold-side headroom whenever PREFILL_COLD_SIDE is globally enabled so an
+    # earlier unparked resident layer (e.g. L0 with parked=False) does not allocate a
+    # smaller persistent_empty slab that a later parked layer (L2) immediately leaks.
+    reserve_cold_side = bool(cold_side or (decode_once and PREFILL_COLD_SIDE and not side))
     need = scratch_halfs(
         rows,
         local,
         groups,
         decode_once=decode_once,
         pass_routes=PREFILL_PASS_ROUTES if decode_once else 0,
-        cold_side=cold_side,
+        cold_side=reserve_cold_side,
     )
     key = (device.index, local, side)
     buffer = _SCRATCH.get(key)
@@ -566,6 +572,55 @@ def _scratch(device, rows: int, local: int, groups: int, *, decode_once: bool = 
         buffer = persistent_empty((need,), torch.float16, device)
         _SCRATCH[key] = buffer
     return buffer
+
+
+def preallocate_scratch(
+    device,
+    *,
+    max_prefill_rows: int,
+    local_intermediate: int,
+    num_experts: int = 384,
+    top_k: int = 6,
+    prefill_mode_name: str | None = None,
+    has_parked: bool = True,
+) -> None:
+    """Pre-allocate persistent EXL3 scratch slabs once at peak capacity before graph capture.
+
+    Prevents progressive regrowth leaks in ``core_storage.persistent`` when graphs are
+    constructed in ascending row order or when resident layers precede parked layers.
+    """
+    if device.type != "cuda":
+        return
+    mode = normalize_prefill_mode(prefill_mode_name) if prefill_mode_name is not None else PREFILL_MODE
+    decode_groups = max(1, torch.cuda.get_device_properties(device).multi_processor_count // xmoe.MOE_SMS_PER_EXPERT)
+    decode_need = scratch_halfs(64, local_intermediate, decode_groups, decode_once=False, cold_side=False)
+    prefill_rows = int(max_prefill_rows)
+    decode_once = _uses_decode_once(prefill_rows, mode)
+    cold_side = bool(PREFILL_COLD_SIDE and has_parked and decode_once)
+    prefill_need = scratch_halfs(
+        prefill_rows,
+        local_intermediate,
+        PREFILL_GROUPS if prefill_rows > 64 else decode_groups,
+        decode_once=decode_once,
+        pass_routes=PREFILL_PASS_ROUTES if decode_once else 0,
+        cold_side=cold_side,
+    )
+    peak_need = max(decode_need, prefill_need)
+    key = (device.index, local_intermediate, False)
+    buf = _SCRATCH.get(key)
+    if buf is None or buf.numel() < peak_need:
+        from ignition.preparation.persistent import persistent_empty
+
+        _SCRATCH[key] = persistent_empty((peak_need,), torch.float16, device)
+    if has_parked and cold_side_sms() > 0:
+        _scratch(device, 64, local_intermediate, decode_groups, side=True)
+    if decode_once:
+        routed = prefill_rows * int(top_k)
+        pass_r = min(routed, PREFILL_PASS_ROUTES) if PREFILL_PASS_ROUTES else routed
+        _do_jobs(device, do_job_capacity(pass_r, num_experts))
+        if mode == "do_i8" and local_intermediate >= DO_I8_MIN_INTER:
+            _do_i8_scales(device, pass_r, local_intermediate)
+            _do_i8_counter(device)
 
 
 def _do_jobs(device, capacity: int):
