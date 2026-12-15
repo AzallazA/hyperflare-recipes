@@ -875,3 +875,176 @@ def test_compressed_mla_supports_indexed_override():
     assert "indexed" in func_sig
     assert "indexed" in call_sig
     assert call_sig["indexed"].default is None
+
+
+# ---------------------------------------------------------------------------
+# 8. Staged-Compile & Carbon Audit Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_staged_geometry_layout_packs_and_unpacks_force_newest_rows():
+    from hyperflare_recipes.recipes.deepseek41.staged import (
+        _GeometryLayout,
+        _pack_geometry,
+        _unpack_geometry,
+    )
+
+    positions = [14, 15, 16, 17, 18, 19]
+    page_table = [3, 7]
+    meta = _make_cpu_metadata(positions, page_table)
+    dev = torch.device("cpu")
+
+    # 1) DCP=3 with ratios=(1, 2): has_force_newest_rows=True and exact tensor round-trip.
+    wm_dcp = AttentionIndices(
+        meta,
+        mode="verify",
+        tokens=len(positions),
+        page_size=128 + len(positions),
+        width=128,
+        ratios=(1, 2),
+        fuse_decode_prologue=False,
+        dcp_degree=3,
+        dcp_rank=torch.tensor([1], dtype=torch.int64),
+    )
+    geom_in = wm_dcp(meta)
+    layout_dcp = _GeometryLayout.from_window_metadata(
+        wm_dcp, tokens=len(positions), has_image_mask=False, device=dev,
+    )
+    assert layout_dcp.has_force_newest_rows is True
+    specs = layout_dcp.specs()
+    assert len(specs) == layout_dcp.tensor_count
+    assert specs[-1].shape == (len(positions),)
+    assert specs[-1].dtype == torch.int32
+
+    packed = _pack_geometry(geom_in, None, layout_dcp)
+    assert len(packed) == layout_dcp.tensor_count
+    geom_out, img_out, next_pos = _unpack_geometry(packed, 0, layout_dcp)
+    assert img_out is None
+    assert next_pos == len(packed)
+    assert geom_out.force_newest_rows is not None
+    assert torch.equal(geom_out.force_newest_rows, geom_in.force_newest_rows)
+    # Rank 1 owns pos=16..19 (rows 2..5) and NOT pos=14..15 (rows 0..1).
+    assert geom_out.force_newest_rows.tolist() == [0, 0, 1, 1, 1, 1]
+
+    # 2) DCP=3 encoder-only (ratios=(2,), no ratio=1): has_force_newest_rows=False.
+    wm_enc = AttentionIndices(
+        meta,
+        mode="prefill",
+        tokens=len(positions),
+        page_size=128 + len(positions),
+        width=128,
+        ratios=(2,),
+        fuse_decode_prologue=False,
+        dcp_degree=3,
+        dcp_rank=torch.tensor([1], dtype=torch.int64),
+    )
+    layout_enc = _GeometryLayout.from_window_metadata(
+        wm_enc, tokens=len(positions), has_image_mask=False, device=dev,
+    )
+    assert layout_enc.has_force_newest_rows is False
+
+    # 3) Non-DCP (dcp_degree=1) with ratios=(1, 2): has_force_newest_rows=False and unpacked is None.
+    wm_std = AttentionIndices(
+        meta,
+        mode="verify",
+        tokens=len(positions),
+        page_size=128 + len(positions),
+        width=128,
+        ratios=(1, 2),
+        fuse_decode_prologue=False,
+        dcp_degree=1,
+    )
+    geom_std = wm_std(meta)
+    layout_std = _GeometryLayout.from_window_metadata(
+        wm_std, tokens=len(positions), has_image_mask=False, device=dev,
+    )
+    assert layout_std.has_force_newest_rows is False
+    packed_std = _pack_geometry(geom_std, None, layout_std)
+    geom_std_out, _, _ = _unpack_geometry(packed_std, 0, layout_std)
+    assert geom_std_out.force_newest_rows is None
+
+
+def test_staged_attention_sig_includes_dcp_enabled_and_gather_slot():
+    from hyperflare_recipes.recipes.deepseek41.staged import _attention_sig
+
+    def _mk_attn(*, dcp_enabled: bool, slot: int):
+        return SimpleNamespace(
+            mode="decode",
+            ratio=1,
+            window_page_size=128,
+            global_kv=None,
+            selectors=(),
+            is_candidate_producer=False,
+            uses_candidates=True,
+            indexer_query_rows=512,
+            dedup_map_indexed=False,
+            mla_uses_request_page_table=False,
+            mla_fuses_mxfp8_wo=False,
+            mla_fused_q_rope=False,
+            external_tail=True,
+            split_swa_h24=False,
+            concurrent_query=None,
+            use_attn_micro_tiling=False,
+            output_projection=None,
+            dcp_enabled=dcp_enabled,
+            dcp_gather_slot=slot,
+        )
+
+    a_off_0 = _mk_attn(dcp_enabled=False, slot=0)
+    a_off_1 = _mk_attn(dcp_enabled=False, slot=1)
+    a_on_0 = _mk_attn(dcp_enabled=True, slot=0)
+    a_on_1 = _mk_attn(dcp_enabled=True, slot=1)
+
+    # Non-DCP ignores dcp_gather_slot; DCP distinguishes both enabled flag and ping-pong slot!
+    for ex_head in (False, True):
+        assert _attention_sig(a_off_0, exclude_head_dependent=ex_head) == _attention_sig(
+            a_off_1, exclude_head_dependent=ex_head
+        )
+        assert _attention_sig(a_off_0, exclude_head_dependent=ex_head) != _attention_sig(
+            a_on_0, exclude_head_dependent=ex_head
+        )
+        assert _attention_sig(a_on_0, exclude_head_dependent=ex_head) != _attention_sig(
+            a_on_1, exclude_head_dependent=ex_head
+        )
+        assert _attention_sig(a_on_0, exclude_head_dependent=ex_head)[-2:] == (True, 0)
+        assert _attention_sig(a_on_1, exclude_head_dependent=ex_head)[-2:] == (True, 1)
+
+
+def test_staged_row_shard_sel_rows_uses_half_tokens_under_dcp():
+    from hyperflare_recipes.recipes.deepseek41.staged import _RowShardCarryLayout, _rs_sel_rows
+
+    carry = _RowShardCarryLayout(
+        shard_tokens=3072,
+        half_tokens=9216,
+        world_size=3,
+        hidden=5120,
+        uses_non_zero_copy_paced=False,
+        device=torch.device("cpu"),
+    )
+    dec_std = SimpleNamespace(dcp_context=None, layers=(SimpleNamespace(attention=SimpleNamespace(dcp_enabled=False)),))
+    dec_dcp_ctx = SimpleNamespace(dcp_context=object(), layers=(SimpleNamespace(attention=SimpleNamespace(dcp_enabled=False)),))
+    dec_dcp_layer = SimpleNamespace(dcp_context=None, layers=(SimpleNamespace(attention=SimpleNamespace(dcp_enabled=True)),))
+
+    assert _rs_sel_rows(dec_std, carry) == 3072
+    assert _rs_sel_rows(dec_dcp_ctx, carry) == 9216
+    assert _rs_sel_rows(dec_dcp_layer, carry) == 9216
+
+
+def test_bootstrap_before_run_resets_dcp_next_slot_and_fallback_inf():
+    bootstrap_path = (
+        Path(__file__).resolve().parents[2]
+        / "hyperflare_recipes"
+        / "recipes"
+        / "deepseek41"
+        / "bootstrap.py"
+    )
+    src = bootstrap_path.read_text()
+    assert "if tight_tp3_resident or dcp_context is not None:" in src
+    assert "dcp_context.kv_gather._next_slot = 0" in src
+
+    import b12x.attention.dsa_indexer.hierarchical_fused as hf_mod
+
+    hf_src = Path(hf_mod.__file__).read_text()
+    assert "if newest >= Int32(0) and index == newest:" in hf_src
+    assert 'value = Float32(float("inf"))' in hf_src
+

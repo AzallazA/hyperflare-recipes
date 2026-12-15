@@ -340,6 +340,7 @@ class _GeometryLayout:
     angles_realized: bool
     has_image_mask: bool
     device: torch.device
+    has_force_newest_rows: bool = False
 
     @classmethod
     def from_window_metadata(
@@ -367,6 +368,7 @@ class _GeometryLayout:
         alias_r1 = bool(can_fuse_angles and (True, 1) in keys and (True, 0) in keys)
         packed_keys = tuple(sorted(k for k in keys if not (alias_r1 and k == (True, 1))))
         angles_realized = bool(can_fuse_angles or can_fuse_uncomp_only)
+        has_force_newest_rows = bool(getattr(window_metadata, "dcp_degree", 1) > 1 and 1 in ratio_ids)
         return cls(
             tokens=int(tokens),
             width=int(window_metadata.width),
@@ -377,6 +379,7 @@ class _GeometryLayout:
             angles_realized=angles_realized,
             has_image_mask=bool(has_image_mask),
             device=device,
+            has_force_newest_rows=has_force_newest_rows,
         )
 
     @property
@@ -386,6 +389,7 @@ class _GeometryLayout:
             + 5 * len(self.ratio_ids)
             + len(self.packed_angle_keys)
             + (1 if self.has_image_mask else 0)
+            + (1 if self.has_force_newest_rows else 0)
         )
 
     def specs(self) -> tuple[StageTensorSpec, ...]:
@@ -410,6 +414,8 @@ class _GeometryLayout:
             out.append(StageTensorSpec((t, 64), torch.float32, d))
         if self.has_image_mask:
             out.append(StageTensorSpec((t,), torch.bool, d))
+        if self.has_force_newest_rows:
+            out.append(StageTensorSpec((t,), torch.int32, d))
         return tuple(out)
 
 
@@ -432,6 +438,8 @@ def _pack_geometry(
         items.append(angles[k])
     if layout.has_image_mask:
         items.append(image_mask)
+    if layout.has_force_newest_rows:
+        items.append(indices.force_newest_rows)
     return tuple(items)
 
 
@@ -463,6 +471,10 @@ def _unpack_geometry(
     if layout.has_image_mask:
         image_mask = args[cur]
         cur += 1
+    force_newest_rows = None
+    if layout.has_force_newest_rows:
+        force_newest_rows = args[cur]
+        cur += 1
     geom = AttentionGeometry(
         window_slots=w_slots,
         window_indices=w_indices,
@@ -475,6 +487,7 @@ def _unpack_geometry(
         image_mask=image_mask,
         pre_mix=None,
         raw_positions=None,
+        force_newest_rows=force_newest_rows,
     )
     return geom, image_mask, cur
 
@@ -1040,6 +1053,8 @@ def _attention_sig(attn, *, exclude_head_dependent: bool = False) -> tuple:
         False
         if exclude_head_dependent
         else (getattr(getattr(attn, "output_projection", None), "scratch", None) is None),
+        bool(getattr(attn, "dcp_enabled", False)),
+        int(getattr(attn, "dcp_gather_slot", 0)) if getattr(attn, "dcp_enabled", False) else 0,
     )
 
 
@@ -2344,6 +2359,7 @@ def _build_standard_body_stages(
             meta_layout.has_steering_scale,
             meta_layout.has_rotary_positions,
             geom_layout.has_image_mask,
+            geom_layout.has_force_newest_rows,
             sel_slot is not None,
             len(mma_pad_specs),
             bool(getattr(decoder, "fused_feedback", False)),
@@ -3627,6 +3643,7 @@ def _build_verify_or_packed_stages(
             meta_layout.has_steering_scale,
             meta_layout.has_rotary_positions,
             geom_layout.has_image_mask,
+            geom_layout.has_force_newest_rows,
             len(mma_pad_specs),
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
@@ -3685,6 +3702,7 @@ def _build_verify_or_packed_stages(
             meta_layout.has_steering_scale,
             meta_layout.has_rotary_positions,
             geom_layout.has_image_mask,
+            geom_layout.has_force_newest_rows,
             len(mma_pad_specs),
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
@@ -3841,6 +3859,7 @@ def _build_verify_or_packed_stages(
         meta_layout.has_steering_scale,
         meta_layout.has_rotary_positions,
         geom_layout.has_image_mask,
+        geom_layout.has_force_newest_rows,
         len(mma_pad_specs),
         bool(getattr(decoder, "defer_l15_engram_publish", False)),
         getattr(decoder, "_host_rows_task", None) is not None,
@@ -4449,6 +4468,7 @@ def _suffix128_boundary_writes_and_stages(
         bool(l39_is_deferred_aux),
         suffix_meta_layout.has_steering_scale,
         suffix_geom_layout.has_image_mask,
+        suffix_geom_layout.has_force_newest_rows,
         _layer_structural_signature(
             decoder.layers[last_idx],
             in_mode=last_in_mode,
@@ -4598,6 +4618,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 self._meta_layout.has_steering_scale,
                 self._meta_layout.has_rotary_positions,
                 self._geom_layout.has_image_mask,
+                self._geom_layout.has_force_newest_rows,
                 getattr(decoder.table_requests, "lookahead_inputs", None) is not None,
                 getattr(decoder, "vision", None) is not None,
                 bool(getattr(decoder, "defer_l15_engram_publish", False)),
@@ -4706,8 +4727,10 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 suffix_has_aux,
                 self._meta_layout.has_steering_scale,
                 self._geom_layout.has_image_mask,
+                self._geom_layout.has_force_newest_rows,
                 self._suffix_meta_layout.has_steering_scale,
                 self._suffix_geom_layout.has_image_mask,
+                self._suffix_geom_layout.has_force_newest_rows,
             )
             stages.append(
                 CompiledStage(
@@ -4788,6 +4811,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             self._meta_layout.has_steering_scale,
             self._meta_layout.has_rotary_positions,
             self._geom_layout.has_image_mask,
+            self._geom_layout.has_force_newest_rows,
             getattr(decoder.table_requests, "lookahead_inputs", None) is not None,
             len(mma_pad_specs),
             getattr(decoder, "vision", None) is not None,
@@ -4918,6 +4942,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             self._meta_layout.has_steering_scale,
             self._meta_layout.has_rotary_positions,
             self._geom_layout.has_image_mask,
+            self._geom_layout.has_force_newest_rows,
             _layer_structural_signature(
                 decoder.layers[last_idx],
                 in_mode=last_in_mode,
@@ -5332,6 +5357,15 @@ def _unpack_engram_l1_state(args: tuple, pos: int, layout: _EngramL1PayloadLayou
     return res, cur
 
 
+def _rs_sel_rows(decoder, rs_carry_layout: _RowShardCarryLayout) -> int:
+    """Return row count for row-sharded ``rs_sel`` carry buffers (``half_tokens`` under DCP, else ``shard_tokens``)."""
+    is_dcp = getattr(decoder, "dcp_context", None) is not None or any(
+        getattr(getattr(layer, "attention", None), "dcp_enabled", False)
+        for layer in getattr(decoder, "layers", ())
+    )
+    return int(rs_carry_layout.half_tokens) if is_dcp else int(rs_carry_layout.shard_tokens)
+
+
 class _RowShardStemStage:
     """Row-sharded DMA stem: ``batch.validate + batch.begin + embed + window_metadata + shard_inputs + L0``."""
 
@@ -5355,6 +5389,7 @@ class _RowShardStemStage:
         self.decoder = gen.decoder
         self.layer0 = gen.decoder.layers[0]
         self.has_image_mask = bool(geom_layout.has_image_mask)
+        self.sel_rows = _rs_sel_rows(gen.decoder, rs_carry_layout)
         self.rs_carry_layout = rs_carry_layout
         self.meta_layout = meta_layout
         self.geom_layout = geom_layout
@@ -5592,10 +5627,10 @@ class _RowShardStemStage:
             if isinstance(l15_anchor, torch.Tensor) and isinstance(l15_release, torch.Tensor):
                 _engram_order_after([l15_anchor], [l15_release])
 
-        s_tok = self.rs_carry_layout.shard_tokens
+        sel_rows = self.sel_rows
         rs_sel = (
-            torch.empty((s_tok, 512), dtype=torch.int32, device=dev),
-            torch.empty((s_tok, 512), dtype=torch.int32, device=dev),
+            torch.empty((sel_rows, 512), dtype=torch.int32, device=dev),
+            torch.empty((sel_rows, 512), dtype=torch.int32, device=dev),
         )
 
         out: list[torch.Tensor] = list(rs_carry)
@@ -6441,8 +6476,10 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 suffix_has_aux,
                 self._meta_layout.has_steering_scale,
                 self._geom_layout.has_image_mask,
+                self._geom_layout.has_force_newest_rows,
                 self._suffix_meta_layout.has_steering_scale,
                 self._suffix_geom_layout.has_image_mask,
+                self._suffix_geom_layout.has_force_newest_rows,
             )
             _mono_wg = getattr(decoder, "weight_gather", None)
             _mono_rank = getattr(_mono_wg, "rank", None)
@@ -6572,6 +6609,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             raw_hist_spec is not None,
             self._meta_layout.has_steering_scale,
             self._geom_layout.has_image_mask,
+            self._geom_layout.has_force_newest_rows,
+            _rs_sel_rows(decoder, rs_carry_layout),
             _layer_structural_signature(
                 enc_layers[0],
                 in_mode="rs_two",
@@ -6616,9 +6655,10 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
         meta_specs = self._meta_layout.specs()
         geom_specs = self._geom_layout.specs()
         shard_specs = () if self._shard_layout is None else self._shard_layout.specs()
+        sel_rows = _rs_sel_rows(decoder, rs_carry_layout)
         sel_specs = (
-            StageTensorSpec((rs_carry_layout.shard_tokens, 512), torch.int32, dev),
-            StageTensorSpec((rs_carry_layout.shard_tokens, 512), torch.int32, dev),
+            StageTensorSpec((sel_rows, 512), torch.int32, dev),
+            StageTensorSpec((sel_rows, 512), torch.int32, dev),
         )
         wg_tok_spec = StageTensorSpec((1,), torch.int32, dev)
 
@@ -6703,6 +6743,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     rs_carry_layout.uses_non_zero_copy_paced,
                     self._meta_layout.has_steering_scale,
                     self._geom_layout.has_image_mask,
+                    self._geom_layout.has_force_newest_rows,
+                    sel_rows,
                     self._shard_layout is not None,
                     wg_alloc_woa,
                     _wg_sig(wg) if has_wg else None,
@@ -6844,6 +6886,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 rs_carry_layout.uses_non_zero_copy_paced,
                 self._meta_layout.has_steering_scale,
                 self._geom_layout.has_image_mask,
+                self._geom_layout.has_force_newest_rows,
+                sel_rows,
                 self._shard_layout is not None,
                 wg_alloc_woa,
                 _wg_sig(wg) if has_wg else None,
@@ -6931,6 +6975,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 raw_hist_spec is not None,
                 self._meta_layout.has_steering_scale,
                 self._geom_layout.has_image_mask,
+                self._geom_layout.has_force_newest_rows,
             )
             stages.append(
                 CompiledStage(
@@ -6991,8 +7036,10 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             suffix_has_aux,
             self._meta_layout.has_steering_scale,
             self._geom_layout.has_image_mask,
+            self._geom_layout.has_force_newest_rows,
             self._suffix_meta_layout.has_steering_scale,
             self._suffix_geom_layout.has_image_mask,
+            self._suffix_geom_layout.has_force_newest_rows,
         )
         stages.append(
             CompiledStage(

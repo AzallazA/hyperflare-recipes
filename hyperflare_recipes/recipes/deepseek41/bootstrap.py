@@ -3168,12 +3168,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 )
             )
             _before_run = None
-            if tight_tp3_resident:
+            if tight_tp3_resident or dcp_context is not None:
                 def _before_run(_name):
-                    torch.cuda.empty_cache()
-                    if (torch.cuda.mem_get_info(device)[0] >> 20) < 768:
-                        _gc.collect()
+                    if dcp_context is not None:
+                        dcp_context.kv_gather._next_slot = 0
+                    if tight_tp3_resident:
                         torch.cuda.empty_cache()
+                        if (torch.cuda.mem_get_info(device)[0] >> 20) < 768:
+                            _gc.collect()
+                            torch.cuda.empty_cache()
             cap_collectives = [collective]
             if prefill_collective is not None and prefill_collective is not collective:
                 cap_collectives.append(prefill_collective)
