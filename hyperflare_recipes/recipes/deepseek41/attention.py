@@ -2824,6 +2824,8 @@ class PreparedAttention:
             )
         self.dcp_context = dcp_context if (dcp_context is not None and not draft and self.ratio > 0) else None
         self.dcp_enabled = self.dcp_context is not None
+        self.dcp_shards = None if self.dcp_context is None else self.dcp_context.shards
+        self.dcp_degree = 1 if self.dcp_context is None else self.dcp_context.degree
         self.dcp_gather_slot = int(dcp_gather_slot) & 1
         self.dcp_latent_cache = (
             pool.pages[f"layer{self.source.layer}.latent_page"] if self.dcp_enabled else None
@@ -4280,7 +4282,7 @@ class PreparedAttention:
             global_blocks = self.dcp_topk_2048(
                 local_block_indices, local_block_scores, active_rows, dependencies=(global_selected,),
             )
-            shards = self.dcp_context.shards
+            shards = self.dcp_shards
             candidates, candidate_counts = filter_expand_dcp_blocks_tensor(
                 global_blocks,
                 shards.index,
@@ -4329,8 +4331,10 @@ class PreparedAttention:
             h = self.half_tokens
             sl = slice(0, h) if half_idx == 0 else slice(h, 2 * h)
             req_half = metadata.requests[sl].to(torch.int32).contiguous() if multi_req else None
-            rank_idx = self.dcp_context.shards.index
-            world = self.dcp_context.degree
+            rank_idx = self.dcp_shards.index
+            world = self.dcp_degree
+            tiles_per_half = rows // tile
+            half_offset = tiles_per_half if half_idx == 1 else 0
             for tile_idx, t in enumerate(range(0, rows, tile)):
                 g_parts = [global_selected[off + t : off + t + tile] for off in self._dcp_rank_offsets]
                 tile_gidx = torch.cat(g_parts, dim=0).contiguous()
@@ -4339,7 +4343,7 @@ class PreparedAttention:
                     tile_req = torch.cat(r_parts, dim=0).contiguous()
                 else:
                     tile_req = None
-                gather_op = self.dcp_kv_gather_tiles[(self.dcp_gather_slot + tile_idx) & 1]
+                gather_op = self.dcp_kv_gather_tiles[(self.dcp_gather_slot + half_offset + tile_idx) & 1]
                 gathered_view, _ = gather_op(
                     tile_gidx, self.dcp_latent_cache, metadata.page_table, request_ids=tile_req,
                 )
@@ -4369,8 +4373,11 @@ class PreparedAttention:
             if multi_req
             else None
         )
+        tiles_per_half = rows // tile
+        is_second_half = half_idx == 1 or (row_slice is not None and row_slice.start not in (None, 0))
+        half_offset = tiles_per_half if is_second_half else 0
         for tile_idx, t in enumerate(range(0, rows, tile)):
-            gather_op = self.dcp_kv_gather_tiles[(self.dcp_gather_slot + tile_idx) & 1]
+            gather_op = self.dcp_kv_gather_tiles[(self.dcp_gather_slot + half_offset + tile_idx) & 1]
             tile_req = None if req_base is None else req_base[t : t + tile].contiguous()
             tile_kv_view, tile_scratch_idx = gather_op(
                 global_selected[t : t + tile].contiguous(),

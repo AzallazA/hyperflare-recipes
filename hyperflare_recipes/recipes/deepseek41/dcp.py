@@ -376,6 +376,7 @@ class PreparedDCPKVGather:
             raise ValueError(f"rows ({rows}) must be in (0, {runtime.max_rows}]")
         self.runtime = runtime
         self.rows = int(rows)
+        self.topk = int(runtime.topk)
         self.ratio = int(ratio)
         self.group_records = group_records_for_ratio(self.ratio)
         self.local_page_records = local_page_records_for_ratio(self.ratio)
@@ -410,7 +411,7 @@ class PreparedDCPKVGather:
         dependencies: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, torch.Tensor]:
         scratch_indices = torch.empty(
-            (self.rows, self.runtime.topk),
+            (self.rows, self.topk),
             dtype=torch.int32,
             device=global_indices.device,
         )
@@ -565,6 +566,9 @@ class DCPContext:
 
     def capture_adapter(self) -> _KVGatherCaptureAdapter:
         return _KVGatherCaptureAdapter(self.kv_gather)
+
+    def close_resources(self) -> tuple[object, ...]:
+        return (self.kv_gather, self.topk_512, self.topk_2048)
 
 
 def dcp_topk_merge_reference(
