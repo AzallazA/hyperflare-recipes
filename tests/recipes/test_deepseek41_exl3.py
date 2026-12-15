@@ -1783,8 +1783,10 @@ def test_exl3_planned_weights_match_exact_resident_loader_allocations(
             return hidden, 3 * hidden
         raise AssertionError(f"unexpected linear prefix: {prefix}")
 
-    def _fake_init_direct(self, manifest, device, *, progress=None, prefixes=None):
-        del manifest, progress, prefixes
+    def _fake_init_direct(
+        self, manifest, device, *, progress=None, prefixes=None, progress_label="Load weights"
+    ):
+        del manifest, progress, prefixes, progress_label
         self.device = device
         self._sources = {
             k: SimpleNamespace(shape=sh, dtype=dt) for k, (sh, dt) in source_shapes.items()
@@ -1836,8 +1838,8 @@ def test_exl3_planned_weights_match_exact_resident_loader_allocations(
         out_cols = sum(c1 - c0 for c0, c1 in column_ranges)
         return _meta_linear_weight(out_rows, out_cols)
 
-    def _fake_load_attention_output(self, prefix, groups, *, pad=False):
-        del prefix, pad
+    def _fake_load_attention_output(self, prefix, groups, *, pad=False, retain_scale_rows=True):
+        del prefix, pad, retain_scale_rows
         local_groups = (groups[1] - groups[0]) // o_rank
         return SimpleNamespace(
             wo_a=_meta_mxfp8_rows(o_rank, group_width, num_groups=local_groups),
