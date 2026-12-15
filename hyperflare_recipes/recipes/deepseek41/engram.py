@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 import inspect
 import itertools
+from pathlib import Path
 import weakref
 
 import torch
@@ -178,6 +179,15 @@ class Tables:
     staging_hosts: dict = field(default_factory=dict)
     share_token_map: bool = False
     no_readiness_barrier: bool = False
+    encoding: str = "FP8_E4M3_E8M0"
+
+    @property
+    def weight_row_bytes(self) -> int:
+        return 128 if self.encoding == "INT4_FP16_BLOCK32" else 256
+
+    @property
+    def scale_row_bytes(self) -> int:
+        return 16 if self.encoding == "INT4_FP16_BLOCK32" else 8
 
     @property
     def staged_heads(self) -> int:
@@ -210,9 +220,11 @@ class Tables:
         engram_staging_host: bool | None = None,
         share_token_map: bool | None = None,
         no_readiness_barrier: bool | None = None,
+        engram_tables_dir: str | Path | None = None,
     ):
         from transformers import PreTrainedTokenizerFast
         from hyperflare_recipes.components.parallel import TensorParallelShard
+        from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 
         shard = shard or TensorParallelShard(0, 1)
         if engram_staging_host is None:
@@ -221,6 +233,15 @@ class Tables:
             share_token_map = bool(policy.memory.share_engram_token_map) if policy is not None else False
         if no_readiness_barrier is None:
             no_readiness_barrier = bool(policy.prefill.engram_no_readiness_barrier) if policy is not None else False
+        if engram_tables_dir is None:
+            from .exl3_parked.ranking import resolve_engram_tables_dir
+
+            engram_tables_dir = resolve_engram_tables_dir(None)
+        table_manifest = (
+            inspect_indexed_checkpoint(Path(engram_tables_dir).expanduser().resolve())
+            if engram_tables_dir is not None
+            else manifest
+        )
 
         tokenizer = PreTrainedTokenizerFast(tokenizer_file=str(manifest.metadata_path / "tokenizer.json"))
         token_map, size = engram.build_compressed_token_map(tokenizer)
@@ -238,26 +259,53 @@ class Tables:
         staged_heads = 24 // shard.world_size if compact_heads else 24
         advisory_prefetch = _supports_advisory_prefetch()
         sources, inputs, mailboxes, prefetch_mailboxes, row_mapping, staging_hosts = {}, {}, {}, {}, {}, {}
+        table_encoding: str | None = None
         timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids))
         with phase(progress, "Prepare embedding tables") as stage:
             for index, layer in enumerate(geometry.layer_ids):
                 rows = geometry.num_embeddings[index]
-                pair = []
-                for suffix, columns, dtype in (("weight", 256, "F8_E4M3"), ("scale", 8, "F8_E8M0")):
-                    name = f"layers.{layer}.engram.embed.{suffix}"
-                    metadata = manifest.tensors[name]
-                    if metadata.shape != (rows, columns) or metadata.dtype != dtype:
-                        raise ValueError(f"{name}: invalid Engram table geometry or dtype")
-                    pair.append(FileSource(manifest.snapshot / metadata.shard, metadata.offset, rows * columns))
-                sources[layer] = tuple(pair)
+                w_name = f"layers.{layer}.engram.embed.weight"
+                s_name = f"layers.{layer}.engram.embed.scale"
+                w_meta = table_manifest.tensors[w_name]
+                s_meta = table_manifest.tensors[s_name]
+                if (
+                    w_meta.shape == (rows, 128)
+                    and w_meta.dtype == "U8"
+                    and s_meta.shape == (rows, 8)
+                    and s_meta.dtype == "F16"
+                ):
+                    layer_enc = "INT4_FP16_BLOCK32"
+                    w_row_bytes, s_row_bytes = 128, 16
+                    packed_fp4 = True
+                elif (
+                    w_meta.shape == (rows, 256)
+                    and w_meta.dtype == "F8_E4M3"
+                    and s_meta.shape == (rows, 8)
+                    and s_meta.dtype == "F8_E8M0"
+                ):
+                    layer_enc = "FP8_E4M3_E8M0"
+                    w_row_bytes, s_row_bytes = 256, 8
+                    packed_fp4 = False
+                else:
+                    raise ValueError(f"{w_name}: invalid Engram table geometry or dtype")
+                if table_encoding is None:
+                    table_encoding = layer_enc
+                elif table_encoding != layer_enc:
+                    raise ValueError(
+                        f"layers.{layer}.engram.embed: mixed Engram table encodings ({table_encoding} vs {layer_enc})"
+                    )
+                sources[layer] = (
+                    FileSource(table_manifest.snapshot / w_meta.shard, w_meta.offset, rows * w_row_bytes),
+                    FileSource(table_manifest.snapshot / s_meta.shard, s_meta.offset, rows * s_row_bytes),
+                )
                 partition = EmbeddingHeadPartition.for_rank(
                     geometry.offsets[index], rows, shard.rank, shard.world_size, lcm_shards=lcm_shards
                 )
                 row_mapping[layer] = torch.tensor(partition.row_mapping, dtype=torch.int64, device=device)
                 if engram_staging_host and host_allocator is not None:
-                    w_host = host_allocator(f"engram_{layer}_weights", (tokens * staged_heads, 256), torch.uint8)
+                    w_host = host_allocator(f"engram_{layer}_weights", (tokens * staged_heads, w_row_bytes), torch.uint8)
                     w_host.host_view.zero_()
-                    s_host = host_allocator(f"engram_{layer}_scales", (tokens * staged_heads, 8), torch.uint8)
+                    s_host = host_allocator(f"engram_{layer}_scales", (tokens * staged_heads, s_row_bytes), torch.uint8)
                     s_host.host_view.zero_()
                     staging_hosts[layer] = (w_host, s_host)
                     hashes = persistent_zeros((tokens, staged_heads), torch.int64, device).fill_(-1)
@@ -265,6 +313,16 @@ class Tables:
                     if torch.device(device).type == "cuda":
                         ready.record(torch.cuda.current_stream(device))
                     inputs[layer] = EngramInputs(w_host.device_view, s_host.device_view, hashes, ready, timings, index)
+                elif packed_fp4:
+                    inputs[layer] = EngramInputs.allocate(
+                        tokens,
+                        device,
+                        timings=timings,
+                        interval=index,
+                        heads=staged_heads if compact_heads else 24,
+                        packed_fp4=True,
+                        scale_bytes=s_row_bytes,
+                    )
                 elif compact_heads:
                     inputs[layer] = EngramInputs.allocate(
                         tokens, device, timings=timings, interval=index, heads=staged_heads
@@ -279,7 +337,8 @@ class Tables:
                     )
                     prefetch_mailboxes[layer].host_view.zero_()
             stage.update(
-                f"{sum(source.nbytes for pair in sources.values() for source in pair) / (1 << 30):.1f} GiB in checkpoint spans"
+                f"{sum(source.nbytes for pair in sources.values() for source in pair) / (1 << 30):.1f} GiB "
+                f"in checkpoint spans ({table_encoding or 'FP8_E4M3_E8M0'})"
             )
         rank_heads = EmbeddingHeadPartition.rank_heads(24, shard.rank, shard.world_size, lcm_shards=lcm_shards)
         columns = persistent_copy(
@@ -300,6 +359,7 @@ class Tables:
             staging_hosts=staging_hosts,
             share_token_map=bool(share_token_map),
             no_readiness_barrier=bool(no_readiness_barrier),
+            encoding=table_encoding or "FP8_E4M3_E8M0",
         )
 
     @cached_property
@@ -345,7 +405,9 @@ class Tables:
                             ],
                             "row_bytes": row_bytes,
                         }
-                        for source, row_bytes in zip(self.sources[layer], (256, 8), strict=True)
+                        for source, row_bytes in zip(
+                            self.sources[layer], (self.weight_row_bytes, self.scale_row_bytes), strict=True
+                        )
                     ],
                     "heads": staged_heads,
                     "weights": f"engram_{layer}_weights",
@@ -379,7 +441,7 @@ class Tables:
                 rows=self.geometry.num_embeddings[ordinal],
                 embedding_width=256,
                 scale_block=32,
-                encoding="FP8_E4M3_E8M0",
+                encoding=self.encoding,
                 weight_buffer=f"engram_{layer}_weights",
                 scale_buffer=f"engram_{layer}_scales",
                 hash_buffer=f"engram_{layer}_hashes",
@@ -400,7 +462,9 @@ class Tables:
                 for head in partition.heads:
                     offsets[head] = first + partition.row_mapping[head][2]
                 planes = dict(rank=bucket // buckets_per_rank, first_row=first, rows=partition.rows)
-                for name, source, width in zip(("weights", "scales"), self.sources[layer], (256, 8), strict=True):
+                for name, source, width in zip(
+                    ("weights", "scales"), self.sources[layer], (self.weight_row_bytes, self.scale_row_bytes), strict=True
+                ):
                     planes[name] = [
                         dict(path=str(source.path), offset=source.offset + start * width, nbytes=(end - start) * width)
                         for start, end in partition.source_rows
@@ -2883,12 +2947,22 @@ class PreparedEngram:
                 lookup_output = torch.empty((tokens, local_cols), dtype=torch.bfloat16, device=device)
         else:
             lookup_output = gathered
-        self.lookup = PreparedEngramLookup(
-            tables.inputs[layer], lookup_output, metadata.live_counts[:1],
-            layer=layer, token_map=tables.token_map, geometry=tables.geometry,
-            session=session, name=name + ".lookup", barrier=barrier,
-            world_size=tables.shard.world_size,
-        ).functional(session=session)
+        if getattr(tables, "encoding", "FP8_E4M3_E8M0") == "INT4_FP16_BLOCK32":
+            from .exl3_parked.engram_lookup import PreparedEngramLookupInt4
+
+            self.lookup = PreparedEngramLookupInt4(
+                tables.inputs[layer], lookup_output, metadata.live_counts[:1],
+                layer=layer, token_map=tables.token_map, geometry=tables.geometry,
+                session=session, name=name + ".lookup", barrier=barrier,
+                world_size=tables.shard.world_size,
+            ).functional(session=session)
+        else:
+            self.lookup = PreparedEngramLookup(
+                tables.inputs[layer], lookup_output, metadata.live_counts[:1],
+                layer=layer, token_map=tables.token_map, geometry=tables.geometry,
+                session=session, name=name + ".lookup", barrier=barrier,
+                world_size=tables.shard.world_size,
+            ).functional(session=session)
 
         self.world_size = tables.shard.world_size
         self.local_cols = local_cols

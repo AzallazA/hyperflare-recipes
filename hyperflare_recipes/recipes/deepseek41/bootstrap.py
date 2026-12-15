@@ -447,6 +447,38 @@ class PreparationConfig(BasePreparationConfig):
     policy: DeepSeek41TP3Policy | None = None
 
     @property
+    def exl3_hot_experts(self) -> int | None:
+        return self.parameters._resolved_exl3_hot_experts()
+
+    @property
+    def exl3_resident_layers(self) -> str | None:
+        return self.parameters._resolved_exl3_resident_layers()
+
+    @property
+    def exl3_global_hot_budget(self) -> bool:
+        return self.parameters._resolved_exl3_global_hot_budget()
+
+    @property
+    def exl3_resident_backend(self) -> str:
+        return self.parameters._resolved_exl3_resident_backend()
+
+    @property
+    def exl3_prefill_mode(self) -> str:
+        return self.parameters._resolved_exl3_prefill_mode()
+
+    @property
+    def exl3_plan_path(self) -> str | None:
+        return self.parameters.exl3_plan_path
+
+    @property
+    def exl3_order_dir(self) -> str | None:
+        return self.parameters.exl3_order_dir
+
+    @property
+    def engram_tables_dir(self) -> str | None:
+        return self.parameters._resolved_engram_tables_dir()
+
+    @property
     def native_dense_activations(self) -> bool:
         return self.parameters.native_dense_activations.enabled
 
@@ -2180,6 +2212,25 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         world_size=shard.world_size,
         lcm_shards=lcm_shards,
     )
+    exl3_plan = None
+    if is_exl3 and config.exl3_hot_experts is not None and config.exl3_hot_experts < 384:
+        from .exl3_parked.ranking import build_hybrid_expert_plan
+
+        exl3_plan = build_hybrid_expert_plan(
+            plan_path=config.exl3_plan_path,
+            legacy_order_dir=config.exl3_order_dir,
+            resident_layers=config.exl3_resident_layers,
+            target_hot=config.exl3_hot_experts,
+            global_budget=config.exl3_global_hot_budget,
+        )
+        if progress is not None:
+            progress(
+                f"EXL3 parked plan: resident={sorted(exl3_plan.resident_layers)} "
+                f"({len(exl3_plan.resident_layers)} layers), parked={len(exl3_plan.parked_layers())} layers, "
+                f"target_hot={exl3_plan.target_hot} (global_budget={int(exl3_plan.global_budget)}, "
+                f"hot={exl3_plan.total_hot_experts()}, cold={exl3_plan.total_cold_experts()}), "
+                f"resident_backend={config.exl3_resident_backend}, prefill_mode={config.exl3_prefill_mode}"
+            )
     dfly_identity = None
     with core_storage.transient():
         peers = (
@@ -2203,7 +2254,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     trellismx_source=tmx_source,
                                     host_allocator=None if core_storage is None else core_storage.host_allocate,
                                     policy=policy,
-                                    peers=peers)
+                                    peers=peers,
+                                    exl3_plan=exl3_plan,
+                                    exl3_resident_backend=config.exl3_resident_backend,
+                                    exl3_prefill_mode=config.exl3_prefill_mode)
         if config.is_dfly2:
             from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
             from .config import (
@@ -2288,6 +2342,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         shard=shard,
         lcm_shards=lcm_shards,
         engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
+        engram_tables_dir=config.engram_tables_dir,
     )
     with phase(progress, "Allocate model state and collectives"):
         layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)

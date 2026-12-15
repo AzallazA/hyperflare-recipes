@@ -22,9 +22,11 @@ from ignition.preparation.persistent import persistent_empty, persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 __all__ = [
+    "EXL3_CODEBOOK_SENTINELS",
     "EXL3_DENSE_BITS",
     "EXL3_EXPERT_BITS",
     "EXL3_HADAMARD_BLOCK_SIZE",
+    "EXL3_MCG_SENTINEL",
     "EXL3_MUL1_SENTINEL",
     "EXL3_SLOT_CHANNELS",
     "Exl3CheckpointBytes",
@@ -45,6 +47,11 @@ __all__ = [
 ]
 
 EXL3_MUL1_SENTINEL = 0x83DCD12D
+EXL3_MCG_SENTINEL = 0xCBAC1FED
+EXL3_CODEBOOK_SENTINELS = {
+    "mul1": EXL3_MUL1_SENTINEL,
+    "mcg": EXL3_MCG_SENTINEL,
+}
 EXL3_HADAMARD_BLOCK_SIZE = 128
 EXL3_SLOT_CHANNELS = 32
 EXL3_EXPERT_BITS = (2, 3, 4, 5, 6)
@@ -127,6 +134,11 @@ class Exl3CheckpointBytes:
     group_width: int
     vision_replicated_bytes: int = 0
     draft_confidence_head_bytes: int = 0
+    num_experts: int = 384
+    backbone_routed_weight_bytes: int = 0
+    non_routed_fp8: bool = False
+    engram_format: str = "fp8"
+    engram_host_bytes: int = 0
 
     @property
     def backbone_non_moe_bytes(self) -> int:
@@ -167,6 +179,26 @@ class Exl3CheckpointBytes:
             + self.draft_bytes
         )
 
+    def parked_host_routed_bytes(
+        self,
+        world_size: int,
+        *,
+        parked_resident_layers: int = 3,
+        parked_hot_experts: int,
+    ) -> int:
+        """Return per-rank pinned host RAM bytes for cold routed trellis weights in parked mode."""
+        if world_size < 1:
+            raise ValueError(f"world_size must be positive, got {world_size}")
+        if parked_hot_experts >= self.num_experts or self.backbone_routed_weight_bytes <= 0:
+            return 0
+        res_layers = max(0, min(self.num_layers, int(parked_resident_layers)))
+        parked_layers = self.num_layers - res_layers
+        cold_experts = max(0, self.num_experts - int(parked_hot_experts))
+        cold_total = (
+            self.backbone_routed_weight_bytes * parked_layers * cold_experts
+        ) // (self.num_layers * self.num_experts)
+        return -(-cold_total // world_size)
+
     def rank_weights_bytes(
         self,
         world_size: int,
@@ -178,6 +210,8 @@ class Exl3CheckpointBytes:
         markov_head_quantization: str | None = None,
         include_confidence_head: bool = True,
         include_vision: bool = True,
+        parked_resident_layers: int | None = None,
+        parked_hot_experts: int | None = None,
     ) -> int:
         """Return exact per-rank resident device weight bytes for ``world_size``."""
         if world_size < 1:
@@ -188,10 +222,32 @@ class Exl3CheckpointBytes:
             local_groups, self.o_lora_rank, self.group_width
         )
 
+        parked_cold_saved = 0
+        parked_ptr_tables = 0
+        if (
+            parked_hot_experts is not None
+            and parked_hot_experts < self.num_experts
+            and self.backbone_routed_weight_bytes > 0
+        ):
+            res_layers = (
+                3
+                if parked_resident_layers is None
+                else max(0, min(self.num_layers, int(parked_resident_layers)))
+            )
+            parked_layers = self.num_layers - res_layers
+            parked_cold_saved = self.parked_host_routed_bytes(
+                world_size,
+                parked_resident_layers=res_layers,
+                parked_hot_experts=int(parked_hot_experts),
+            )
+            parked_ptr_tables = parked_layers * 9 * self.num_experts * 8
+
         backbone = (
             self.backbone_sharded_group_bytes * local_groups // self.o_groups
             + self.backbone_sharded_head_bytes * local_vocab // self.vocab_size
             + -(-self.backbone_sharded_inter_bytes // world_size)
+            - parked_cold_saved
+            + parked_ptr_tables
             + -(-self.backbone_sharded_engram_bytes // world_size)
             + (
                 self.backbone_sharded_engram_bytes
@@ -877,8 +933,9 @@ def load_exl3_mul1_experts(
     swiglu_limit: float | None,
     layer: int | None = None,
     draft: bool = False,
+    codebook: str | None = None,
 ):
-    """Load uniform per-layer EXL3 MUL1 routed experts directly into ``b12x.moe.fused_moe`` without requantization."""
+    """Load uniform per-layer EXL3 MUL1/MCG routed experts directly into ``b12x.moe.fused_moe`` without requantization."""
     from b12x.moe import fused_moe as moe
 
     loader._require_open()
@@ -886,6 +943,22 @@ def load_exl3_mul1_experts(
     num_experts = len(prefixes)
     if num_experts <= 0:
         raise ValueError("EXL3 routed expert layer requires at least one expert")
+    if codebook is None:
+        probe_base = f"{prefixes[0]}.w1"
+        has_mul1 = f"{probe_base}.mul1" in loader._sources
+        has_mcg = f"{probe_base}.mcg" in loader._sources
+        if has_mcg and not has_mul1:
+            resolved_codebook = "mcg"
+        else:
+            resolved_codebook = "mul1"
+    else:
+        resolved_codebook = str(codebook).strip().lower()
+    if resolved_codebook not in EXL3_CODEBOOK_SENTINELS:
+        raise ValueError(
+            f"unsupported EXL3 expert codebook {codebook!r}; expected one of {tuple(EXL3_CODEBOOK_SENTINELS)}"
+        )
+    expected_sentinel = EXL3_CODEBOOK_SENTINELS[resolved_codebook]
+    cb_upper = resolved_codebook.upper()
     if hidden_size <= 0 or hidden_size % EXL3_HADAMARD_BLOCK_SIZE != 0:
         raise ValueError(
             f"EXL3 MUL1 experts require hidden_size divisible by 128, got {hidden_size}"
@@ -925,14 +998,14 @@ def load_exl3_mul1_experts(
     for exp_idx, prefix in enumerate(prefixes):
         for proj in ("w1", "w3", "w2"):
             base = f"{prefix}.{proj}"
-            for suffix in ("trellis", "suh", "svh", "mul1"):
+            for suffix in ("trellis", "suh", "svh", resolved_codebook):
                 key = f"{base}.{suffix}"
                 if key not in loader._sources:
                     raise ValueError(f"{layer_label}: missing EXL3 expert tensor {key}")
             t_src = loader._sources[f"{base}.trellis"]
             suh_src = loader._sources[f"{base}.suh"]
             svh_src = loader._sources[f"{base}.svh"]
-            m_src = loader._sources[f"{base}.mul1"]
+            m_src = loader._sources[f"{base}.{resolved_codebook}"]
             if t_src.dtype != torch.int16 or len(t_src.shape) != 3:
                 raise ValueError(
                     f"{base}.trellis: expected 3D int16, got {t_src.dtype} {tuple(t_src.shape)}"
@@ -972,14 +1045,14 @@ def load_exl3_mul1_experts(
                 )
             if m_src.dtype not in (torch.int32, torch.uint32, torch.int64):
                 raise ValueError(
-                    f"{base}.mul1: expected integer scalar, got {m_src.dtype}"
+                    f"{base}.{resolved_codebook}: expected integer scalar, got {m_src.dtype}"
                 )
 
     assert layer_bits is not None
     tile_i16 = 16 * layer_bits
 
     with phase(
-        loader.progress, f"Load EXL3 MUL1 K{layer_bits} experts ({layer_label})"
+        loader.progress, f"Load EXL3 {cb_upper} K{layer_bits} experts ({layer_label})"
     ):
         codes_i16 = torch.empty(
             (slots, num_experts, 3, 2, hidden_tiles, tile_i16),
@@ -1036,17 +1109,17 @@ def load_exl3_mul1_experts(
                 )
                 loader._copy(
                     sent_buf[offset, 0],
-                    loader._sources[f"{prefix}.w1.mul1"],
+                    loader._sources[f"{prefix}.w1.{resolved_codebook}"],
                     numeric=False,
                 )
                 loader._copy(
                     sent_buf[offset, 1],
-                    loader._sources[f"{prefix}.w3.mul1"],
+                    loader._sources[f"{prefix}.w3.{resolved_codebook}"],
                     numeric=False,
                 )
                 loader._copy(
                     sent_buf[offset, 2],
-                    loader._sources[f"{prefix}.w2.mul1"],
+                    loader._sources[f"{prefix}.w2.{resolved_codebook}"],
                     numeric=False,
                 )
                 loader._copy(
@@ -1080,16 +1153,16 @@ def load_exl3_mul1_experts(
             loader._session.flush()
 
             sent_masked = sent_buf.to(torch.int64) & 0xFFFFFFFF
-            if not bool(torch.all(sent_masked == EXL3_MUL1_SENTINEL)):
+            if not bool(torch.all(sent_masked == expected_sentinel)):
                 bad_pos = torch.nonzero(
-                    sent_masked != EXL3_MUL1_SENTINEL, as_tuple=False
+                    sent_masked != expected_sentinel, as_tuple=False
                 )[0]
                 bad_off, bad_proj_idx = int(bad_pos[0].item()), int(bad_pos[1].item())
                 bad_proj = ("w1", "w3", "w2")[bad_proj_idx]
                 bad_val = int(sent_masked[bad_off, bad_proj_idx].item())
                 raise ValueError(
-                    f"{prefixes[start_e + bad_off]}.{bad_proj}.mul1: expected EXL3 MUL1 sentinel "
-                    f"{EXL3_MUL1_SENTINEL:#010x}, got {bad_val:#010x}"
+                    f"{prefixes[start_e + bad_off]}.{bad_proj}.{resolved_codebook}: expected EXL3 {cb_upper} sentinel "
+                    f"{expected_sentinel:#010x}, got {bad_val:#010x}"
                 )
 
             slot_chunk = torch.empty(
@@ -1123,7 +1196,7 @@ def load_exl3_mul1_experts(
         trellis_cfg = moe.TrellisConfig.from_dict(
             {
                 "version": 2,
-                "codebook": "mul1",
+                "codebook": resolved_codebook,
                 "rate": {"granularity": "uniform"},
                 "scale": {
                     "input_scales": {"vectors": "per_expert", "gains": "none"},
@@ -1181,9 +1254,9 @@ def load_exl3_mul1_experts(
     rep = getattr(prepared, "representation", None)
     rep_val = None if rep is None else getattr(rep, "value", None)
     trellis = None if rep_val is None else getattr(rep_val, "trellis", None)
-    if trellis is None or getattr(trellis, "codebook", None) != "mul1":
+    if trellis is None or getattr(trellis, "codebook", None) != resolved_codebook:
         raise ValueError(
-            f"{layer_label}: EXL3 MUL1 preparation did not retain MUL1 TrellisWeightState"
+            f"{layer_label}: EXL3 {cb_upper} preparation did not retain {cb_upper} TrellisWeightState"
         )
     for field in ("gate_suh", "up_suh", "intermediate_rotations", "down_svh"):
         tensor = getattr(trellis, field, None)
@@ -1365,12 +1438,18 @@ def estimate_exl3_checkpoint_bytes(
     backbone_bits, draft_bits = _inspect_local_exl3_layer_bits(
         metadata, num_layers, draft_layers
     )
+    layer_bits_map = quant.get("layer_bits") if isinstance(quant.get("layer_bits"), dict) else None
     if backbone_bits is not None:
         routed_w_bytes = sum(
             3 * num_experts * hidden * inter * b // 8 for b in backbone_bits
         )
+    elif layer_bits_map is not None and all(str(i) in layer_bits_map for i in range(num_layers)):
+        routed_w_bytes = sum(
+            3 * num_experts * hidden * inter * int(layer_bits_map[str(i)]) // 8
+            for i in range(num_layers)
+        )
     else:
-        avg_bits = float(quant.get("avg_bits", 3.0))
+        avg_bits = float(quant.get("avg_bits", quant.get("bits", 3.0)))
         routed_w_bytes = int(
             round(num_layers * 3 * num_experts * hidden * inter * avg_bits / 8.0)
         )
@@ -1403,8 +1482,15 @@ def estimate_exl3_checkpoint_bytes(
         draft_w_bytes = sum(
             3 * draft_experts * hidden * inter * b // 8 for b in draft_bits
         )
+    elif layer_bits_map is not None and all(
+        str(num_layers + i) in layer_bits_map for i in range(draft_layers)
+    ):
+        draft_w_bytes = sum(
+            3 * draft_experts * hidden * inter * int(layer_bits_map[str(num_layers + i)]) // 8
+            for i in range(draft_layers)
+        )
     else:
-        mtp_bits = float(quant.get("mtp_bits", 4.0))
+        mtp_bits = float(quant.get("mtp_bits", quant.get("bits", 4.0)))
         draft_w_bytes = int(
             round(draft_layers * 3 * draft_experts * hidden * inter * mtp_bits / 8.0)
         )
@@ -1426,6 +1512,13 @@ def estimate_exl3_checkpoint_bytes(
         + vocab * markov_rank * 2
     )
     draft_confidence_head_bytes = (hidden + markov_rank) * 2
+    non_routed_fp8 = isinstance(quant.get("non_routed_quantization"), dict)
+    engram_format_raw = str(quant.get("engram_embed_format", "fp8")).strip().lower()
+    engram_format = "int4_fp16s32" if engram_format_raw == "int4_fp16s32" else "fp8"
+    engram_row_bytes = 144 if engram_format == "int4_fp16s32" else 264
+    engram_host_bytes = sum(
+        int(rows) * engram_row_bytes for rows in text.get("engram_num_embeddings", ())
+    )
     return Exl3CheckpointBytes(
         backbone_sharded_group_bytes=backbone_sharded_group_bytes,
         backbone_sharded_head_bytes=backbone_sharded_head_bytes,
@@ -1449,4 +1542,9 @@ def estimate_exl3_checkpoint_bytes(
         o_groups=o_groups,
         o_lora_rank=o_rank,
         group_width=group_width,
+        num_experts=num_experts,
+        backbone_routed_weight_bytes=routed_w_bytes,
+        non_routed_fp8=non_routed_fp8,
+        engram_format=engram_format,
+        engram_host_bytes=engram_host_bytes,
     )

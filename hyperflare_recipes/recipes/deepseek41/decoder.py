@@ -89,6 +89,67 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import declare, register_finalizer
 
+from .exl3_parked.experts import (
+    Exl3Experts,
+    PreparedExl3Experts,
+    shared_side as _exl3_shared_side,
+)
+
+
+def _is_exl3_xmoe_weights(experts) -> bool:
+    return isinstance(experts, Exl3Experts)
+
+
+def _is_exl3_xmoe_prepared(prepared) -> bool:
+    return isinstance(prepared, PreparedExl3Experts)
+
+
+def _prepare_routed_experts(
+    source,
+    experts,
+    ids,
+    weights,
+    output,
+    *,
+    session,
+    name,
+    workspace,
+    router_plan=None,
+    limit: float = 10.0,
+    a_scales=None,
+    reserve_sms=0,
+    skip_zero_scatter: bool = False,
+    async_csf_decode: bool = False,
+):
+    if _is_exl3_xmoe_weights(experts):
+        return PreparedExl3Experts(
+            source,
+            experts,
+            ids,
+            weights,
+            output,
+            session=session,
+            name=name,
+            workspace=workspace,
+            router_plan=router_plan,
+            limit=limit,
+        )
+    kw = dict(
+        session=session,
+        name=name,
+        workspace=workspace,
+        router_plan=router_plan,
+        reserve_sms=reserve_sms,
+    )
+    if a_scales is not None:
+        kw["a_scales"] = a_scales
+    if skip_zero_scatter:
+        kw["skip_zero_scatter"] = skip_zero_scatter
+    if async_csf_decode:
+        kw["async_csf_decode"] = async_csf_decode
+    return PreparedRoutedExperts(source, experts, ids, weights, output, **kw)
+
+
 from .attention import (
     AttentionGeometry,
     AttentionIndices,
@@ -3632,6 +3693,7 @@ class PreparedLayer:
                 else (mode in ("decode", "verify") or _mega_prefill_ok)
             )
             and not (self.row_shard_dma or self.row_shard_roce or self.pipelined_ffn)
+            and not _is_exl3_xmoe_weights(weights.experts.experts)
             and steering is None
         )
         _mega_fits_full_layer = (
@@ -4498,7 +4560,7 @@ class PreparedLayer:
                 if reserve_sms is None
                 else reserve_sms
             )
-            self.experts = PreparedRoutedExperts(
+            self.experts = _prepare_routed_experts(
                 ffn_experts_source,
                 weights.experts.experts,
                 s.router.ids[:h],
@@ -4508,6 +4570,7 @@ class PreparedLayer:
                 name=name + ".experts",
                 workspace=workspace,
                 router_plan=self.router.plan,
+                limit=text["swiglu_limit"],
                 a_scales=ffn_experts_scales,
                 reserve_sms=dma_reserve_sms,
                 skip_zero_scatter=self._preinit_scatter_requested,
@@ -5068,7 +5131,7 @@ class PreparedLayer:
                     name=name + ".ffn_meta",
                 )
             roce_reserve_sms = _roce_reserve_sms(runtime) if workspace.overlap else 0
-            self.experts = PreparedRoutedExperts(
+            self.experts = _prepare_routed_experts(
                 ffn_experts_source,
                 weights.experts.experts,
                 s.router.ids,
@@ -5078,6 +5141,7 @@ class PreparedLayer:
                 name=name + ".experts",
                 workspace=workspace,
                 router_plan=self.router.plan,
+                limit=text["swiglu_limit"],
                 a_scales=ffn_experts_scales,
                 reserve_sms=roce_reserve_sms,
             )
@@ -5192,7 +5256,7 @@ class PreparedLayer:
                 if reserve_sms is None
                 else reserve_sms
             )
-            self.experts = PreparedRoutedExperts(
+            self.experts = _prepare_routed_experts(
                 ffn_hc_scratch.normalized,
                 weights.experts.experts,
                 router_scratch.ids,
@@ -5202,6 +5266,7 @@ class PreparedLayer:
                 name=name + ".experts",
                 workspace=workspace,
                 router_plan=self.router.plan,
+                limit=text["swiglu_limit"],
                 reserve_sms=pipelined_reserve_sms,
             )
             shared_scratch = s.shared.rows(h)
@@ -5361,7 +5426,7 @@ class PreparedLayer:
                 self.attention_reduce = None
                 self.router_projection = None
                 self.router = None
-                self.experts = PreparedRoutedExperts(
+                self.experts = _prepare_routed_experts(
                     s.ffn_hc.normalized,
                     weights.experts.experts,
                     s.router.ids,
@@ -5371,6 +5436,7 @@ class PreparedLayer:
                     name=name + ".experts",
                     workspace=workspace,
                     router_plan=None,
+                    limit=text["swiglu_limit"],
                     reserve_sms=0 if reserve_sms is None else reserve_sms,
                 )
                 self.cute_megakernel = PreparedDS41TrellisMXLayerMegakernel(
@@ -5467,7 +5533,7 @@ class PreparedLayer:
                         image_mask=self.image_mask,
                         num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
                     )
-                    self.experts = PreparedRoutedExperts(
+                    self.experts = _prepare_routed_experts(
                         s.ffn_hc.normalized,
                         weights.experts.experts,
                         s.router.ids,
@@ -5477,6 +5543,7 @@ class PreparedLayer:
                         name=name + ".experts",
                         workspace=workspace,
                         router_plan=self.router.plan,
+                        limit=text["swiglu_limit"],
                         reserve_sms=0 if reserve_sms is None else reserve_sms,
                     )
                 if self.split_mhc:
@@ -5541,13 +5608,24 @@ class PreparedLayer:
                         and workspace.overlap
                     ):
                         rows = s.ffn_hc.normalized.shape[0]
-                        self.concurrent_shared = ConcurrentSharedExpert(
-                            self.shared,
-                            parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
-                            session=session,
-                            workspace=workspace,
-                            defer_launch=(rows <= 4) or (rows > 64),
-                        )
+                        if _is_exl3_xmoe_prepared(self.experts):
+                            if _exl3_shared_side():
+                                # Overlap shared expert only with router + top-k, never xmoe's grid barrier.
+                                self.concurrent_shared = ConcurrentSharedExpert(
+                                    self.shared,
+                                    parallel_plans=(self.router_projection.plan, self.router.plan),
+                                    session=session,
+                                    workspace=workspace,
+                                    defer_launch=False,
+                                )
+                        else:
+                            self.concurrent_shared = ConcurrentSharedExpert(
+                                self.shared,
+                                parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
+                                session=session,
+                                workspace=workspace,
+                                defer_launch=(rows <= 4) or (rows > 64),
+                            )
                     elif (
                         mode == "prefill"
                         and device.type == "cuda"
@@ -5555,6 +5633,7 @@ class PreparedLayer:
                         and s.ffn_hc.normalized.shape[0] <= 128
                         and isinstance(workspace, ScratchArena)
                         and workspace.overlap
+                        and not _is_exl3_xmoe_prepared(self.experts)
                     ):
                         from hyperflare_recipes.components import side_streams
 
@@ -10305,6 +10384,10 @@ class PreparedLayer:
         prequant_kw = {"prequant_a_values": prequant_v, "prequant_a_scales": prequant_s} if prequant_v is not None else {}
         if has_draft_ctx and getattr(self.experts, "accepts_draft_ctx", False):
             prequant_kw["has_draft_ctx"] = True
+        early_shared = None
+        if _is_exl3_xmoe_prepared(self.experts) and self.concurrent_shared is not None and pending is not None:
+            early_shared = self.concurrent_shared.finish(pending, ids)
+            prequant_kw["after"] = early_shared
         routed = self.experts(
             normalized,
             ids,
@@ -10320,7 +10403,11 @@ class PreparedLayer:
             p_eng_handoff.append(joined_blk0)
             packed_blk0_dep = p_eng_b0.proj_block_dep(joined_blk0)
         if pending_ffn_hc is not None:
-            shared = self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
+            shared = (
+                early_shared
+                if early_shared is not None
+                else (self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed))
+            )
             if steering is not None:
                 shared = steer_shared_expert(shared, steering, token_scale)
             post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, shared)
@@ -10353,7 +10440,11 @@ class PreparedLayer:
                     else self.mlp_reduce(summed, **ar_live_kw)
                 )
         else:
-            shared = self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
+            shared = (
+                early_shared
+                if early_shared is not None
+                else (self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed))
+            )
             if steering is not None:
                 shared = steer_shared_expert(shared, steering, token_scale)
             mlp_deps = (packed_blk0_dep,) if packed_blk0_dep is not None else ()

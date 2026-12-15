@@ -225,6 +225,91 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: f"resident max concurrency {v}" if v is not None else None,
         in_dict=False,
     )
+    exl3_hot_experts: int | None = param(
+        None,
+        flag="--exl3-hot-experts",
+        metavar="N",
+        value_type=int,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        help="target VRAM hot EXL3 experts per parked layer (e.g. 328..333); enables split VRAM/pinned-host EXL3 parking",
+        status_label=lambda v: f"EXL3 parked hot={v}" if v is not None else None,
+        in_dict=False,
+    )
+    exl3_resident_layers: str | None = param(
+        None,
+        flag="--exl3-resident-layers",
+        metavar="LAYERS",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        help="comma-separated EXL3 backbone layers kept fully resident in VRAM when parked (default '0,1,5')",
+        status_label=lambda v: f"EXL3 resident layers={v}" if v else None,
+        in_dict=False,
+    )
+    exl3_global_hot_budget: bool = param(
+        True,
+        flag="--exl3-global-hot-budget",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="on",
+        help="allocate parked EXL3 hot expert slots globally across parked layers",
+        in_dict=False,
+    )
+    exl3_resident_backend: str = param(
+        "b12x_w4a16",
+        flag="--exl3-resident-backend",
+        choices=("b12x_w4a16", "xmoe"),
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="b12x_w4a16",
+        help="kernel backend for resident EXL3 backbone layers and DSpark draft layers (b12x_w4a16 or xmoe)",
+        status_label=lambda v: f"EXL3 resident backend={v}" if v != "b12x_w4a16" else None,
+        in_dict=False,
+    )
+    exl3_prefill_mode: str = param(
+        "do_fp16",
+        flag="--exl3-prefill-mode",
+        choices=("do_fp16", "do_i8", "group"),
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="do_fp16",
+        help="prefill MoE kernel for parked EXL3 layers (do_fp16 default, do_i8 INT8 S8B A/B, or group)",
+        status_label=lambda v: f"EXL3 prefill={v}" if v != "do_fp16" else None,
+        in_dict=False,
+    )
+    exl3_plan_path: str | None = param(
+        None,
+        flag="--exl3-plan-path",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        help="optional path to plan-1214 JSON for hybrid EXL3 expert ranking",
+        in_dict=False,
+    )
+    exl3_order_dir: str | None = param(
+        None,
+        flag="--exl3-order-dir",
+        metavar="DIR",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        help="optional directory of legacy expert-routes-rank0-layer*.json files for hybrid EXL3 ranking",
+        in_dict=False,
+    )
+    engram_tables_dir: str | None = param(
+        None,
+        flag="--engram-tables-dir",
+        metavar="DIR",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        help="optional checkpoint directory supplying Engram embedding tables (e.g. stock 1214 FP8 Engram)",
+        status_label=lambda v: f"Engram tables ({Path(v).name})" if v else None,
+        in_dict=False,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host SM121
     # (GB10, 1 GPU/host over RoCE) uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
@@ -281,6 +366,36 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.vocabulary_parallel_sampling and self.draft_quantization.markov_head_quantization == "nvfp4":
             raise ValueError("vocabulary-parallel sampling requires BF16 or row-scaled FP8 Markov weights")
 
+    def _resolved_exl3_hot_experts(self) -> int | None:
+        from .exl3_parked.ranking import resolve_exl3_hot_experts
+
+        return resolve_exl3_hot_experts(self.exl3_hot_experts)
+
+    def _resolved_exl3_resident_layers(self) -> str | None:
+        from .exl3_parked.ranking import resolve_exl3_resident_layers
+
+        return resolve_exl3_resident_layers(self.exl3_resident_layers)
+
+    def _resolved_exl3_global_hot_budget(self) -> bool:
+        from .exl3_parked.ranking import resolve_exl3_global_hot_budget
+
+        return resolve_exl3_global_hot_budget(self.exl3_global_hot_budget)
+
+    def _resolved_exl3_resident_backend(self) -> str:
+        from .exl3_parked.ranking import resolve_exl3_resident_backend
+
+        return resolve_exl3_resident_backend(self.exl3_resident_backend)
+
+    def _resolved_exl3_prefill_mode(self) -> str:
+        from .exl3_parked.ranking import resolve_exl3_prefill_mode
+
+        return resolve_exl3_prefill_mode(self.exl3_prefill_mode)
+
+    def _resolved_engram_tables_dir(self) -> str | None:
+        from .exl3_parked.ranking import resolve_engram_tables_dir
+
+        return resolve_engram_tables_dir(self.engram_tables_dir)
+
     @staticmethod
     def _is_single_gpu_probe(gpus: tuple[Any, ...]) -> bool:
         """Return whether ``gpus`` is Ignition auto-selection probing one device (replicated or TP=1)."""
@@ -315,6 +430,11 @@ class DeepSeek41Parameters(RecipeParameters):
         offload_enabled = bool(self.tiered_moe_offload.enabled)
         shared_extents = bool(not offload_enabled and self.tiered_moe_offload.uses_shared_extents)
         spec = self.speculation
+        is_exl3_parked = bool(
+            (context is None or _is_exl3_checkpoint(context.checkpoint))
+            and self._resolved_exl3_hot_experts() is not None
+            and self._resolved_exl3_hot_experts() < 384
+        )
         return DeepSeek41TP3Policy.resolve(
             world_size=world,
             prefill_chunk_size=self.prefill_chunk,
@@ -332,6 +452,7 @@ class DeepSeek41Parameters(RecipeParameters):
             shared_extents=shared_extents,
             multi_tp=multi_tp,
             trellismx=is_trellismx,
+            exl3_parked=is_exl3_parked,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
         )
@@ -530,6 +651,15 @@ class DeepSeek41Parameters(RecipeParameters):
             # Mark SM103 probes non-fitting during automatic selection on mixed hosts.
             return max(headroom_bytes, max(gpu.free_bytes for gpu in context.gpus) + 1)
         if (
+            _is_exl3_checkpoint(context.checkpoint)
+            and context.world_size == 2
+            and self._resolved_exl3_hot_experts() is not None
+            and self._resolved_exl3_hot_experts() < 384
+        ):
+            # TP=2 parked EXL3 on 95.1 GiB ECC-OFF GPUs dials HOT=328..333 to reserve explicit
+            # physical headroom via _TUNING_GROWTH_BYTES; drop base planning headroom.
+            return 0
+        if (
             not self.tiered_moe_offload.enabled
             and context.world_size == 2
             and _trellismx_sidecar_bytes(context.checkpoint) is not None
@@ -579,7 +709,11 @@ class DeepSeek41Parameters(RecipeParameters):
             # preserve checkpoint-specific rank costs (such as EXL3/TrellisMX TP1/TP2 graph budgets).
             costs = context.checkpoint.ranks[context.world_size]
         costs = super().adjust_rank_costs(costs, context)
-        if context.world_size is None or _is_exl3_checkpoint(context.checkpoint):
+        if context.world_size is None:
+            return costs
+        is_exl3 = _is_exl3_checkpoint(context.checkpoint)
+        is_exl3_parked = is_exl3 and self._resolved_exl3_hot_experts() is not None and self._resolved_exl3_hot_experts() < 384
+        if is_exl3 and not is_exl3_parked:
             return costs
         policy = self.resolve_policy(context)
         if policy.memory.graph_overhead_bytes is not None:
@@ -605,6 +739,7 @@ class DeepSeek41Parameters(RecipeParameters):
             weights_bytes = offload_params.adjust_weights_bytes(base, context)
         else:
             weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        policy = self.resolve_policy(context) if context.world_size is not None else None
         exl3_estimate = getattr(context.checkpoint, "exl3_estimate", None)
         if exl3_estimate is not None and context.world_size is not None:
             is_dfly2 = self.speculation is not None and self.speculation.method == "dfly2"
@@ -614,7 +749,16 @@ class DeepSeek41Parameters(RecipeParameters):
                 and not self.tiered_moe_offload.enabled
                 and self.prefill_chunk >= 512
                 and (not self.multi_host or self.row_shard_prefill)
+                and (policy is None or policy.memory.engram_full_projection)
             )
+            parked_hot = self._resolved_exl3_hot_experts()
+            parked_res_layers: int | None = None
+            if parked_hot is not None and parked_hot < getattr(exl3_estimate, "num_experts", 384):
+                from .exl3_parked.ranking import parse_resident_layers
+
+                parked_res_layers = len(parse_resident_layers(self._resolved_exl3_resident_layers()))
+            else:
+                parked_hot = None
             weights_bytes = exl3_estimate.rank_weights_bytes(
                 context.world_size,
                 include_dspark=include_dspark,
@@ -630,12 +774,15 @@ class DeepSeek41Parameters(RecipeParameters):
                     include_dspark and self.speculation is not None and self.speculation.draft_tokens > 0
                 ),
                 include_vision=True,
+                parked_resident_layers=parked_res_layers,
+                parked_hot_experts=parked_hot,
             )
             if is_dfly2:
                 dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
                 assert dfly2_draft is not None
                 weights_bytes += -(-dfly2_draft // context.world_size)
-        policy = self.resolve_policy(context) if context.world_size is not None else None
+            if parked_hot is not None and policy is not None and policy.memory.host_offload_bytes:
+                weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
         if exl3_estimate is None and policy is not None and policy.memory.host_offload_bytes:
             weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
         if self.row_shard_attention and context.world_size is not None:

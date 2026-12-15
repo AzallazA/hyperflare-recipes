@@ -41,7 +41,7 @@ from ignition.preparation.rebuild_manifest import (
 _UNSET = object()
 
 
-@weight_container(('router', 'correction', 'experts', 'expert_trellis', 'shared', 'vision_correction'))
+@weight_container(('router', 'correction', 'experts', 'expert_trellis', 'shared', 'vision_correction', 'hot_map'))
 @dataclass(frozen=True)
 class ExpertWeights:
     router: torch.Tensor
@@ -50,6 +50,7 @@ class ExpertWeights:
     shared: MLPWeights
     vision_correction: torch.Tensor | None = None
     expert_trellis: object = None
+    hot_map: torch.Tensor | None = None
 
 
 @weight_container(('attention', 'experts', 'residual', 'engram'))
@@ -166,7 +167,8 @@ class ModelWeights:
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
-             host_allocator=None, policy=None, peers=None):
+             host_allocator=None, policy=None, peers=None,
+             exl3_plan=None, exl3_resident_backend="b12x_w4a16", exl3_prefill_mode="do_fp16"):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -186,7 +188,10 @@ class ModelWeights:
                                  host_allocator=host_allocator,
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
-                                 peers=peers) as loader:
+                                 peers=peers,
+                                 exl3_plan=exl3_plan,
+                                 exl3_resident_backend=exl3_resident_backend,
+                                 exl3_prefill_mode=exl3_prefill_mode) as loader:
             if park_embedding:
                 with _parking_pool():
                     embedding = _park_on_host(
@@ -263,13 +268,17 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
-                 host_allocator=None, policy=None, row_shard_attention=False, peers=None):
+                 host_allocator=None, policy=None, row_shard_attention=False, peers=None,
+                 exl3_plan=None, exl3_resident_backend="b12x_w4a16", exl3_prefill_mode="do_fp16"):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         from .exl3 import Exl3DequantCache
 
         self.config = ModelConfig.load(manifest.metadata_path)
         self.dspark = dspark
+        self.exl3_plan = exl3_plan
+        self.exl3_resident_backend = str(exl3_resident_backend or "b12x_w4a16").strip().lower()
+        self.exl3_prefill_mode = str(exl3_prefill_mode or "do_fp16").strip().lower()
         self.expert_scale_compression = expert_scale_compression
         if self.config.is_exl3:
             self.trellismx_source = None
@@ -495,6 +504,47 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def load_experts(self, prefixes, interval, *, scale_compression=..., layer=None, draft=False):
         text = self.config.text
         if getattr(self.config, "is_exl3", False):
+            plan = getattr(self, "exl3_plan", None)
+            is_parked = (
+                not draft
+                and plan is not None
+                and layer is not None
+                and not plan.is_resident(layer)
+            )
+            if is_parked:
+                from .exl3_parked.experts import load_exl3_parked_experts
+
+                bank_order = plan.bank_orders[layer]
+                ordered_prefixes = [prefixes[e] for e in bank_order]
+                hot_map = persistent_copy(
+                    torch.tensor(plan.hot_maps[layer], dtype=torch.int32, device=self.device)
+                )
+                return load_exl3_parked_experts(
+                    self,
+                    ordered_prefixes,
+                    rank=self.shard.rank,
+                    world=self.shard.world_size,
+                    layer=layer,
+                    hot_rows=plan.hot_rows_for(layer),
+                    host_allocator=self._host_allocator,
+                    codebook="mul1",
+                    prefill_mode_override=getattr(self, "exl3_prefill_mode", "do_fp16"),
+                    hot_map=hot_map,
+                )
+            if getattr(self, "exl3_resident_backend", "b12x_w4a16") == "xmoe":
+                from .exl3_parked.experts import load_exl3_parked_experts
+
+                return load_exl3_parked_experts(
+                    self,
+                    prefixes,
+                    rank=self.shard.rank,
+                    world=self.shard.world_size,
+                    layer=layer,
+                    hot_rows=len(prefixes),
+                    host_allocator=None,
+                    codebook=None,
+                    prefill_mode_override=getattr(self, "exl3_prefill_mode", "do_fp16"),
+                )
             from .exl3 import load_exl3_mul1_experts
 
             return load_exl3_mul1_experts(
@@ -663,16 +713,21 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         shared = MLPWeights(self.load_linear_group((ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
             row_ranges=(interval, interval)), shared_down)
         expert_trellis = None
+        expert_hot_map = getattr(experts, "hot_map", None)
         if getattr(self.config, "is_exl3", False):
-            rep = getattr(experts, "representation", None)
-            rep_val = None if rep is None else getattr(rep, "value", None)
-            expert_trellis = None if rep_val is None else getattr(rep_val, "trellis", None)
-            if expert_trellis is None:
-                raise ValueError(f"{ffn}: EXL3 MUL1 preparation did not retain TrellisWeightState")
+            from .exl3_parked.experts import Exl3Experts
+
+            if not isinstance(experts, Exl3Experts):
+                rep = getattr(experts, "representation", None)
+                rep_val = None if rep is None else getattr(rep, "value", None)
+                expert_trellis = None if rep_val is None else getattr(rep_val, "trellis", None)
+                if expert_trellis is None:
+                    raise ValueError(f"{ffn}: EXL3 MUL1 preparation did not retain TrellisWeightState")
         routed = ExpertWeights(self.load_tensor(ffn + ".gate.weight"),
             self.load_tensor(ffn + ".gate.bias"), experts, shared,
             self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None else None,
-            expert_trellis=expert_trellis)
+            expert_trellis=expert_trellis,
+            hot_map=expert_hot_map)
         residual = {name: self.load_tensor(prefix + "." + name) for name in (
             "hc_attn_fn", "hc_attn_base", "hc_attn_scale", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale",
             "attn_norm.weight", "ffn_norm.weight")}
@@ -1171,6 +1226,18 @@ def annotate_deepseek41_weights(
             expected_k=local_intermediate,
         )
         def _annotate_mul1_trellis(expert_weights: ExpertWeights) -> bool:
+            from .exl3_parked.experts import Exl3Experts
+
+            if isinstance(expert_weights.experts, Exl3Experts):
+                bank = expert_weights.experts
+                _annotate_tree(bank.hot_trellis, opaque)
+                _annotate_tree(bank.cold_trellis, opaque)
+                _annotate_tree(bank.suh, opaque)
+                _annotate_tree(bank.svh, opaque)
+                annotate_partition(bank.pointer_slab, opaque)
+                if expert_weights.hot_map is not None:
+                    annotate_partition(expert_weights.hot_map, replicated)
+                return True
             impl = getattr(expert_weights.experts, "_impl", None)
             rep = None if impl is None else getattr(impl, "representation", None)
             rep_val = None if rep is None else getattr(rep, "value", None)
@@ -1178,8 +1245,8 @@ def annotate_deepseek41_weights(
             if trellis is None and rep_val is not None:
                 trellis = getattr(rep_val, "trellis", None)
             is_mul1 = (
-                getattr(trellis, "codebook", None) == "mul1"
-                or getattr(rep_val, "trellis_codebook", None) == "mul1"
+                getattr(trellis, "codebook", None) in ("mul1", "mcg")
+                or getattr(rep_val, "trellis_codebook", None) in ("mul1", "mcg")
             )
             if not is_mul1:
                 return False
