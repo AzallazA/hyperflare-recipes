@@ -99,6 +99,7 @@ from .dcp import (
     DCPContext,
     DCPShards,
     DCP_BLOCK_TOPK,
+    DCP_GATHER_MAX_ROWS,
     DCP_TOPK,
     NVFP4_LATENT_RECORD_BYTES,
     align_dcp_context,
@@ -2529,11 +2530,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             from b12x.comm.pcie.pcie_dcp_kv_gather import PCIeDCPKVGather
             from b12x.comm.pcie.pcie_dcp_topk import PCIeDCPTopKOwnerExchange
 
-            dcp_max_rows = max(config.decode_tokens, 96)
+            dcp_topk_max_rows = max(config.decode_tokens, 96)
+            dcp_gather_max_rows = max(config.decode_tokens, DCP_GATHER_MAX_ROWS)
             dcp_kv_gather = PCIeDCPKVGather.from_exchange_group(
                 exchange_group=group,
                 device=device,
-                max_rows=dcp_max_rows,
+                max_rows=dcp_gather_max_rows,
                 topk=DCP_TOPK,
                 record_bytes=NVFP4_LATENT_RECORD_BYTES,
                 stream_affine=False,
@@ -2542,7 +2544,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             dcp_topk_512 = PCIeDCPTopKOwnerExchange.from_exchange_group(
                 exchange_group=group,
                 device=device,
-                max_rows=dcp_max_rows,
+                max_rows=dcp_topk_max_rows,
                 topk=DCP_TOPK,
                 stream_affine=False,
                 ipc=small_ipc,
@@ -2550,7 +2552,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             dcp_topk_2048 = PCIeDCPTopKOwnerExchange.from_exchange_group(
                 exchange_group=group,
                 device=device,
-                max_rows=dcp_max_rows,
+                max_rows=dcp_topk_max_rows,
                 topk=DCP_BLOCK_TOPK,
                 stream_affine=False,
                 ipc=small_ipc,

@@ -88,6 +88,7 @@ from .dcp import (
     dcp_force_newest_rows,
     dcp_local_record_counts,
     dcp_local_slots,
+    dcp_tile_rows,
     filter_expand_dcp_blocks_tensor,
     group_records_for_ratio,
 )
@@ -2876,13 +2877,8 @@ class PreparedAttention:
         if self.dcp_enabled:
             if self.row_shard_attention:
                 self.dcp_tiled_mla = True
-                self.dcp_mla_tile_rows = min(self.shard_tokens, DCP_RSA_TILE_ROWS)
+                self.dcp_mla_tile_rows = dcp_tile_rows(self.shard_tokens, DCP_RSA_TILE_ROWS)
                 self.dcp_gather_rows = self.dcp_mla_tile_rows * self.dcp_context.degree
-                if self.shard_tokens % self.dcp_mla_tile_rows != 0:
-                    raise ValueError(
-                        f"DCP row-shard attention requires shard_tokens ({self.shard_tokens}) "
-                        f"divisible by tile_rows ({self.dcp_mla_tile_rows})"
-                    )
                 if self.dcp_gather_rows > self.dcp_context.max_gather_rows:
                     raise ValueError(
                         f"DCP row-shard gather rows ({self.dcp_gather_rows}) exceed "
@@ -2901,14 +2897,9 @@ class PreparedAttention:
                     )
                 )
                 record_numeric_tensor(self._dcp_local_flat_slots)
-            elif mla_tokens > self.dcp_context.max_gather_rows:
+            elif tokens > self.dcp_context.max_gather_rows or pipelined_mode in ("full", "mla_wo"):
                 self.dcp_tiled_mla = True
-                self.dcp_mla_tile_rows = DCP_PREFILL_TILE_ROWS
-                if mla_tokens % self.dcp_mla_tile_rows != 0:
-                    raise ValueError(
-                        f"DCP tiled prefill requires mla_tokens ({mla_tokens}) "
-                        f"divisible by tile_rows ({self.dcp_mla_tile_rows})"
-                    )
+                self.dcp_mla_tile_rows = dcp_tile_rows(mla_tokens, DCP_PREFILL_TILE_ROWS)
                 self.dcp_gather_rows = self.dcp_mla_tile_rows
             else:
                 self.dcp_tiled_mla = False

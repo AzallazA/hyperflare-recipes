@@ -169,7 +169,7 @@ from .attention import (
     query_dep_tensor,
 )
 from .config import DFly2Config
-from .dcp import DCP_PREFILL_TILE_ROWS, DCP_RSA_TILE_ROWS
+from .dcp import DCP_PREFILL_TILE_ROWS, DCP_RSA_TILE_ROWS, dcp_tile_rows
 from .decoder_prefill import PreparedDecoderSuffix
 from .draft_feedback import concatenate_stream_means
 from .engram import (
@@ -11452,15 +11452,20 @@ class PreparedDecoder:
                     if layer_rsa_dcp
                     else (layer_tokens // 2 if pipelined_attn in ("full", "mla_wo") else layer_tokens)
                 )
-                layer_is_tiled = bool(layer_rsa_dcp or layer_mla_tok > dcp_context.max_gather_rows)
+                layer_is_tiled = bool(
+                    layer_rsa_dcp
+                    or layer_tokens > dcp_context.max_gather_rows
+                    or pipelined_attn in ("full", "mla_wo")
+                )
                 if layer_is_tiled:
                     layer_dcp_slot = dcp_next_slot
                     if layer_rsa_dcp:
-                        dcp_tile = min(self.shard_tokens, DCP_RSA_TILE_ROWS)
+                        dcp_tile = dcp_tile_rows(self.shard_tokens, DCP_RSA_TILE_ROWS)
                         dcp_calls = 2 * (self.shard_tokens // dcp_tile)
                     else:
                         dcp_halves = 2 if pipelined_attn in ("full", "mla_wo") else 1
-                        dcp_calls = dcp_halves * (layer_mla_tok // DCP_PREFILL_TILE_ROWS)
+                        dcp_tile = dcp_tile_rows(layer_mla_tok, DCP_PREFILL_TILE_ROWS)
+                        dcp_calls = dcp_halves * (layer_mla_tok // dcp_tile)
                     dcp_next_slot = (dcp_next_slot + dcp_calls) & 1
                 elif "index_q" in layer.attention:
                     layer_dcp_slot = dcp_next_slot

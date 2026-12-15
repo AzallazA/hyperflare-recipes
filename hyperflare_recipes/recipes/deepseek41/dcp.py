@@ -58,8 +58,21 @@ DCP_BLOCK_TOPK = 2048
 DCP_BLOCK_SIZE = 8
 DCP_GROUP_BLOCKS = GROUP_TOKENS // DCP_BLOCK_SIZE  # 2 aligned 8-record blocks per chunk
 DCP_GATHER_INDEXED_PAGE_SIZE = 64
-DCP_PREFILL_TILE_ROWS = 64
-DCP_RSA_TILE_ROWS = 32  # 32 * 3 = 96 <= DEFAULT_MAX_ROWS
+DCP_PREFILL_TILE_ROWS = 512
+DCP_RSA_TILE_ROWS = 256  # 256 * 3 = 768 rows => 216 MiB ping-pong Memory::Peer scratch
+DCP_GATHER_MAX_ROWS = DCP_RSA_TILE_ROWS * 3
+
+
+def dcp_tile_rows(total_rows: int, max_tile: int) -> int:
+    """Return the largest positive divisor of ``total_rows`` not exceeding ``max_tile``."""
+    n = int(total_rows)
+    cap = min(n, int(max_tile))
+    if n <= 0 or cap <= 0:
+        raise ValueError(f"total_rows ({total_rows}) and max_tile ({max_tile}) must be positive")
+    for cand in range(cap, 0, -1):
+        if n % cand == 0:
+            return cand
+    return 1
 
 _KV_GATHER_OWNERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _KV_GATHER_HANDLES = itertools.count()
@@ -621,6 +634,7 @@ __all__ = [
     "DCP_BLOCK_SIZE",
     "DCP_BLOCK_TOPK",
     "DCP_GATHER_INDEXED_PAGE_SIZE",
+    "DCP_GATHER_MAX_ROWS",
     "DCP_GROUP_BLOCKS",
     "DCP_PREFILL_TILE_ROWS",
     "DCP_RSA_TILE_ROWS",
@@ -635,6 +649,7 @@ __all__ = [
     "dcp_force_newest_rows",
     "dcp_local_record_counts",
     "dcp_local_slots",
+    "dcp_tile_rows",
     "dcp_topk_merge_reference",
     "filter_expand_dcp_blocks",
     "filter_expand_dcp_blocks_tensor",
