@@ -15,6 +15,7 @@ from .experts import (
     load_exl3_parked_experts,
     normalize_prefill_mode,
     prefill_mode,
+    transient_scratch,
 )
 from .ranking import (
     DEFAULT_LEGACY_ORDER_DIR,
@@ -58,4 +59,5 @@ __all__ = [
     "normalize_prefill_mode",
     "parse_resident_layers",
     "prefill_mode",
+    "transient_scratch",
 ]

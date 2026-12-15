@@ -96,6 +96,12 @@ def _wo_a_tiled_layer_bytes(
 ) -> int:
     """Extra resident bytes retained by ``b12x`` tiled WO-A decode storage for one layer."""
     # Matches b12x/gemm/_shared/wo_mxfp8.py:pack_fp8_block_scaled_weight_mxfp8.
+    try:
+        from b12x.gemm._shared.wo_mxfp8 import wo_values_tiled_enabled
+    except ImportError:
+        wo_values_tiled_enabled = None
+    if wo_values_tiled_enabled is not None and not wo_values_tiled_enabled():
+        return 0
     if (local_groups, o_lora_rank, group_width) == (4, 1024, 4096):
         return local_groups * o_lora_rank * group_width
     return 0

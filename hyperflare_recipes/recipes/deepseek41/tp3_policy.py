@@ -593,6 +593,7 @@ class DeepSeek41TP3Policy:
             use_vp = bool(vocabulary_parallel_sampling)
             use_rsa = bool(row_shard_prefill and row_shard_attention)
             use_rs = bool(row_shard_prefill and stream_overlap)
+            sharded = world > 1
             tight_exl3 = bool(
                 exl3_parked
                 and world == 2
@@ -621,12 +622,12 @@ class DeepSeek41TP3Policy:
                 rep_wob=False,
                 engram_projection_gather=tight_exl3 and use_rs,
                 engram_full_projection=(not tight_exl3) or use_rs,
-                peer_slab=True,
+                peer_slab=sharded,
                 compact_oneshot=True,
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
-                graph_overhead_bytes=(2 << 30) if tight_exl3 else None,
+                graph_overhead_bytes=(1 << 30) if tight_exl3 else None,
                 tight_vram_export=tight_exl3,
                 indexer_bench_mib=32 if tight_exl3 else 96,
                 tuning_growth_mib=1152 if tight_exl3 else None,
@@ -647,6 +648,16 @@ class DeepSeek41TP3Policy:
                 prefill_strided_ffn_a=False,
                 async_csf_decode=False,
                 wo_micro_chunk=True,
+                engram_proj_stream_dual=tight_exl3 and use_rs,
+                engram_proj_blocks=4,
+                engram_views3_k6144=tight_exl3 and use_rs,
+                engram_dma_opt=use_rs,
+                engram_fused_layout=tight_exl3 and use_rs,
+                engram_quad_quant=tight_exl3 and use_rs,
+                engram_prefill_chunk_rows=4096 if tight_exl3 else 6144,
+                engram_chunk_rows=768 if tight_exl3 else 0,
+                engram_split_mb_pool=use_rs,
+                engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
                 staged_row_shard_max_tokens=0,
@@ -666,7 +677,16 @@ class DeepSeek41TP3Policy:
                 qkv_sk5_max_m=64,
                 qb_tile_n=128,
                 fuse_window_writer=True,
+                hoist_decode_l1_engram=sharded,
+                engram_side_layers=frozenset({1, 14}) if sharded else frozenset(),
+                engram_side_split=sharded,
+                engram2_dsa_overlap=sharded,
+                engram2_stage1_layer=10 if sharded else None,
+                engram2_stage2_layer=13 if sharded else None,
+                l0_engram_post_megakernel=sharded,
+                engram_low_prio_mode="after_q_b",
                 index_side_stream=True,
+                dsa_r2_hoist_kva=True,
                 context_side_stream=use_dspark_markov,
                 overlap_host_embed=tight_exl3,
                 defer_aux_mhc=True,
@@ -678,10 +698,10 @@ class DeepSeek41TP3Policy:
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
-                use_cute_megakernel=False,
-                cute_megakernel_max_rows=0,
-                cute_megakernel_draft=False,
-                cute_megakernel_full_layer=False,
+                use_cute_megakernel=True,
+                cute_megakernel_max_rows=96,
+                cute_megakernel_draft=use_dspark_markov,
+                cute_megakernel_full_layer=True,
             )
             return cls(
                 world_size=world,

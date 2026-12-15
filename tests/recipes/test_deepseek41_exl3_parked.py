@@ -742,3 +742,195 @@ def test_decoder_prepare_routed_experts_routes_exl3_experts() -> None:
     assert isinstance(prepared, PreparedExl3Experts)
     assert prepared.plan is None
     assert prepared.prefill_mode == "do_fp16"
+
+
+def test_transient_scratch_env_and_prefill_pool0_allocation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FLARE_DS41_EXL3_TRANSIENT_SCRATCH", raising=False)
+    assert parked_experts_mod.transient_scratch() is False
+    for truthy in ("1", "true", "TRUE", "yes"):
+        monkeypatch.setenv("FLARE_DS41_EXL3_TRANSIENT_SCRATCH", truthy)
+        assert parked_experts_mod.transient_scratch() is True
+    for falsy in ("0", "false", "no", ""):
+        monkeypatch.setenv("FLARE_DS41_EXL3_TRANSIENT_SCRATCH", falsy)
+        assert parked_experts_mod.transient_scratch() is False
+    monkeypatch.setenv("FLARE_DS41_EXL3_TRANSIENT_SCRATCH", "invalid")
+    with pytest.raises(ValueError, match="FLARE_DS41_EXL3_TRANSIENT_SCRATCH"):
+        parked_experts_mod.transient_scratch()
+
+    monkeypatch.setenv("FLARE_DS41_EXL3_TRANSIENT_SCRATCH", "1")
+    monkeypatch.setattr(parked_experts_mod, "_SCRATCH", {})
+    monkeypatch.setattr(parked_experts_mod, "_DO_I8_SCALES", {})
+    monkeypatch.setattr(parked_experts_mod, "PREFILL_PASS_ROUTES", 24576)
+
+    persistent_calls: list[tuple] = []
+
+    def fake_persistent_empty(shape, dtype, device):
+        persistent_calls.append((tuple(shape), dtype, device))
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    import ignition.preparation.persistent as persistent_mod
+
+    monkeypatch.setattr(persistent_mod, "persistent_empty", fake_persistent_empty)
+
+    dev = torch.device("cpu")
+    # Prefill rows > 64 (side=False) uses transient torch.empty and never touches _SCRATCH or persistent_empty.
+    prefill_buf = parked_experts_mod._scratch(dev, 8192, 1024, 1, decode_once=True, side=False, cold_side=False)
+    expected_halfs = parked_experts_mod.scratch_halfs(
+        8192, 1024, 1, decode_once=True, pass_routes=24576, cold_side=False
+    )
+    assert prefill_buf.numel() == expected_halfs
+    assert prefill_buf.dtype == torch.float16
+    assert parked_experts_mod._SCRATCH == {}
+    assert persistent_calls == []
+
+    # do_i8 scales also use transient torch.empty when FLARE_DS41_EXL3_TRANSIENT_SCRATCH=1.
+    sc = parked_experts_mod._do_i8_scales(dev, 24576, 1024)
+    assert sc.numel() == do_i8_scale_floats(24576, 1024)
+    assert sc.dtype == torch.float32
+    assert parked_experts_mod._DO_I8_SCALES == {}
+    assert persistent_calls == []
+
+    # Decode rows <= 64 STILL uses persistent _SCRATCH.
+    decode_buf = parked_experts_mod._scratch(dev, 64, 1024, 4, decode_once=False, side=False, cold_side=False)
+    assert len(persistent_calls) == 1
+    assert (None, 1024, False) in parked_experts_mod._SCRATCH
+    assert parked_experts_mod._SCRATCH[(None, 1024, False)] is decode_buf
+
+    # Verify 2-pass do_passes + pass_counts math for 8192 * 6 = 49152 routed rows with pass_routes=24576.
+    passes = parked_experts_mod.do_passes(8192 * 6, 24576)
+    assert passes == [(0, 24576), (24576, 49152)]
+    counts = torch.full((385,), 128, dtype=torch.int64)
+    counts[-1] = 0
+    assert int(counts.sum()) == 49152
+    p0 = parked_experts_mod.pass_counts(counts, *passes[0])
+    p1 = parked_experts_mod.pass_counts(counts, *passes[1])
+    assert int(p0.sum()) == 24576
+    assert int(p1.sum()) == 24576
+    assert torch.equal(p0 + p1, counts)
+
+
+def test_exl3_tp2_tight_and_tp3_resident_policy() -> None:
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy
+
+    tight = DeepSeek41TP3Policy.resolve(
+        world_size=2,
+        prefill_chunk_size=16384,
+        row_shard_prefill=True,
+        row_shard_attention=False,
+        packed_prefill=True,
+        vocabulary_parallel_sampling=True,
+        stream_overlap=True,
+        dspark=True,
+        exl3_parked=True,
+        is_exl3=True,
+        speculative_graph_budget=20,
+    )
+    assert tight.memory.graph_overhead_bytes == (1 << 30)
+    assert tight.memory.engram_projection_gather is True
+    assert tight.memory.engram_full_projection is True
+    assert tight.memory.peer_slab is True
+    assert tight.prefill.engram_prefill_chunk_rows == 4096
+    assert tight.prefill.engram_chunk_rows == 768
+    assert tight.prefill.engram_split_mb_pool is True
+    assert tight.prefill.engram_proj_blocks == 4
+    assert tight.prefill.engram_proj_stream_dual is True
+    assert tight.prefill.engram_views3_k6144 is True
+    assert tight.prefill.engram_dma_opt is True
+    assert tight.prefill.engram_fused_layout is True
+    assert tight.prefill.engram_quad_quant is True
+    assert tight.prefill.engram_lookup_mode == "vec4"
+    assert tight.decode.use_cute_megakernel is True
+    assert tight.decode.cute_megakernel_max_rows == 96
+    assert tight.decode.cute_megakernel_draft is True
+    assert tight.decode.cute_megakernel_full_layer is True
+    assert tight.decode.hoist_decode_l1_engram is True
+    assert tight.decode.engram_side_layers == frozenset({1, 14})
+    assert tight.decode.engram_side_split is True
+    assert tight.decode.engram2_dsa_overlap is True
+    assert tight.decode.engram2_stage1_layer == 10
+    assert tight.decode.engram2_stage2_layer == 13
+    assert tight.decode.l0_engram_post_megakernel is True
+    assert tight.decode.engram_low_prio_mode == "after_q_b"
+    assert tight.decode.dsa_r2_hoist_kva is True
+
+    tp3_res = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=12288,
+        row_shard_prefill=True,
+        vocabulary_parallel_sampling=True,
+        stream_overlap=True,
+        dspark=True,
+        exl3_parked=False,
+        is_exl3=True,
+    )
+    assert tp3_res.memory.engram_projection_gather is False
+    assert tp3_res.memory.engram_full_projection is True
+    assert tp3_res.memory.graph_overhead_bytes is None
+    assert tp3_res.decode.use_cute_megakernel is True
+    assert tp3_res.decode.hoist_decode_l1_engram is True
+    assert tp3_res.decode.engram_side_layers == frozenset({1, 14})
+
+    tp1_res = DeepSeek41TP3Policy.resolve(
+        world_size=1,
+        prefill_chunk_size=4096,
+        dspark=True,
+        exl3_parked=False,
+        is_exl3=True,
+    )
+    assert tp1_res.memory.peer_slab is False
+    assert tp1_res.decode.hoist_decode_l1_engram is False
+    assert tp1_res.decode.engram_side_layers == frozenset()
+    assert tp1_res.decode.engram_side_split is False
+
+
+def test_engram_side_stream_lookup_only_supports_int4(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.deepseek41.engram import PreparedEngram
+    from hyperflare_recipes.recipes.deepseek41.exl3_parked import engram_lookup as int4_mod
+    from hyperflare_recipes.recipes.deepseek41.exl3_parked.engram_lookup import (
+        PreparedEngramLookupInt4,
+    )
+
+    monkeypatch.setattr(int4_mod, "wait_for_readiness", lambda *args, **kwargs: None)
+
+    tokens, heads = 4, 12
+    weights = torch.full((tokens * heads, 128), 0x89, dtype=torch.uint8)
+    scales = torch.zeros((tokens * heads, 16), dtype=torch.uint8)
+    # Set FP16 scale 1.0 (0x3C00 -> lo=0x00, hi=0x3C) for all 8 blocks
+    scales[:, 1::2] = 0x3C
+    hashes = torch.zeros((tokens, heads), dtype=torch.int64)
+    count = torch.tensor([tokens], dtype=torch.int32)
+    wait = SimpleNamespace(
+        timings=SimpleNamespace(timestamps=torch.zeros(2, dtype=torch.int64), frame=torch.zeros(1, dtype=torch.int64)),
+        interval=0,
+        handle=0,
+    )
+    lookup = object.__new__(PreparedEngramLookupInt4)
+    lookup.weights = weights
+    lookup.scales = scales
+    lookup.hashes = hashes
+    lookup.handle = 0
+    lookup.wait = wait
+
+    eng = object.__new__(PreparedEngram)
+    eng.lookup = lookup
+    eng.compact_lookup = True
+    eng.columns = torch.arange(heads * 256, dtype=torch.int64)
+
+    local = torch.empty((tokens, heads * 256), dtype=torch.bfloat16)
+    anchor = torch.zeros(1)
+    b_in = torch.zeros(1, dtype=torch.int32)
+    b_out = torch.zeros(1, dtype=torch.int32)
+    eng._run_lookup_only(anchor, count, None, b_in, b_out, local)
+    # Even cols: (9 - 8) * 1.0 = 1.0; odd cols: (8 - 8) * 1.0 = 0.0
+    assert torch.all(local[:, 0::2] == 1.0)
+    assert torch.all(local[:, 1::2] == 0.0)
+
+
+def test_wo_a_tiled_layer_bytes_honors_optout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hyperflare_recipes.recipes.deepseek41.exl3 import _wo_a_tiled_layer_bytes
+
+    monkeypatch.delenv("FLARE_DISABLE_WO_VALUES_TILED", raising=False)
+    assert _wo_a_tiled_layer_bytes(4, 1024, 4096) == 4 * 1024 * 4096
+    monkeypatch.setenv("FLARE_DISABLE_WO_VALUES_TILED", "1")
+    assert _wo_a_tiled_layer_bytes(4, 1024, 4096) == 0

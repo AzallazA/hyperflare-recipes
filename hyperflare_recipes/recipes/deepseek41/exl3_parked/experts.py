@@ -151,6 +151,13 @@ def shared_side() -> bool:
     return value == "1"
 
 
+def transient_scratch() -> bool:
+    value = os.environ.get("FLARE_DS41_EXL3_TRANSIENT_SCRATCH", "").strip().lower()
+    if value not in ("", "0", "1", "true", "false", "yes", "no"):
+        raise ValueError(f"FLARE_DS41_EXL3_TRANSIENT_SCRATCH={value!r}: expected 0 or 1")
+    return value in ("1", "true", "yes")
+
+
 def use_bulk(rows: int) -> bool:
     return 0 < BULK_MIN_ROWS <= rows <= 64
 
@@ -558,6 +565,16 @@ def _ensure_locks(device) -> None:
 
 
 def _scratch(device, rows: int, local: int, groups: int, *, decode_once: bool = False, side: bool = False, cold_side: bool = False):
+    if rows > 64 and not side and transient_scratch():
+        need = scratch_halfs(
+            rows,
+            local,
+            groups,
+            decode_once=decode_once,
+            pass_routes=PREFILL_PASS_ROUTES if decode_once else 0,
+            cold_side=bool(cold_side),
+        )
+        return torch.empty((need,), dtype=torch.float16, device=device)
     # Reserve cold-side headroom whenever PREFILL_COLD_SIDE is globally enabled so an
     # earlier unparked resident layer (e.g. L0 with parked=False) does not allocate a
     # smaller persistent_empty slab that a later parked layer (L2) immediately leaks.
@@ -594,24 +611,31 @@ def preallocate_scratch(
 
     Prevents progressive regrowth leaks in ``core_storage.persistent`` when graphs are
     constructed in ascending row order or when resident layers precede parked layers.
+    When ``FLARE_DS41_EXL3_TRANSIENT_SCRATCH=1`` is set, prefill scratch and do_i8
+    scale scratch are allocated transiently in ``pool0`` inside ``_moe()`` instead,
+    leaving only the small decode ``rows <= 64`` slab in persistent storage.
     """
     if device.type != "cuda":
         return
+    transient = transient_scratch()
     mode = normalize_prefill_mode(prefill_mode_name) if prefill_mode_name is not None else PREFILL_MODE
     decode_groups = max(1, torch.cuda.get_device_properties(device).multi_processor_count // xmoe.MOE_SMS_PER_EXPERT)
     decode_need = scratch_halfs(64, local_intermediate, decode_groups, decode_once=False, cold_side=False)
     prefill_rows = int(max_prefill_rows)
     decode_once = _uses_decode_once(prefill_rows, mode)
     cold_side = bool(PREFILL_COLD_SIDE and has_parked and decode_once)
-    prefill_need = scratch_halfs(
-        prefill_rows,
-        local_intermediate,
-        PREFILL_GROUPS if prefill_rows > 64 else decode_groups,
-        decode_once=decode_once,
-        pass_routes=PREFILL_PASS_ROUTES if decode_once else 0,
-        cold_side=cold_side,
-    )
-    peak_need = max(decode_need, prefill_need)
+    if transient:
+        peak_need = decode_need
+    else:
+        prefill_need = scratch_halfs(
+            prefill_rows,
+            local_intermediate,
+            PREFILL_GROUPS if prefill_rows > 64 else decode_groups,
+            decode_once=decode_once,
+            pass_routes=PREFILL_PASS_ROUTES if decode_once else 0,
+            cold_side=cold_side,
+        )
+        peak_need = max(decode_need, prefill_need)
     key = (device.index, local_intermediate, False)
     buf = _SCRATCH.get(key)
     if buf is None or buf.numel() < peak_need:
@@ -625,7 +649,8 @@ def preallocate_scratch(
         pass_r = min(routed, PREFILL_PASS_ROUTES) if PREFILL_PASS_ROUTES else routed
         _do_jobs(device, do_job_capacity(pass_r, num_experts))
         if mode == "do_i8" and local_intermediate >= DO_I8_MIN_INTER:
-            _do_i8_scales(device, pass_r, local_intermediate)
+            if not transient:
+                _do_i8_scales(device, pass_r, local_intermediate)
             _do_i8_counter(device)
 
 
@@ -645,8 +670,10 @@ def _do_jobs(device, capacity: int):
 
 
 def _do_i8_scales(device, routed: int, local: int) -> torch.Tensor:
-    """Pre-allocated FP32 activation scale scratch for capture-safe ``xmoe_do_i8_moe``."""
+    """FP32 activation scale scratch for capture-safe ``xmoe_do_i8_moe``."""
     need = do_i8_scale_floats(routed, local)
+    if transient_scratch():
+        return torch.empty((need,), dtype=torch.float32, device=device)
     buf = _DO_I8_SCALES.get(device.index)
     if buf is None or buf.numel() < need:
         from ignition.preparation.persistent import persistent_empty
@@ -785,6 +812,7 @@ def _moe(handle: int, hidden, ids, weights, out, limit: float, add=None):
             if cold_side:
                 side, main = _PREFILL_SIDE[hidden.device.index], torch.cuda.current_stream(hidden.device)
                 side.wait_stream(main)
+                buffer.record_stream(side)
                 with torch.cuda.stream(side):
                     _launch(ext, bank, x, acc, cold, token_sorted, weight_sorted, views, limit, force_group=True, width=width, lock_slot=1)
         do_buffer = buffer[g * rows * (2 * xmoe.HIDDEN + 2 * bank.local_intermediate) :] if cold_side else buffer
@@ -1032,7 +1060,9 @@ class PreparedExl3Experts:
             g = PREFILL_GROUPS if rows > 64 else groups
             decode_once = _uses_decode_once(rows, self.prefill_mode)
             cold_side = _uses_prefill_side(experts, rows, self.prefill_mode)
-            _scratch(source.device, rows, experts.local_intermediate, g, decode_once=decode_once, cold_side=cold_side)
+            transient = transient_scratch()
+            if not (rows > 64 and transient):
+                _scratch(source.device, rows, experts.local_intermediate, g, decode_once=decode_once, cold_side=cold_side)
             _ensure_side(source.device, experts, rows, g)
             _ensure_prefill_side(source.device, experts, rows, self.prefill_mode)
             if decode_once:
@@ -1040,7 +1070,8 @@ class PreparedExl3Experts:
                 pass_r = min(routed, PREFILL_PASS_ROUTES) if PREFILL_PASS_ROUTES else routed
                 _do_jobs(source.device, do_job_capacity(pass_r, experts.num_experts))
                 if self.prefill_mode == "do_i8" and experts.local_intermediate >= DO_I8_MIN_INTER:
-                    _do_i8_scales(source.device, pass_r, experts.local_intermediate)
+                    if not transient:
+                        _do_i8_scales(source.device, pass_r, experts.local_intermediate)
                     _do_i8_counter(source.device)
             if self.merge_prep:
                 from . import merges

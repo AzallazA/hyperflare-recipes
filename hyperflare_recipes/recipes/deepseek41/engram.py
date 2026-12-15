@@ -3674,6 +3674,28 @@ class PreparedEngram:
 
     def _run_lookup_only(self, anchor, count, gathered, barrier_input, barrier_output, local):
         lookup, wait = self.lookup, self.lookup.wait
+        from .exl3_parked.engram_lookup import PreparedEngramLookupInt4, staged_engram_int4
+
+        if isinstance(lookup, PreparedEngramLookupInt4):
+            target = local if self.compact_lookup else gathered
+            staged_engram_int4(
+                anchor,
+                lookup.weights,
+                lookup.scales,
+                lookup.hashes,
+                count,
+                target,
+                wait.timings.timestamps,
+                wait.timings.frame,
+                barrier_input,
+                barrier_output,
+                wait.interval,
+                wait.handle,
+                lookup.handle,
+            )
+            if not self.compact_lookup:
+                torch.index_select(gathered, 1, self.columns, out=local)
+            return
         if self.compact_lookup:
             from ignition.components.engram import _lookup_compact
 
