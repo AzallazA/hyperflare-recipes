@@ -58,8 +58,8 @@ DCP_BLOCK_TOPK = 2048
 DCP_BLOCK_SIZE = 8
 DCP_GROUP_BLOCKS = GROUP_TOKENS // DCP_BLOCK_SIZE  # 2 aligned 8-record blocks per chunk
 DCP_GATHER_INDEXED_PAGE_SIZE = 64
-DCP_PREFILL_TILE_ROWS = 512
-DCP_RSA_TILE_ROWS = 256  # 256 * 3 = 768 rows => 216 MiB ping-pong Memory::Peer scratch
+DCP_PREFILL_TILE_ROWS = 256
+DCP_RSA_TILE_ROWS = 128  # 128 * 3 = 384 rows => 108 MiB ping-pong Memory::Peer scratch
 DCP_GATHER_MAX_ROWS = DCP_RSA_TILE_ROWS * 3
 
 
@@ -491,7 +491,8 @@ class PreparedDCPTopK:
         self.group_records = int(group_records)
         self.shards = shards
         self.tile_rows = min(self.rows, int(owner_runtime.max_rows))
-        buffers = _DeclarationBuffers(device, examples=examples, prefix=f"{name}.")
+        # Share declaration storage across layers/graphs (only used for tuning/shape setup).
+        buffers = _DeclarationBuffers(device, examples=examples, prefix="dcp_topk.")
         local_ids = buffers.zeros((self.tile_rows, self.topk), torch.int32)
         local_scores = buffers.zeros((self.tile_rows, self.topk), torch.float32)
         active = buffers.zeros((self.tile_rows,), torch.bool)
@@ -564,6 +565,7 @@ class DCPContext:
     topk_2048: object  # PCIeDCPTopKOwnerExchange(topk=2048)
     reduction_runtime: object  # PCIe AllReduce for PreparedOwnedRowBroadcast
     coordinator: object
+    local_flat_slots: torch.Tensor | None = None
 
     @property
     def degree(self) -> int:

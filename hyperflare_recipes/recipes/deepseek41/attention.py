@@ -2891,12 +2891,18 @@ class PreparedAttention:
                     offs.append(cur)
                     cur += int(sp)
                 self._dcp_rank_offsets = tuple(offs)
-                self._dcp_local_flat_slots = persistent_copy(
-                    torch.arange(self.dcp_mla_tile_rows * 512, dtype=torch.int32, device=device).view(
+                shared_slots = getattr(self.dcp_context, "local_flat_slots", None)
+                if shared_slots is not None and int(shared_slots.numel()) >= self.dcp_mla_tile_rows * 512:
+                    self._dcp_local_flat_slots = shared_slots[: self.dcp_mla_tile_rows * 512].view(
                         self.dcp_mla_tile_rows, 512
                     )
-                )
-                record_numeric_tensor(self._dcp_local_flat_slots)
+                else:
+                    self._dcp_local_flat_slots = persistent_copy(
+                        torch.arange(self.dcp_mla_tile_rows * 512, dtype=torch.int32, device=device).view(
+                            self.dcp_mla_tile_rows, 512
+                        )
+                    )
+                    record_numeric_tensor(self._dcp_local_flat_slots)
             elif tokens > self.dcp_context.max_gather_rows or pipelined_mode in ("full", "mla_wo"):
                 self.dcp_tiled_mla = True
                 self.dcp_mla_tile_rows = dcp_tile_rows(mla_tokens, DCP_PREFILL_TILE_ROWS)
@@ -3478,7 +3484,7 @@ class PreparedAttention:
             dcp_kv_example = declaration_tensor(
                 examples,
                 "attention.dcp_gathered_kv",
-                (dcp_mla_rows * 8, DCP_GATHER_INDEXED_PAGE_SIZE * NVFP4_LATENT_RECORD_BYTES),
+                (self.dcp_gather_rows * 8, DCP_GATHER_INDEXED_PAGE_SIZE * NVFP4_LATENT_RECORD_BYTES),
                 torch.uint8,
                 device,
             )
@@ -4338,19 +4344,15 @@ class PreparedAttention:
                 gathered_view, _ = gather_op(
                     tile_gidx, self.dcp_latent_cache, metadata.page_table, request_ids=tile_req,
                 )
-                gathered_3d = gathered_view.view(world, tile, 512, NVFP4_LATENT_RECORD_BYTES)
-                my_kv = torch.index_select(gathered_3d, 0, rank_idx).squeeze(0).contiguous()
-                my_kv_view = as_compressed_mla_kv_view(
-                    my_kv, indexed_page_size=DCP_GATHER_INDEXED_PAGE_SIZE,
-                )
+                rank_slot_offset = rank_idx.to(torch.int32) * (tile * 512)
                 my_gidx = torch.index_select(tile_gidx.view(world, tile, 512), 0, rank_idx).squeeze(0)
-                my_scratch_idx = torch.where(my_gidx >= 0, self._dcp_local_flat_slots, -1)
+                my_scratch_idx = torch.where(my_gidx >= 0, self._dcp_local_flat_slots + rank_slot_offset, -1)
                 out[t : t + tile].copy_(
                     self.attention(
                         query_block[t : t + tile],
                         win_idx[t : t + tile],
                         win_len[t : t + tile],
-                        indexed=my_kv_view,
+                        indexed=gathered_view,
                         indexed_indices=my_scratch_idx,
                         indexed_lengths=idx_len[t : t + tile],
                         page_table=None,

@@ -100,6 +100,7 @@ from .dcp import (
     DCPShards,
     DCP_BLOCK_TOPK,
     DCP_GATHER_MAX_ROWS,
+    DCP_RSA_TILE_ROWS,
     DCP_TOPK,
     NVFP4_LATENT_RECORD_BYTES,
     align_dcp_context,
@@ -2557,6 +2558,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 stream_affine=False,
                 ipc=small_ipc,
             )
+            dcp_local_flat_slots = persistent_copy(
+                torch.arange(DCP_RSA_TILE_ROWS * DCP_TOPK, dtype=torch.int32, device=device)
+            )
+            record_numeric_tensor(dcp_local_flat_slots)
             dcp_context = DCPContext(
                 shards=DCPShards.on(shard.rank, shard.world_size, device),
                 kv_gather=dcp_kv_gather,
@@ -2564,6 +2569,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 topk_2048=dcp_topk_2048,
                 reduction_runtime=collective,
                 coordinator=coordinator,
+                local_flat_slots=dcp_local_flat_slots,
             )
         engram_readiness = (
             None if (policy is not None and policy.prefill.engram_no_readiness_barrier) else collective
