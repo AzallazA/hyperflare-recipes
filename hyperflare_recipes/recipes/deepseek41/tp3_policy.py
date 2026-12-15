@@ -626,7 +626,7 @@ class DeepSeek41TP3Policy:
                 graph_overhead_bytes=(2 << 30) if tight_exl3 else None,
                 tight_vram_export=tight_exl3,
                 indexer_bench_mib=32 if tight_exl3 else 96,
-                tuning_growth_mib=896 if tight_exl3 else None,
+                tuning_growth_mib=1152 if tight_exl3 else None,
                 compiler_worker_device_bytes=(768 << 20) if tight_exl3 else None,
                 unmap_dynamic_during_compile=tight_exl3,
             )
