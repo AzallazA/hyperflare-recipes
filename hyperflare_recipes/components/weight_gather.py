@@ -1064,7 +1064,7 @@ def _fused_unpack_woa_kernel(
             rank = g // LOCAL_GROUPS
             lg = g - rank * LOCAL_GROUPS
         elif g < S_END:
-            rank = S
+            rank = tl.full([], S, tl.int64)
             lg = g - S_START
         else:
             rem_g = g - S_END
@@ -1096,7 +1096,7 @@ def _fused_unpack_woa_kernel(
                 rank = g // LOCAL_GROUPS
                 lg = g - rank * LOCAL_GROUPS
             elif g < S_END:
-                rank = S
+                rank = tl.full([], S, tl.int64)
                 lg = g - S_START
             else:
                 rem_g = g - S_END
@@ -1163,7 +1163,7 @@ def _fused_unpack_qb_kernel(
                 rank = row // LOCAL_Q_ROWS
                 lrow = row - rank * LOCAL_Q_ROWS
             elif row < R_END:
-                rank = S
+                rank = tl.full([], S, tl.int64)
                 lrow = row - R_START
             else:
                 rem_r = row - R_END
@@ -1183,7 +1183,7 @@ def _fused_unpack_qb_kernel(
                 rank = mt // LOCAL_Q_MTILES
                 lmt = mt - rank * LOCAL_Q_MTILES
             elif mt < M_END:
-                rank = S
+                rank = tl.full([], S, tl.int64)
                 lmt = mt - M_START
             else:
                 rem_m = mt - M_END
