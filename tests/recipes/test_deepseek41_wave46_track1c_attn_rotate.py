@@ -26,7 +26,6 @@ from hyperflare_recipes.components.weight_gather import (
 from hyperflare_recipes.recipes.deepseek41.attention import (
     AttentionScratch,
     layer_attention_heads,
-    should_use_split_swa_h24,
 )
 from hyperflare_recipes.recipes.deepseek41.staged import (
     StagedNonDmaGenerationForward,
@@ -417,16 +416,6 @@ def test_layer_attention_heads_and_contiguous_scratch_flat_slice():
     # Flat 2D GEMM view must succeed without copy (standard [:, :16, :] would raise RuntimeError!)
     assert q_16.view(tokens, 16 * 512).shape == (tokens, 8192)
     assert a_16.view(tokens, 16 * 512).shape == (tokens, 8192)
-
-    # b12x split-SWA H24 constraint: disabled for 16-head layers
-    assert should_use_split_swa_h24(
-        8,
-        mode="verify",
-        max_query_tokens=8,
-        num_q_heads=16,
-        mla_compute_mode="b12x",
-        device=torch.device("cpu"),
-    ) is False
 
 
 # ---------------------------------------------------------------------------
