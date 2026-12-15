@@ -1177,7 +1177,9 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
 def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) -> None:
     """Release tuning, example, and compiled-program owners before retiring scratch pools."""
     if tight_tp3_resident:
-        session.clear_tuning_owners()
+        clear = getattr(session, "clear_tuning_owners", None) or getattr(session, "_clear_tuning_owners", None)
+        if clear is not None:
+            clear()
     if hasattr(session, "release_example_owners"):
         session.release_example_owners()
     if hasattr(session, "reclaim_programs"):
