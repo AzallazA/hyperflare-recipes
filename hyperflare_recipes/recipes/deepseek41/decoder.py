@@ -169,6 +169,7 @@ from .attention import (
     query_dep_tensor,
 )
 from .config import DFly2Config
+from .dcp import DCP_PREFILL_TILE_ROWS, DCP_RSA_TILE_ROWS
 from .decoder_prefill import PreparedDecoderSuffix
 from .draft_feedback import concatenate_stream_means
 from .engram import (
@@ -3401,6 +3402,8 @@ class PreparedLayer:
         push_v2_peer_ptrs=None,
         prev_full_layer_mega=False,
         next_is_engram=False,
+        dcp_context=None,
+        dcp_gather_slot: int = 0,
     ):
         s, text = scratch, pool.config.text
         tokens = s.attention.output.shape[0]
@@ -3952,8 +3955,8 @@ class PreparedLayer:
             rank_row_splits=self.rank_row_splits if self.is_asym_row_shard else None,
             runtime_weights=bool(runtime_weights and self.row_shard_attention),
             shard_rows=self.shard_rows if self.row_shard_attn else None,
-            runtime=runtime if self.row_shard_attn else None,
-            coordinator=coordinator if self.row_shard_attn else None,
+            runtime=runtime if (self.row_shard_attn or (dcp_context is not None and self.row_shard_attention)) else None,
+            coordinator=coordinator if (self.row_shard_attn or (dcp_context is not None and self.row_shard_attention)) else None,
             window_target=attn_window_target,
             dfly_target_layer=dfly_target_layer,
             policy=self.policy,
@@ -3964,6 +3967,8 @@ class PreparedLayer:
             pin_mid_qkv_norm=bool(decode_pol.pin_mid_qkv_norm and mode != "prefill"),
             a16_qkv=bool(decode_pol.a16_qkv),
             external_tail=bool(_mega_fits_full_layer or _mega_fits_trellis_layer),
+            dcp_context=dcp_context,
+            dcp_gather_slot=dcp_gather_slot,
         )
         if self.split_mhc and hasattr(self.attention, "projections") and "qkv_a" in self.attention.projections:
             if self.attention_hc is not None:
@@ -10655,6 +10660,7 @@ class PreparedDecoder:
         engram_gather_runtime=None,
         push_v2_peer_ptrs=None,
         policy: DeepSeek41TP3Policy | None = None,
+        dcp_context=None,
     ):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
@@ -10761,6 +10767,9 @@ class PreparedDecoder:
         self.dfly2_indices = (
             not self.encoder_only and weights.draft is not None and isinstance(weights.config.draft, DFly2Config)
         )
+        self.dcp_context = dcp_context
+        if dcp_context is not None and self.dfly2_indices:
+            raise ValueError("Architecture B DCP=3 Phase 1 supports Target + DSpark only; DFly2 is deferred to Phase 2")
         if self.dfly2_indices:
             self.aux_layers = ()
             self.index_capture_layers = weights.config.draft.index_capture_layers
@@ -10851,6 +10860,8 @@ class PreparedDecoder:
             )
         ratios = weights.config.text["compress_ratios"][: len(weights.layers)]
         prefix_ratios = ratios if (self.packing is None and not self.encoder_only) else ratios[: decoder_start + 1]
+        dcp_degree = 1 if dcp_context is None else dcp_context.degree
+        dcp_rank = None if dcp_context is None else dcp_context.shards.index
         self.window_metadata = AttentionIndices(
             metadata,
             mode=mode,
@@ -10859,6 +10870,8 @@ class PreparedDecoder:
             width=128,
             ratios=set(prefix_ratios) - {0},
             fuse_decode_prologue=decode_pol.fuse_decode_prologue,
+            dcp_degree=dcp_degree,
+            dcp_rank=dcp_rank,
         )
         self.suffix_window_metadata = None
         if self.packing is not None:
@@ -10871,6 +10884,8 @@ class PreparedDecoder:
                 replay_start=self.packing.replay_start,
                 ratios=set(ratios[decoder_start:]) - {0},
                 fuse_decode_prologue=decode_pol.fuse_decode_prologue,
+                dcp_degree=dcp_degree,
+                dcp_rank=dcp_rank,
             )
 
         def _layer_runtime(index):
@@ -10989,7 +11004,11 @@ class PreparedDecoder:
                 and base_mla_wo_kv_fits
             )
             cand_splits, cand_offsets = (
-                compute_row_shard_splits(self.half_tokens, world, prefill_pol.row_shard_weights)
+                compute_row_shard_splits(
+                    self.half_tokens,
+                    world,
+                    None if dcp_context is not None else prefill_pol.row_shard_weights,
+                )
                 if self.row_shard_attention
                 else (base_splits, base_offsets)
             )
@@ -11190,6 +11209,8 @@ class PreparedDecoder:
             shared_shard_rows = None
 
         self.layers, carry, prev_defer_mlp_b = [], False, False
+        dcp_active_slot = 0
+        dcp_next_slot = 0
         self.engram_overlaps = {}
         self.ffn_engram_overlaps = {}
         self.ffn_proj_weight_overlaps = {}
@@ -11421,6 +11442,32 @@ class PreparedDecoder:
                 and self.shard_tokens % 2 == 0
                 and (self.shard_tokens // 2) >= 256
             )
+            layer_dcp_slot = 0
+            if dcp_context is not None and ratios[index] > 0:
+                layer_rsa_dcp = bool(
+                    layer_rep_attn is not None and layer_row_shard_dma and pipelined_attn in ("full", "mla_wo")
+                )
+                layer_mla_tok = (
+                    self.shard_tokens
+                    if layer_rsa_dcp
+                    else (layer_tokens // 2 if pipelined_attn in ("full", "mla_wo") else layer_tokens)
+                )
+                layer_is_tiled = bool(layer_rsa_dcp or layer_mla_tok > dcp_context.max_gather_rows)
+                if layer_is_tiled:
+                    layer_dcp_slot = dcp_next_slot
+                    if layer_rsa_dcp:
+                        dcp_tile = min(self.shard_tokens, DCP_RSA_TILE_ROWS)
+                        dcp_calls = 2 * (self.shard_tokens // dcp_tile)
+                    else:
+                        dcp_halves = 2 if pipelined_attn in ("full", "mla_wo") else 1
+                        dcp_calls = dcp_halves * (layer_mla_tok // DCP_PREFILL_TILE_ROWS)
+                    dcp_next_slot = (dcp_next_slot + dcp_calls) & 1
+                elif "index_q" in layer.attention:
+                    layer_dcp_slot = dcp_next_slot
+                    dcp_active_slot = dcp_next_slot
+                    dcp_next_slot ^= 1
+                else:
+                    layer_dcp_slot = dcp_active_slot
             prepared_layer = PreparedLayer(
                 index,
                 layer,
@@ -11481,6 +11528,8 @@ class PreparedDecoder:
                     index > 0 and getattr(self.layers[index - 1], "cute_megakernel_full_layer", False)
                 ),
                 next_is_engram=next_is_engram,
+                dcp_context=dcp_context,
+                dcp_gather_slot=layer_dcp_slot,
             )
             if pipelined_attn_hc:
                 prev_l = self.layers[index - 1]

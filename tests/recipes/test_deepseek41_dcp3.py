@@ -1,0 +1,877 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU-only unit & end-to-end simulation tests for DeepSeek V4.1 Wave 47 TP=3 Architecture B DCP=3."""
+
+from __future__ import annotations
+
+import ast
+import inspect
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from b12x.attention.dsa_indexer.hierarchical_fused import (
+    filter_expand_dcp_blocks,
+    global_to_local_dcp_index,
+    local_to_global_dcp_index,
+)
+from b12x.comm.pcie.pcie_dcp_kv_gather import as_compressed_mla_kv_view, kv_gather_reference
+from ignition.parameters import ParameterContext, SpeculationParameters
+from ignition.planning import UsageError
+from ignition.preparation.execution import GraphSignature
+
+from hyperflare_recipes.components.compressed_mla import PreparedCompressedMLA
+from hyperflare_recipes.components.mxfp4_indexer import PreparedMXFP4Indexer, _bind_mxfp4_plan
+from hyperflare_recipes.components.paged_batch import Metadata
+from hyperflare_recipes.recipes.deepseek41 import contract as ds41_contract
+from hyperflare_recipes.recipes.deepseek41 import pool as ds41_pool
+from hyperflare_recipes.recipes.deepseek41.attention import AttentionIndices
+from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
+from hyperflare_recipes.recipes.deepseek41.dcp import (
+    DCP_BLOCK_SIZE,
+    DCP_BLOCK_TOPK,
+    DCP_GATHER_INDEXED_PAGE_SIZE,
+    DCP_GROUP_BLOCKS,
+    DCP_TOPK,
+    GROUP_TOKENS,
+    LOCAL_PAGE_TOKENS,
+    NVFP4_LATENT_RECORD_BYTES,
+    align_dcp_context,
+    dcp_force_newest_rows,
+    dcp_local_record_counts,
+    dcp_local_slots,
+    dcp_topk_merge_reference,
+    filter_expand_dcp_blocks_tensor,
+    group_records_for_ratio,
+    local_page_records_for_ratio,
+    local_to_global_dcp_index_tensor,
+    page_tokens_for_dcp,
+    tokens_per_record_for_dcp,
+)
+from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
+from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy
+
+
+# ---------------------------------------------------------------------------
+# 1. Constants, Geometry, Pool & Contract Sizing
+# ---------------------------------------------------------------------------
+
+
+def test_dcp_geometry_constants_and_sizing():
+    assert LOCAL_PAGE_TOKENS == 128
+    assert GROUP_TOKENS == 16
+    assert DCP_TOPK == 512
+    assert DCP_BLOCK_TOPK == 2048
+    assert DCP_BLOCK_SIZE == 8
+    assert DCP_GROUP_BLOCKS == 2
+    assert DCP_GATHER_INDEXED_PAGE_SIZE == 64
+    assert NVFP4_LATENT_RECORD_BYTES == 288
+
+    assert page_tokens_for_dcp(1) == 128
+    assert page_tokens_for_dcp(3) == 384
+    assert group_records_for_ratio(1) == 16
+    assert group_records_for_ratio(2) == 8
+    assert local_page_records_for_ratio(1) == 128
+    assert local_page_records_for_ratio(2) == 64
+
+    assert tokens_per_record_for_dcp(1, 1) == 1
+    assert tokens_per_record_for_dcp(2, 1) == 2
+    assert tokens_per_record_for_dcp(1, 3) == 3
+    assert tokens_per_record_for_dcp(2, 3) == 6
+
+    with pytest.raises(ValueError):
+        page_tokens_for_dcp(0)
+    with pytest.raises(ValueError):
+        group_records_for_ratio(4)
+
+
+def test_contract_prepare_dcp3_vs_non_dcp():
+    # Minimal mock pool matching DeepSeek V4.1's 4 KV-source layers: L2/L8/L14 (ratio=2), L20 (ratio=1).
+    ratios = [0] * 40
+    for l in (2, 8, 14):
+        ratios[l] = 2
+    ratios[20] = 1
+
+    pages = {}
+    buffers = {
+        "state_pool": torch.zeros((4, 64), dtype=torch.uint8),
+        "request_pending_token": torch.zeros((4,), dtype=torch.int64),
+        "page_tables": torch.zeros((4, 8), dtype=torch.int32),
+    }
+    for l in (2, 8, 14):
+        t_lat = torch.zeros((4, 64, 288), dtype=torch.uint8)
+        t_idx = torch.zeros((4, 64, 68), dtype=torch.uint8)
+        pages[f"layer{l}.latent_page"] = t_lat
+        pages[f"layer{l}.index_page"] = t_idx
+        buffers[f"cache.layer{l}.latent_page"] = t_lat
+        buffers[f"cache.layer{l}.index_page"] = t_idx
+    t_lat20 = torch.zeros((4, 128, 288), dtype=torch.uint8)
+    t_idx20 = torch.zeros((4, 128, 68), dtype=torch.uint8)
+    pages["layer20.latent_page"] = t_lat20
+    pages["layer20.index_page"] = t_idx20
+    buffers["cache.layer20.latent_page"] = t_lat20
+    buffers["cache.layer20.index_page"] = t_idx20
+
+    class _MockLayout:
+        row_bytes = 64
+
+        def region(self, name):
+            assert name == "consumed_tokens"
+            return SimpleNamespace(offset=0, nbytes=8)
+
+        def iter_regions(self):
+            return ()
+
+    pool = SimpleNamespace(
+        pages=pages,
+        config=SimpleNamespace(text={"compress_ratios": ratios}),
+        layout=_MockLayout(),
+    )
+    sigs = {
+        "decode1": GraphSignature("decode", 1, 1, ("request_state_rows",)),
+    }
+
+    # DCP=3 contract: page_tokens=384, tokens_per_record=6 for L2/8/14, 3 for L20.
+    c_dcp = ds41_contract.prepare(sigs, buffers, pool, image_slots=0, page_tokens=384, draft_lag=0, dcp_degree=3)
+    assert c_dcp["cache"]["page_tokens"] == 384
+    by_buf = {r["storage"]["buffer"]: r["tokens_per_record"] for r in c_dcp["cache"]["regions"]}
+    for l in (2, 8, 14):
+        assert by_buf[f"cache.layer{l}.latent_page"] == 6
+        assert by_buf[f"cache.layer{l}.index_page"] == 6
+    assert by_buf["cache.layer20.latent_page"] == 3
+    assert by_buf["cache.layer20.index_page"] == 3
+
+    # Non-DCP contract: 100% unchanged.
+    c_std = ds41_contract.prepare(sigs, buffers, pool, image_slots=0, page_tokens=128, draft_lag=0)
+    assert c_std["cache"]["page_tokens"] == 128
+    by_buf_std = {r["storage"]["buffer"]: r["tokens_per_record"] for r in c_std["cache"]["regions"]}
+    for l in (2, 8, 14):
+        assert by_buf_std[f"cache.layer{l}.latent_page"] == 2
+    assert by_buf_std["cache.layer20.latent_page"] == 1
+
+    # Mismatched page_tokens / dcp_degree fails closed.
+    with pytest.raises(ValueError, match="LOCAL_PAGE_TOKENS"):
+        ds41_contract.prepare(sigs, buffers, pool, image_slots=0, page_tokens=128, draft_lag=0, dcp_degree=3)
+
+    # Local page bytes in pool.py remain unchanged at 113,920 B/page (LOCAL_PAGE_TOKENS=128).
+    assert ds41_pool.LOCAL_PAGE_TOKENS == 128
+    mock_cfg = SimpleNamespace(
+        text={"compress_ratios": ratios},
+        sources=tuple(
+            SimpleNamespace(layer=l, ratio=ratios[l], records=(lambda n, r=ratios[l]: n // r))
+            for l in (2, 8, 14, 20)
+        ),
+    )
+    assert ds41_pool.page_bytes(mock_cfg) == 113920
+
+
+# ---------------------------------------------------------------------------
+# 2. CLI, Policy, Context Alignment (Carbon Bug #2) & Fail-Closed Guards (#8)
+# ---------------------------------------------------------------------------
+
+
+def test_parameters_dcp_alignment_and_fail_closed():
+    sm120_3 = tuple(SimpleNamespace(capability=(12, 0)) for _ in range(3))
+    sm120_4 = tuple(SimpleNamespace(capability=(12, 0)) for _ in range(4))
+    ctx3 = ParameterContext(world_size=3, gpus=sm120_3)
+    ctx4 = ParameterContext(world_size=4, gpus=sm120_4)
+    params = DeepSeek41Parameters(dcp=True)
+    assert params.effective_dcp_degree(3) == 3
+    assert params.adjust_page_tokens(128, ctx3) == 384
+    assert params.adjust_context(1048576, ctx3) == 1048320
+    assert params.adjust_context(262144, ctx3) == 261888
+    assert params.adjust_context(131072, ctx3) == 130944
+    assert params.filter_world_sizes((1, 2, 3, 4, 6), ctx3) == (3,)
+
+    # Valid TP=3 Target + DSpark passes validate().
+    params.validate(ctx3)
+
+    # Reject world_size != 3.
+    with pytest.raises((UsageError, ValueError), match="TP=3"):
+        params.validate(ctx4)
+
+    # Reject DFly2 in Phase 1 (Carbon Bug #8).
+    dfly_params = DeepSeek41Parameters(
+        dcp=True,
+        speculation=SpeculationParameters(method="dfly2", draft_tokens=5, max_draft_tokens=7),
+    )
+    with pytest.raises((UsageError, ValueError), match="DFly2"):
+        dfly_params.validate(ctx3)
+
+    # Reject explicit misaligned context in validate() if --context passed explicitly.
+    explicit_ctx = ParameterContext(world_size=3, gpus=(0, 1, 2), explicit_flags=frozenset({"context"}))
+    assert params.adjust_context(261888, explicit_ctx) == 261888
+
+    # Non-DCP defaults stay 100% unchanged.
+    base = DeepSeek41Parameters()
+    assert base.dcp is False
+    assert base.effective_dcp_degree(3) == 1
+    assert base.adjust_page_tokens(128, ctx3) == 128
+    assert base.adjust_context(1048576, ctx3) == 1048576
+
+
+def test_preparation_config_dcp_alignment_and_guards():
+    # Aligned 384-token context succeeds.
+    cfg = PreparationConfig(
+        parameters=DeepSeek41Parameters(dcp=True, prefill_chunk=4096),
+        devices=(0, 1, 2),
+        context=1048320,
+    )
+    assert cfg.dcp is True
+    assert cfg.dcp_degree == 3
+    assert cfg.page_tokens == 384
+    assert cfg.policy is not None
+    assert cfg.policy.dcp_degree == 3
+
+    # Explicit misaligned contexts raise crisp ValueError (Carbon Bug #2).
+    for bad_ctx in (1048576, 262144, 131072, 256):
+        with pytest.raises(ValueError, match="384-aligned"):
+            PreparationConfig(
+                parameters=DeepSeek41Parameters(dcp=True, prefill_chunk=4096),
+                devices=(0, 1, 2),
+                context=bad_ctx,
+            )
+
+    # Reject DFly2 in PreparationConfig.
+    with pytest.raises(ValueError, match="DFly2"):
+        PreparationConfig(
+            parameters=DeepSeek41Parameters(
+                dcp=True,
+                prefill_chunk=4096,
+                speculation=SpeculationParameters(method="dfly2", draft_tokens=5, max_draft_tokens=7),
+            ),
+            devices=(0, 1, 2),
+            context=261888,
+        )
+
+    # Reject TP=4 with DCP=3.
+    with pytest.raises(ValueError, match="3 GPUs"):
+        PreparationConfig(
+            parameters=DeepSeek41Parameters(dcp=True, prefill_chunk=4096),
+            devices=(0, 1, 2, 3),
+            context=261888,
+        )
+
+    # Policy fail-closed checks.
+    with pytest.raises(ValueError, match="DFly2"):
+        DeepSeek41TP3Policy.resolve(world_size=3, is_dfly2=True, dcp=True)
+    with pytest.raises(ValueError, match="dcp_degree == 3"):
+        DeepSeek41TP3Policy.resolve(world_size=4, dcp=True)
+
+    # Non-DCP PreparationConfig remains 100% unchanged.
+    cfg_std = PreparationConfig(
+        parameters=DeepSeek41Parameters(dcp=False, prefill_chunk=4096),
+        devices=(0, 1, 2),
+        context=1048576,
+    )
+    assert cfg_std.dcp is False
+    assert cfg_std.dcp_degree == 1
+    assert cfg_std.page_tokens == 128
+    assert cfg_std.policy.dcp_degree == 1
+
+
+# ---------------------------------------------------------------------------
+# 3. Carbon Bug #1 — PreparedMaintenance / PreparedBatch / SpeculativePreparation page_tokens
+# ---------------------------------------------------------------------------
+
+
+def test_bootstrap_passes_page_tokens_to_maintenance_batch_and_speculation():
+    bootstrap_path = (
+        Path(__file__).resolve().parents[2]
+        / "hyperflare_recipes"
+        / "recipes"
+        / "deepseek41"
+        / "bootstrap.py"
+    )
+    tree = ast.parse(bootstrap_path.read_text())
+
+    maint_calls = []
+    batch_calls_main = []
+    spec_calls = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func_name = node.func.id if isinstance(node.func, ast.Name) else None
+        kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+        if func_name == "PreparedMaintenance":
+            maint_calls.append((node.lineno, kw_names))
+        elif func_name == "SpeculativePreparation":
+            spec_calls.append((node.lineno, kw_names))
+        elif func_name == "PreparedBatch" and node.lineno > 2000:
+            batch_calls_main.append((node.lineno, kw_names))
+
+    assert len(maint_calls) >= 2, f"expected >=2 PreparedMaintenance calls, got {maint_calls}"
+    for lineno, kws in maint_calls:
+        assert "page_tokens" in kws, f"PreparedMaintenance at line {lineno} missing page_tokens="
+
+    assert len(spec_calls) >= 1
+    for lineno, kws in spec_calls:
+        assert "page_tokens" in kws, f"SpeculativePreparation at line {lineno} missing page_tokens="
+
+    assert len(batch_calls_main) >= 2
+    for lineno, kws in batch_calls_main:
+        assert "page_tokens" in kws, f"PreparedBatch at line {lineno} missing page_tokens="
+
+
+# ---------------------------------------------------------------------------
+# 4. Carbon Bug #5 — AttentionIndices Owner Masking, local_lengths & force_newest_rows
+# ---------------------------------------------------------------------------
+
+
+def _make_cpu_metadata(positions: list[int], page_table: list[int], *, mode: str = "verify") -> Metadata:
+    tokens = len(positions)
+    blocks = len(page_table)
+    pos_t = torch.tensor(positions, dtype=torch.int64)
+    pt_t = torch.tensor([page_table], dtype=torch.int32)
+    req_t = torch.zeros((tokens,), dtype=torch.int64)
+    starts_t = torch.tensor([min((p for p in positions if p >= 0), default=0)], dtype=torch.int64)
+    lengths_t = torch.tensor([sum(1 for p in positions if p >= 0)], dtype=torch.int64)
+    qsl_t = torch.tensor([0, tokens], dtype=torch.int32)
+    state_rows_t = torch.zeros((1,), dtype=torch.int64)
+    live_t = torch.tensor([tokens], dtype=torch.int64)
+    return Metadata(
+        token_ids=torch.zeros((tokens,), dtype=torch.int64),
+        positions=pos_t,
+        requests=req_t,
+        starts=starts_t,
+        lengths=lengths_t,
+        query_start_loc=qsl_t,
+        page_table=pt_t,
+        token_page_table=pt_t.expand(tokens, blocks).contiguous(),
+        state_rows=state_rows_t,
+        sample_indices=torch.arange(tokens, dtype=torch.int64),
+        max_query_tokens=tokens,
+        live_counts=live_t,
+    )
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_attention_indices_dcp3_verify_boundary_and_superpage_wrap(ratio: int):
+    # Crosses 16-token owner boundary (14..19), 384-token superpage boundary (382..385), plus inactive (-1).
+    positions = [14, 15, 16, 17, 18, 19, 47, 48, 382, 383, 384, 385, -1]
+    page_table = [7, 13, 21]  # physical page IDs for superpages 0, 1, 2
+    meta = _make_cpu_metadata(positions, page_table)
+
+    outs = []
+    geoms = []
+    for r in range(3):
+        idx = AttentionIndices(
+            meta,
+            mode="verify",
+            tokens=len(positions),
+            page_size=128 + len(positions),
+            width=128,
+            ratios=(ratio,),
+            fuse_decode_prologue=False,
+            dcp_degree=3,
+            dcp_rank=torch.tensor([r], dtype=torch.int64),
+        )
+        out = idx(meta)
+        outs.append(out)
+        geoms.append(out.compressed(ratio))
+
+    group_rec = group_records_for_ratio(ratio)
+    local_page_rec = local_page_records_for_ratio(ratio)
+    pos_t = torch.tensor(positions, dtype=torch.int64)
+
+    for row, p in enumerate(positions):
+        slots = [int(geoms[r].slots[row].item()) for r in range(3)]
+        lens = [int(geoms[r].lengths[row].item()) for r in range(3)]
+        idx_lens = [int(geoms[r].index_lengths[row].item()) for r in range(3)]
+        fnrs = [int(outs[r].force_newest_rows[row].item()) for r in range(3)]
+
+        if p < 0:
+            assert slots == [-1, -1, -1]
+            assert lens == [0, 0, 0]
+            assert fnrs == [0, 0, 0]
+            assert idx_lens == [0, 0, 0]
+            continue
+
+        expected_owner = (p // GROUP_TOKENS) % 3
+        expected_global_len = (p + 1) // ratio
+
+        # Exactly one rank owns the write slot.
+        owned_ranks = [r for r in range(3) if slots[r] >= 0]
+        assert owned_ranks == [expected_owner], f"pos={p}: slots={slots}, expected owner {expected_owner}"
+
+        # Verify physical slot value on owner rank matches physical page_table[p // 384] * local_page_rec + local_off.
+        superpage = p // 384
+        within_sp = p % 384
+        cycle_in_sp = within_sp // (3 * GROUP_TOKENS)
+        in_group = within_sp % GROUP_TOKENS
+        expected_local_off = (cycle_in_sp * GROUP_TOKENS + in_group) // ratio
+        expected_slot = page_table[superpage] * local_page_rec + expected_local_off
+        assert slots[expected_owner] == expected_slot
+
+        # Sum of per-rank local_lengths equals global_length!
+        assert sum(lens) == expected_global_len, f"pos={p}, ratio={ratio}: lens={lens}, global={expected_global_len}"
+
+        # Global index_lengths = min(global_len, 512) on every rank!
+        assert idx_lens == [min(expected_global_len, 512)] * 3
+
+        # force_newest_rows: exactly one rank has 1 (the owner of the newest global token)!
+        assert sum(fnrs) == 1
+        assert fnrs[expected_owner] == 1
+        for r in range(3):
+            if r != expected_owner:
+                assert fnrs[r] == 0
+
+    # Explicitly verify verify-boundary switch at pos=15 -> pos=16:
+    # row 1 is pos=15 (owner R0), row 2 is pos=16 (owner R1).
+    assert [int(outs[r].force_newest_rows[1].item()) for r in range(3)] == [1, 0, 0]
+    assert [int(outs[r].force_newest_rows[2].item()) for r in range(3)] == [0, 1, 0]
+
+    # Verify helper functions match AttentionIndices identically.
+    safe_block = (pos_t.clamp(min=0) // 384).clamp(max=len(page_table) - 1)
+    resolved_pages = torch.where(
+        pos_t >= 0,
+        meta.token_page_table[torch.arange(len(positions)), safe_block].to(torch.int64),
+        -1,
+    )
+    for r in range(3):
+        expected_fnr = dcp_force_newest_rows(pos_t, r, 3)
+        assert torch.equal(outs[r].force_newest_rows, expected_fnr)
+        global_len = torch.where(pos_t >= 0, (pos_t + 1) // ratio, 0)
+        expected_ll = dcp_local_record_counts(global_len, r, 3, group_records=group_rec)
+        assert torch.equal(geoms[r].lengths, expected_ll)
+        expected_sl = dcp_local_slots(pos_t, resolved_pages, r, 3, ratio=ratio)
+        assert torch.equal(geoms[r].slots, expected_sl)
+
+
+def test_local_global_and_filter_expand_tensor_helpers_match_stage1():
+    torch.manual_seed(42)
+    for group_rec in (8, 16):
+        local_idx = torch.randint(-2, 400, (5, 32), dtype=torch.int32)
+        for r in range(3):
+            got = local_to_global_dcp_index_tensor(
+                local_idx, torch.tensor([r], dtype=torch.int64), 3, group_rec
+            )
+            ref = local_to_global_dcp_index(local_idx, rank=r, world_size=3, group_records=group_rec)
+            assert torch.equal(got, ref)
+            # Round-trip valid entries back via Stage 1 global_to_local_dcp_index.
+            valid = local_idx >= 0
+            rt = global_to_local_dcp_index(got, rank=r, world_size=3, group_records=group_rec)
+            assert torch.equal(rt[valid], local_idx[valid])
+
+    global_blocks = torch.randint(-1, 150, (4, 64), dtype=torch.int32)
+    local_lengths = torch.tensor([90, 120, 40, 200], dtype=torch.int32)
+    for r in range(3):
+        got_cands, got_counts = filter_expand_dcp_blocks_tensor(
+            global_blocks,
+            torch.tensor([r], dtype=torch.int64),
+            3,
+            group_blocks=DCP_GROUP_BLOCKS,
+            block_size=DCP_BLOCK_SIZE,
+            local_lengths=local_lengths,
+        )
+        ref_cands, ref_counts = filter_expand_dcp_blocks(
+            global_blocks,
+            rank=r,
+            world_size=3,
+            group_blocks=DCP_GROUP_BLOCKS,
+            block_size=DCP_BLOCK_SIZE,
+            local_lengths=local_lengths,
+        )
+        assert torch.equal(got_cands, ref_cands)
+        assert torch.equal(got_counts, ref_counts)
+
+
+# ---------------------------------------------------------------------------
+# 5. Carbon Bug #6 — mxfp4_indexer Plumbing Verification
+# ---------------------------------------------------------------------------
+
+
+def test_mxfp4_indexer_bind_plumbs_dcp_kwargs(monkeypatch):
+    import hyperflare_recipes.components.mxfp4_indexer as mxfp4_mod
+
+    recorded_calls = []
+
+    class _MockDSA:
+        def bind(self, plan, **kwargs):
+            recorded_calls.append((plan, kwargs))
+            return SimpleNamespace(plan=plan, kwargs=kwargs)
+
+    monkeypatch.setattr(mxfp4_mod, "dsa", _MockDSA())
+    plan = SimpleNamespace(name="mock_plan")
+    scratch = torch.zeros((64,), dtype=torch.uint8)
+    q_mxfp4 = torch.zeros((4, 32, 64), dtype=torch.uint8)
+    q_scales = torch.zeros((4, 32, 4), dtype=torch.uint8)
+    qw = torch.zeros((4, 32), dtype=torch.bfloat16)
+    cache = torch.zeros((2, 128, 68), dtype=torch.uint8)
+    pages = torch.zeros((1, 2), dtype=torch.int32)
+    lengths = torch.full((4,), 64, dtype=torch.int32)
+    active = torch.tensor([64], dtype=torch.int32)
+    out = torch.empty((4, 512), dtype=torch.int32)
+    scores = torch.empty((4, 512), dtype=torch.float32)
+    cands_out = torch.empty((4, 2048), dtype=torch.int32)
+    counts_out = torch.empty((4,), dtype=torch.int32)
+    blk_idx = torch.empty((4, 2048), dtype=torch.int32)
+    blk_sc = torch.empty((4, 2048), dtype=torch.float32)
+    fnr = torch.ones((4,), dtype=torch.int32)
+
+    base_kw = dict(
+        scratch=scratch,
+        q_mxfp4=q_mxfp4,
+        q_scales=q_scales,
+        query_weights=qw,
+        index_k_cache=cache,
+        page_table=pages,
+        cache_lengths=lengths,
+        active_width=active,
+        output_indices=out,
+        candidate_indices=None,
+        candidate_lengths=None,
+        candidate_output=None,
+        candidate_output_lengths=None,
+    )
+
+    # 1) Legacy non-DCP call: no scores / block outputs / force_newest_rows.
+    _bind_mxfp4_plan(plan, **base_kw)
+    assert "output_scores" not in recorded_calls[-1][1]
+    assert "output_block_indices" not in recorded_calls[-1][1]
+    assert "output_block_scores" not in recorded_calls[-1][1]
+    assert "force_newest_rows" not in recorded_calls[-1][1]
+
+    # 2) DCP non-producer (L2/8/14, L24..36): plumbs output_scores only.
+    _bind_mxfp4_plan(plan, **base_kw, output_scores=scores)
+    assert recorded_calls[-1][1]["output_scores"] is scores
+    assert "output_block_indices" not in recorded_calls[-1][1]
+    assert "force_newest_rows" not in recorded_calls[-1][1]
+
+    # 3) DCP L20 producer: plumbs output_scores + block outputs + dynamic force_newest_rows.
+    _bind_mxfp4_plan(
+        plan,
+        **{**base_kw, "candidate_output": cands_out, "candidate_output_lengths": counts_out},
+        output_scores=scores,
+        output_block_indices=blk_idx,
+        output_block_scores=blk_sc,
+        force_newest_rows=fnr,
+    )
+    call = recorded_calls[-1][1]
+    assert call["output_scores"] is scores
+    assert call["output_block_indices"] is blk_idx
+    assert call["output_block_scores"] is blk_sc
+    assert call["force_newest_rows"] is fnr
+
+    # Confirm PreparedMXFP4Indexer.__init__ & __call__ expose the new optional parameters.
+    init_params = inspect.signature(PreparedMXFP4Indexer.__init__).parameters
+    call_params = inspect.signature(PreparedMXFP4Indexer.__call__).parameters
+    for p in (
+        "output_scores",
+        "output_block_indices",
+        "output_block_scores",
+        "force_newest_rows",
+        "emit_block_outputs",
+        "dynamic_force_newest",
+    ):
+        assert p in init_params
+    for p in ("output_scores", "output_block_indices", "output_block_scores", "force_newest_rows"):
+        assert p in call_params
+
+
+# ---------------------------------------------------------------------------
+# 6. Multi-Rank Pure-CPU End-to-End Architecture B Pipeline Parity Simulation
+# ---------------------------------------------------------------------------
+
+
+def test_end_to_end_cpu_dcp3_l20_to_l24_to_kv_gather_parity():
+    """Full 3-rank pure-CPU simulation of L20 -> filter_expand -> L24 -> kv_gather -> MLA view parity."""
+    torch.manual_seed(2026)
+    world = 3
+    seq_len = 900  # Spans 2 full 384-token superpages + 132-token tail (multiple 16-token chunks!)
+    num_superpages = (seq_len + 383) // 384  # 3 superpages
+    page_ids = [5, 2, 9]  # Non-contiguous physical page table!
+    num_phys_pages = 12
+    page_table = torch.tensor([page_ids], dtype=torch.int32)
+
+    # ---- Step A: Populate single-rank reference & 3-rank DCP latent caches (ratio=1 for L20..39) ----
+    # Each record has unique deterministic 288-byte payload encoding its global record ID.
+    ref_latents_r1 = torch.zeros((seq_len, NVFP4_LATENT_RECORD_BYTES), dtype=torch.uint8)
+    for g in range(seq_len):
+        # Fill each 288-byte record with a unique byte signature derived from global index g.
+        ref_latents_r1[g, 0] = g & 0xFF
+        ref_latents_r1[g, 1] = (g >> 8) & 0xFF
+        ref_latents_r1[g, 2:] = ((g * 37 + torch.arange(NVFP4_LATENT_RECORD_BYTES - 2)) & 0xFF).to(torch.uint8)
+
+    rank_caches_r1 = [
+        torch.zeros((num_phys_pages, 128, NVFP4_LATENT_RECORD_BYTES), dtype=torch.uint8)
+        for _ in range(world)
+    ]
+    all_positions = torch.arange(seq_len, dtype=torch.int64)
+    all_pages = page_table[0, all_positions // 384].to(torch.int64)
+    for r in range(world):
+        slots = dcp_local_slots(all_positions, all_pages, r, world, ratio=1)
+        for g in range(seq_len):
+            sl = int(slots[g].item())
+            if sl >= 0:
+                pg = sl // 128
+                off = sl % 128
+                rank_caches_r1[r][pg, off] = ref_latents_r1[g]
+
+    # Verify every global record was written to EXACTLY ONE rank!
+    written_count = sum(
+        int((dcp_local_slots(all_positions, all_pages, r, world, ratio=1) >= 0).sum().item())
+        for r in range(world)
+    )
+    assert written_count == seq_len
+
+    # ---- Step B: Query rows (verify boundary crossing pos=15->16, plus long-context rows up to 899) ----
+    query_positions = torch.tensor([14, 15, 16, 17, 450, 899], dtype=torch.int64)
+    num_rows = query_positions.numel()
+    # Synthetic deterministic L20 record scores [rows, seq_len] and L24 record scores [rows, seq_len].
+    l20_scores = torch.randn((num_rows, seq_len), dtype=torch.float32)
+    l24_scores = torch.randn((num_rows, seq_len), dtype=torch.float32)
+
+    # Block max scores for L20 (block_size=8): num_blocks = ceil(seq_len / 8) = 113 blocks.
+    # For each row i, visible length is query_positions[i] + 1.
+    # In L20, the newest visible block (last_pos // 8) is force-included with +inf score.
+    num_global_blocks = (seq_len + DCP_BLOCK_SIZE - 1) // DCP_BLOCK_SIZE
+    k_blocks = 32  # Use K=32 blocks (256 records) to exercise real top-k pruning on 113 blocks!
+
+    # Single-rank reference L20 top-K blocks:
+    ref_top_blocks = torch.full((num_rows, k_blocks), -1, dtype=torch.int32)
+    for i in range(num_rows):
+        vis = int(query_positions[i].item()) + 1
+        vis_blocks = (vis + DCP_BLOCK_SIZE - 1) // DCP_BLOCK_SIZE
+        newest_blk = (vis - 1) // DCP_BLOCK_SIZE
+        blk_sc = torch.full((vis_blocks,), float("-inf"), dtype=torch.float32)
+        for b in range(vis_blocks):
+            lo = b * DCP_BLOCK_SIZE
+            hi = min(vis, lo + DCP_BLOCK_SIZE)
+            blk_sc[b] = l20_scores[i, lo:hi].max()
+        blk_sc[newest_blk] = float("inf")
+        k_eff = min(k_blocks, vis_blocks)
+        _, top_b = torch.topk(blk_sc, k=k_eff, largest=True, sorted=True)
+        ref_top_blocks[i, :k_eff] = top_b.to(torch.int32)
+
+    # 3-rank DCP L20 local block scoring with force_newest_rows gating:
+    rank_blk_indices = []
+    rank_blk_scores = []
+    rank_local_lengths = []
+    for r in range(world):
+        fnr = dcp_force_newest_rows(query_positions, r, world)
+        local_lens = dcp_local_record_counts(query_positions + 1, r, world, group_records=16)
+        rank_local_lengths.append(local_lens)
+        loc_blk_idx = torch.full((num_rows, k_blocks), -1, dtype=torch.int32)
+        loc_blk_sc = torch.full((num_rows, k_blocks), float("-inf"), dtype=torch.float32)
+        for i in range(num_rows):
+            ll = int(local_lens[i].item())
+            if ll <= 0:
+                continue
+            n_loc_blk = (ll + DCP_BLOCK_SIZE - 1) // DCP_BLOCK_SIZE
+            sc_vec = torch.full((n_loc_blk,), float("-inf"), dtype=torch.float32)
+            for lb in range(n_loc_blk):
+                gb = int(local_to_global_dcp_index(torch.tensor([lb], dtype=torch.int32), r, world, DCP_GROUP_BLOCKS).item())
+                lo = gb * DCP_BLOCK_SIZE
+                hi = min(int(query_positions[i].item()) + 1, lo + DCP_BLOCK_SIZE)
+                sc_vec[lb] = l20_scores[i, lo:hi].max()
+            if int(fnr[i].item()) == 1:
+                sc_vec[n_loc_blk - 1] = float("inf")
+            k_eff = min(k_blocks, n_loc_blk)
+            vals, idxs = torch.topk(sc_vec, k=k_eff, largest=True, sorted=True)
+            loc_blk_idx[i, :k_eff] = idxs.to(torch.int32)
+            loc_blk_sc[i, :k_eff] = vals
+        rank_blk_indices.append(loc_blk_idx)
+        rank_blk_scores.append(loc_blk_sc)
+
+    merged_global_blocks = dcp_topk_merge_reference(
+        rank_blk_indices, rank_blk_scores, world_size=world, group_records=DCP_GROUP_BLOCKS, topk=k_blocks,
+    )
+
+    # Assert set-equality of L20 global top-K blocks against single-rank reference for every row!
+    for i in range(num_rows):
+        ref_set = {int(x) for x in ref_top_blocks[i].tolist() if x >= 0}
+        got_set = {int(x) for x in merged_global_blocks[i].tolist() if x >= 0}
+        assert got_set == ref_set, f"L20 block mismatch on row {i}: got={got_set}, ref={ref_set}"
+
+    # ---- Step C: filter_expand_dcp_blocks on each rank -> L24 local re-indexing -> global top-K ----
+    k_l24 = 64  # Top-64 selected records from the 256 candidate records!
+    # Single-rank reference L24 over the exact same global candidate blocks:
+    ref_l24_selected = torch.full((num_rows, k_l24), -1, dtype=torch.int32)
+    for i in range(num_rows):
+        vis = int(query_positions[i].item()) + 1
+        cand_recs = []
+        for gb in merged_global_blocks[i].tolist():
+            if gb < 0:
+                continue
+            lo = gb * DCP_BLOCK_SIZE
+            for g in range(lo, min(vis, lo + DCP_BLOCK_SIZE)):
+                cand_recs.append(g)
+        cand_t = torch.tensor(cand_recs, dtype=torch.int32)
+        cand_sc = l24_scores[i, cand_t.long()]
+        k_eff = min(k_l24, cand_t.numel())
+        _, pos = torch.topk(cand_sc, k=k_eff, largest=True, sorted=True)
+        ref_l24_selected[i, :k_eff] = cand_t[pos]
+
+    # 3-rank DCP L24 local re-indexing over filtered candidates:
+    rank_l24_glob_idx = []
+    rank_l24_scores = []
+    total_expanded_per_row = torch.zeros(num_rows, dtype=torch.int32)
+    for r in range(world):
+        cands, counts = filter_expand_dcp_blocks_tensor(
+            merged_global_blocks,
+            torch.tensor([r], dtype=torch.int64),
+            world,
+            group_blocks=DCP_GROUP_BLOCKS,
+            block_size=DCP_BLOCK_SIZE,
+            local_lengths=rank_local_lengths[r],
+        )
+        total_expanded_per_row += counts
+        loc_sel = torch.full((num_rows, k_l24), -1, dtype=torch.int32)
+        loc_sc = torch.full((num_rows, k_l24), float("-inf"), dtype=torch.float32)
+        for i in range(num_rows):
+            cnt = int(counts[i].item())
+            if cnt == 0:
+                continue
+            local_cands = cands[i, :cnt]
+            global_cands = local_to_global_dcp_index(local_cands, rank=r, world_size=world, group_records=16)
+            sc = l24_scores[i, global_cands.long()]
+            k_eff = min(k_l24, cnt)
+            vals, pos = torch.topk(sc, k=k_eff, largest=True, sorted=True)
+            loc_sel[i, :k_eff] = local_cands[pos]
+            loc_sc[i, :k_eff] = vals
+        rank_l24_glob_idx.append(loc_sel)
+        rank_l24_scores.append(loc_sc)
+
+    # Confirm filtered candidates across the 3 ranks partition the global candidates without loss/duplication!
+    for i in range(num_rows):
+        vis = int(query_positions[i].item()) + 1
+        expected_cands = sum(
+            max(0, min(vis, (gb + 1) * DCP_BLOCK_SIZE) - gb * DCP_BLOCK_SIZE)
+            for gb in merged_global_blocks[i].tolist()
+            if gb >= 0
+        )
+        assert int(total_expanded_per_row[i].item()) == expected_cands
+
+    merged_l24_global = dcp_topk_merge_reference(
+        rank_l24_glob_idx, rank_l24_scores, world_size=world, group_records=16, topk=k_l24,
+    )
+    for i in range(num_rows):
+        assert torch.equal(merged_l24_global[i], ref_l24_selected[i])
+
+    # ---- Step D: Stage 1 kv_gather_reference -> as_compressed_mla_kv_view -> bit-for-bit parity ----
+    # Pad merged_l24_global from k_l24=64 to topk=512 (with -1 sentinel) to test indexed_page_size=64 view!
+    global_selected_512 = torch.full((num_rows, DCP_TOPK), -1, dtype=torch.int32)
+    global_selected_512[:, :k_l24] = merged_l24_global
+
+    gathered_kv, scratch_indices = kv_gather_reference(
+        global_selected_512,
+        rank_caches_r1,
+        [page_table] * world,
+        group_records=16,
+        local_page_records=128,
+        record_bytes=NVFP4_LATENT_RECORD_BYTES,
+    )
+    mla_kv_view = as_compressed_mla_kv_view(gathered_kv, indexed_page_size=DCP_GATHER_INDEXED_PAGE_SIZE)
+    assert mla_kv_view.shape == (num_rows * (DCP_TOPK // 64), 64 * NVFP4_LATENT_RECORD_BYTES)
+    mla_kv_pages = mla_kv_view.view(-1, 64, NVFP4_LATENT_RECORD_BYTES)
+
+    for i in range(num_rows):
+        for k in range(DCP_TOPK):
+            g_id = int(global_selected_512[i, k].item())
+            s_id = int(scratch_indices[i, k].item())
+            if g_id < 0:
+                assert s_id == -1
+            else:
+                pg = s_id // 64
+                off = s_id % 64
+                assert torch.equal(mla_kv_pages[pg, off], ref_latents_r1[g_id])
+
+    # ---- Step E: Also verify ratio=2 (L2/8/14: group_records=8, local_page_records=64) gather parity! ----
+    n_rec_r2 = seq_len // 2  # 450 compressed records
+    ref_latents_r2 = torch.zeros((n_rec_r2, NVFP4_LATENT_RECORD_BYTES), dtype=torch.uint8)
+    for g in range(n_rec_r2):
+        ref_latents_r2[g, 0] = (g ^ 0xA5) & 0xFF
+        ref_latents_r2[g, 1] = (g >> 8) & 0xFF
+        ref_latents_r2[g, 2:] = ((g * 19 + torch.arange(NVFP4_LATENT_RECORD_BYTES - 2)) & 0xFF).to(torch.uint8)
+
+    rank_caches_r2 = [
+        torch.zeros((num_phys_pages, 64, NVFP4_LATENT_RECORD_BYTES), dtype=torch.uint8)
+        for _ in range(world)
+    ]
+    odd_positions = torch.arange(1, seq_len, 2, dtype=torch.int64)  # 450 compressed-emit positions
+    odd_pages = page_table[0, odd_positions // 384].to(torch.int64)
+    for r in range(world):
+        slots_r2 = dcp_local_slots(odd_positions, odd_pages, r, world, ratio=2)
+        for g in range(n_rec_r2):
+            sl = int(slots_r2[g].item())
+            if sl >= 0:
+                rank_caches_r2[r][sl // 64, sl % 64] = ref_latents_r2[g]
+
+    gidx_r2 = torch.full((2, DCP_TOPK), -1, dtype=torch.int32)
+    gidx_r2[0, :n_rec_r2] = torch.arange(n_rec_r2, dtype=torch.int32)
+    gidx_r2[1, :100] = torch.arange(0, 400, 4, dtype=torch.int32)
+    gathered_r2, scratch_r2 = kv_gather_reference(
+        gidx_r2,
+        rank_caches_r2,
+        [page_table] * world,
+        group_records=8,
+        local_page_records=64,
+        record_bytes=NVFP4_LATENT_RECORD_BYTES,
+    )
+    mla_r2_pages = as_compressed_mla_kv_view(gathered_r2, indexed_page_size=64).view(-1, 64, NVFP4_LATENT_RECORD_BYTES)
+    for i in range(2):
+        for k in range(DCP_TOPK):
+            g_id = int(gidx_r2[i, k].item())
+            s_id = int(scratch_r2[i, k].item())
+            if g_id < 0:
+                assert s_id == -1
+            else:
+                assert torch.equal(mla_r2_pages[s_id // 64, s_id % 64], ref_latents_r2[g_id])
+
+
+# ---------------------------------------------------------------------------
+# 7. Ping-Pong Slot Alternation & PreparedCompressedMLA indexed override
+# ---------------------------------------------------------------------------
+
+
+def test_ping_pong_slot_assignment_across_ds41_layers():
+    # DeepSeek V4.1 40-layer schedule:
+    # L0..1: SWA (ratio=0)
+    # Index sources: L2, L8, L14 (ratio=2), L20, L24, L28, L32, L36 (ratio=1)
+    index_sources = {2, 8, 14, 20, 24, 28, 32, 36}
+    ratios = [0, 0] + [2] * 18 + [1] * 20
+
+    active_slot = 0
+    next_slot = 0
+    assigned = {}
+    for layer in range(40):
+        if ratios[layer] == 0:
+            assigned[layer] = 0
+        elif layer in index_sources:
+            assigned[layer] = next_slot
+            active_slot = next_slot
+            next_slot ^= 1
+        else:
+            assigned[layer] = active_slot
+
+    # The 8 index-source layers alternate 0, 1, 0, 1, 0, 1, 0, 1!
+    expected_source_slots = {2: 0, 8: 1, 14: 0, 20: 1, 24: 0, 28: 1, 32: 0, 36: 1}
+    for src, slot in expected_source_slots.items():
+        assert assigned[src] == slot
+
+    # Every consumer layer inherits its preceding source layer's active slot!
+    for lo, hi, slot in (
+        (2, 7, 0),
+        (8, 13, 1),
+        (14, 19, 0),
+        (20, 23, 1),
+        (24, 27, 0),
+        (28, 31, 1),
+        (32, 35, 0),
+        (36, 39, 1),
+    ):
+        for l in range(lo, hi + 1):
+            assert assigned[l] == slot, f"layer {l}: expected slot {slot}, got {assigned[l]}"
+
+
+def test_compressed_mla_supports_indexed_override():
+    func_sig = inspect.signature(PreparedCompressedMLA.functional).parameters
+    call_sig = inspect.signature(PreparedCompressedMLA.__call__).parameters
+    assert "indexed" in func_sig
+    assert "indexed" in call_sig
+    assert call_sig["indexed"].default is None

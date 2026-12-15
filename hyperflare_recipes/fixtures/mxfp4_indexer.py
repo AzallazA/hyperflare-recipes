@@ -96,6 +96,8 @@ class Inputs:
             if a.get("request_ids") is not None:
                 a["request_ids"].zero_()
         a["active_width"].fill_(pages * page_size)
+        if a.get("force_newest_rows") is not None:
+            a["force_newest_rows"].fill_(1)
         if a["candidate_indices"] is not None:
             width = a["candidate_indices"].shape[1]
             candidates = torch.arange(width, dtype=torch.int32, device=device)

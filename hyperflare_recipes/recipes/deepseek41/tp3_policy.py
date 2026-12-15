@@ -627,6 +627,7 @@ class DeepSeek41TP3Policy:
     prefill: PrefillSchedulePolicy = field(default_factory=PrefillSchedulePolicy)
     decode: DecodeFusionPolicy = field(default_factory=DecodeFusionPolicy)
     resident_budget_bytes: int | None = None
+    dcp_degree: int = 1
 
     @classmethod
     def resolve(
@@ -650,6 +651,7 @@ class DeepSeek41TP3Policy:
         trellismx: bool = False,
         exl3_parked: bool = False,
         is_exl3: bool = False,
+        dcp: bool = False,
         speculative_graph_budget: int = 64,
         resident_budget_bytes: int | None = None,
         staged_compile: bool = True,
@@ -657,6 +659,17 @@ class DeepSeek41TP3Policy:
         """Automatically resolve optimal SM120 / TP=1..4 (MXFP4, TrellisMX & EXL3) policies."""
         world = int(world_size)
         chunk = int(prefill_chunk_size)
+        dcp_degree = 1
+        if dcp:
+            if is_dfly2:
+                raise ValueError(
+                    "DeepSeek V4.1 DCP Phase 1 supports Target + DSpark only; DFly2 is deferred to Phase 2"
+                )
+            if world != 3:
+                raise ValueError(
+                    f"DeepSeek V4.1 DCP Phase 1 requires world_size == dcp_degree == 3, got world_size={world}"
+                )
+            dcp_degree = world
         if (exl3_parked or is_exl3) and not is_sm103 and not is_roce:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
@@ -781,6 +794,7 @@ class DeepSeek41TP3Policy:
                 prefill=prefill,
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
+                dcp_degree=dcp_degree,
             )
         is_pcie_resident = (
             not is_sm103
@@ -977,6 +991,7 @@ class DeepSeek41TP3Policy:
                 prefill=prefill,
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
+                dcp_degree=dcp_degree,
             )
 
         if is_tp4_resident:
@@ -1092,6 +1107,7 @@ class DeepSeek41TP3Policy:
                 prefill=prefill,
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
+                dcp_degree=dcp_degree,
             )
 
         if is_trellismx_resident:
@@ -1217,6 +1233,7 @@ class DeepSeek41TP3Policy:
                 prefill=prefill,
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
+                dcp_degree=dcp_degree,
             )
 
         if is_trellismx_offload:
@@ -1298,6 +1315,7 @@ class DeepSeek41TP3Policy:
                 prefill=prefill,
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
+                dcp_degree=dcp_degree,
             )
 
         # Conservative baseline for SM103, cross-host RoCE, and non-TrellisMX offload/shared-extent entries.
@@ -1320,6 +1338,7 @@ class DeepSeek41TP3Policy:
             prefill=prefill,
             decode=decode,
             resident_budget_bytes=resident_budget_bytes,
+            dcp_degree=dcp_degree,
         )
 
     def target_weight_fingerprint_fields(self) -> dict[str, Any]:

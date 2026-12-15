@@ -259,6 +259,10 @@ def _bind_mxfp4_plan(
     request_ids=None,
     query_start_loc=None,
     persistent_merge_state=None,
+    output_scores=None,
+    output_block_indices=None,
+    output_block_scores=None,
+    force_newest_rows=None,
 ):
     if request_ids is not None and query_start_loc is not None:
         raise ValueError("specify at most one of request_ids or query_start_loc")
@@ -277,6 +281,14 @@ def _bind_mxfp4_plan(
         candidate_output=candidate_output,
         candidate_output_lengths=candidate_output_lengths,
     )
+    if output_scores is not None:
+        base["output_scores"] = output_scores
+    if output_block_indices is not None:
+        base["output_block_indices"] = output_block_indices
+    if output_block_scores is not None:
+        base["output_block_scores"] = output_block_scores
+    if force_newest_rows is not None:
+        base["force_newest_rows"] = force_newest_rows
     extra_pms = (
         {"persistent_merge_state": persistent_merge_state}
         if persistent_merge_state is not None and _dsa_supports_persistent_merge_state()
@@ -306,7 +318,7 @@ def _bind_mxfp4_plan(
         query_weights=query_weights,
         index_k_cache=index_k_cache,
         output_indices=output_indices,
-        output_scores=None,
+        output_scores=output_scores,
     )
 
 
@@ -462,7 +474,16 @@ def _write_fake(keys, cache, slots, handle):
 
 @torch.library.custom_op(
     "flare::mxfp4_index",
-    mutates_args=("output", "scratch", "candidates_out", "counts_out", "merge_state"),
+    mutates_args=(
+        "output",
+        "scratch",
+        "candidates_out",
+        "counts_out",
+        "merge_state",
+        "output_scores",
+        "output_block_indices",
+        "output_block_scores",
+    ),
 )
 def _select(
     query: torch.Tensor,
@@ -482,6 +503,10 @@ def _select(
     handle: int,
     query_start_loc: torch.Tensor | None = None,
     merge_state: torch.Tensor | None = None,
+    output_scores: torch.Tensor | None = None,
+    output_block_indices: torch.Tensor | None = None,
+    output_block_scores: torch.Tensor | None = None,
+    force_newest_rows: torch.Tensor | None = None,
 ) -> None:
     binding = _bind_mxfp4_plan(
         plan_from_handle(handle),
@@ -501,6 +526,10 @@ def _select(
         request_ids=request_ids,
         query_start_loc=query_start_loc,
         persistent_merge_state=merge_state,
+        output_scores=output_scores,
+        output_block_indices=output_block_indices,
+        output_block_scores=output_block_scores,
+        force_newest_rows=force_newest_rows,
     )
     dsa.run(binding)
 
@@ -524,6 +553,10 @@ def _select_fake(
     handle,
     query_start_loc=None,
     merge_state=None,
+    output_scores=None,
+    output_block_indices=None,
+    output_block_scores=None,
+    force_newest_rows=None,
 ):
     pass
 
@@ -547,6 +580,12 @@ class PreparedMXFP4Indexer:
         counts=None,
         candidates_out=None,
         counts_out=None,
+        output_scores=None,
+        output_block_indices=None,
+        output_block_scores=None,
+        force_newest_rows=None,
+        emit_block_outputs: bool = False,
+        dynamic_force_newest: bool = False,
         request_ids=None,
         query_start_loc=None,
         token_pages=None,
@@ -631,11 +670,22 @@ class PreparedMXFP4Indexer:
             and persistent_merge_state_max_rows > 0
             and query.shape[0] <= persistent_merge_state_max_rows
         )
+        self.has_output_scores = output_scores is not None
+        self.emit_block_outputs = bool(emit_block_outputs)
+        self.dynamic_force_newest = bool(dynamic_force_newest)
+        if self.emit_block_outputs and (output_block_indices is None or output_block_scores is None):
+            raise ValueError("emit_block_outputs=True requires output_block_indices and output_block_scores")
+        if self.dynamic_force_newest and force_newest_rows is None:
+            raise ValueError("dynamic_force_newest=True requires force_newest_rows")
         caps_extra = (
             {"persistent_merge_state": True}
             if self._declared_persistent_merge_state
             else {}
         )
+        if self.emit_block_outputs:
+            caps_extra["emit_block_outputs"] = True
+        if self.dynamic_force_newest:
+            caps_extra["dynamic_force_newest"] = True
         caps = dsa.Caps(
             device=query.device,
             num_q_heads=query.shape[1],
@@ -663,6 +713,14 @@ class PreparedMXFP4Indexer:
             candidate_output=candidates_out,
             candidate_output_lengths=counts_out,
         )
+        if output_scores is not None:
+            self.arguments["output_scores"] = output_scores
+        if output_block_indices is not None:
+            self.arguments["output_block_indices"] = output_block_indices
+        if output_block_scores is not None:
+            self.arguments["output_block_scores"] = output_block_scores
+        if force_newest_rows is not None:
+            self.arguments["force_newest_rows"] = force_newest_rows
         if request_ids is not None:
             self.arguments["request_ids"] = request_ids
         if query_start_loc is not None:
@@ -780,7 +838,16 @@ class PreparedMXFP4Indexer:
         self.layouts = {
             key: None if value is None else (tuple(value.shape), tuple(value.stride()), value.dtype)
             for key, value in self.arguments.items()
-            if key in ("q_mxfp4", "q_scales", "output_indices", "candidate_output", "candidate_output_lengths")
+            if key in (
+                "q_mxfp4",
+                "q_scales",
+                "output_indices",
+                "output_scores",
+                "candidate_output",
+                "candidate_output_lengths",
+                "output_block_indices",
+                "output_block_scores",
+            )
         }
         register_finalizer(session, self._finalize_functional)
         return self
@@ -805,6 +872,10 @@ class PreparedMXFP4Indexer:
         counts=None,
         quantized=None,
         output=None,
+        output_scores=None,
+        output_block_indices=None,
+        output_block_scores=None,
+        force_newest_rows=None,
         request_ids=None,
         query_start_loc=None,
         token_pages=None,
@@ -835,7 +906,7 @@ class PreparedMXFP4Indexer:
             dev = weights.device if query is None else query.device
 
             def allocate(name):
-                layout = self.layouts[name]
+                layout = self.layouts.get(name)
                 if layout is None:
                     return None
                 return torch.empty_strided(layout[0], layout[1], dtype=layout[2], device=dev)
@@ -847,10 +918,47 @@ class PreparedMXFP4Indexer:
                 packed, scales = quantized
             if output is None:
                 output = allocate("output_indices")
+            if output_scores is None and getattr(self, "has_output_scores", False):
+                output_scores = allocate("output_scores")
             candidates_out, counts_out = allocate("candidate_output"), allocate("candidate_output_lengths")
+            if getattr(self, "emit_block_outputs", False):
+                if output_block_indices is None:
+                    output_block_indices = allocate("output_block_indices")
+                if output_block_scores is None:
+                    output_block_scores = allocate("output_block_scores")
             scratch, = (torch.empty(shape, dtype=dtype, device=dev) for shape, dtype in self.scratch_layout)
             merge_state = getattr(self, "merge_state", None)
-            if merge_state is not None or active_qsl is not None:
+            has_dcp_extras = (
+                output_scores is not None
+                or output_block_indices is not None
+                or output_block_scores is not None
+                or force_newest_rows is not None
+            )
+            if has_dcp_extras:
+                _select(
+                    packed,
+                    scales,
+                    weights,
+                    self.cache,
+                    active_pages,
+                    lengths,
+                    active,
+                    output,
+                    scratch,
+                    candidates,
+                    counts,
+                    candidates_out,
+                    counts_out,
+                    active_req_ids,
+                    self.plan.handle,
+                    active_qsl,
+                    merge_state,
+                    output_scores,
+                    output_block_indices,
+                    output_block_scores,
+                    force_newest_rows,
+                )
+            elif merge_state is not None or active_qsl is not None:
                 _select(
                     packed,
                     scales,
@@ -888,6 +996,21 @@ class PreparedMXFP4Indexer:
                     active_req_ids,
                     self.plan.handle,
                 )
+            if getattr(self, "emit_block_outputs", False):
+                return (
+                    output,
+                    output_scores,
+                    candidates_out,
+                    counts_out,
+                    output_block_indices,
+                    output_block_scores,
+                )
+            if output_scores is not None:
+                return (
+                    (output, output_scores)
+                    if candidates_out is None
+                    else (output, output_scores, candidates_out, counts_out)
+                )
             return output if candidates_out is None else (output, candidates_out, counts_out)
         _quantize(self.query, self.packed, self.scales, self.plan.handle)
         a = self.arguments
@@ -903,7 +1026,41 @@ class PreparedMXFP4Indexer:
             eager_req_ids = a.get("request_ids")
             eager_qsl = a.get("query_start_loc")
         merge_state = getattr(self, "merge_state", None)
-        if merge_state is not None or eager_qsl is not None:
+        eager_scores = a.get("output_scores") if output_scores is None else output_scores
+        eager_blk_idx = a.get("output_block_indices") if output_block_indices is None else output_block_indices
+        eager_blk_sc = a.get("output_block_scores") if output_block_scores is None else output_block_scores
+        eager_fnr = a.get("force_newest_rows") if force_newest_rows is None else force_newest_rows
+        has_dcp_extras = (
+            eager_scores is not None
+            or eager_blk_idx is not None
+            or eager_blk_sc is not None
+            or eager_fnr is not None
+        )
+        if has_dcp_extras:
+            _select(
+                self.packed,
+                self.scales,
+                a["query_weights"],
+                self.cache,
+                eager_pages,
+                a["cache_lengths"],
+                a["active_width"],
+                self.output,
+                self.scratch,
+                a["candidate_indices"],
+                a["candidate_lengths"],
+                a["candidate_output"],
+                a["candidate_output_lengths"],
+                eager_req_ids,
+                self.plan.handle,
+                eager_qsl,
+                merge_state,
+                eager_scores,
+                eager_blk_idx,
+                eager_blk_sc,
+                eager_fnr,
+            )
+        elif merge_state is not None or eager_qsl is not None:
             _select(
                 self.packed,
                 self.scales,

@@ -36,6 +36,7 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
+from .dcp import align_dcp_context, page_tokens_for_dcp
 from .tp3_policy import DeepSeek41TP3Policy
 
 
@@ -213,6 +214,17 @@ class DeepSeek41Parameters(RecipeParameters):
              " short and prefix-warmed prompt bursts",
         status_label=lambda v: "packed prefill" if v else None,
     )
+    dcp: bool = param(
+        False,
+        flag="--dcp",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="off",
+        help="enable Architecture B decode context parallelism (DCP=3, page_tokens=384) on TP=3"
+             " for Target + DSpark",
+        status_label=lambda v: "DCP=3 (page_tokens=384)" if v else None,
+    )
     resident_max_concurrency: int | None = param(
         None,
         flag="--resident-max-concurrency",
@@ -353,6 +365,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_attention must be a boolean")
         if type(self.packed_prefill) is not bool:
             raise TypeError("packed_prefill must be a boolean")
+        if type(self.dcp) is not bool:
+            raise TypeError("dcp must be a boolean")
         if self.resident_max_concurrency is not None and (
             isinstance(self.resident_max_concurrency, bool)
             or not isinstance(self.resident_max_concurrency, int)
@@ -395,6 +409,24 @@ class DeepSeek41Parameters(RecipeParameters):
         from .exl3_parked.ranking import resolve_engram_tables_dir
 
         return resolve_engram_tables_dir(self.engram_tables_dir)
+
+    def effective_dcp_degree(self, world_size: int | None = None) -> int:
+        if not self.dcp:
+            return 1
+        return 3 if world_size is None else int(world_size)
+
+    def adjust_page_tokens(self, page_tokens: int, context: ParameterContext) -> int:
+        base = super().adjust_page_tokens(page_tokens, context)
+        if not self.dcp:
+            return base
+        return page_tokens_for_dcp(self.effective_dcp_degree(context.world_size))
+
+    def adjust_context(self, context_tokens: int, context: ParameterContext) -> int:
+        base = super().adjust_context(context_tokens, context)
+        if not self.dcp:
+            return base
+        pt = page_tokens_for_dcp(self.effective_dcp_degree(context.world_size))
+        return align_dcp_context(base, pt)
 
     @staticmethod
     def _is_single_gpu_probe(gpus: tuple[Any, ...]) -> bool:
@@ -455,6 +487,7 @@ class DeepSeek41Parameters(RecipeParameters):
             trellismx=is_trellismx,
             exl3_parked=is_exl3_parked,
             is_exl3=is_exl3,
+            dcp=self.dcp,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
         )
@@ -510,6 +543,8 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.row_shard_prefill and not self._is_unified_offload_export(context):
             allowed_row_shard = self._allowed_row_shard_prefill_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_row_shard)
+        if self.dcp:
+            sizes = tuple(size for size in sizes if size == 3)
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
@@ -536,6 +571,20 @@ class DeepSeek41Parameters(RecipeParameters):
                     f"DeepSeek V4.1 EXL3 requires world size dividing moe_intermediate_size/128 "
                     f"(got TP={exl3_world}; supported: 1, 2, 3, 6)"
                 )
+        if self.dcp:
+            if self.speculation is not None and self.speculation.method == "dfly2":
+                raise UsageError(
+                    "DeepSeek V4.1 --dcp Phase 1 supports Target + DSpark only; DFly2 is deferred to Phase 2"
+                )
+            dcp_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
+            if dcp_world is not None and dcp_world != 3:
+                raise UsageError(
+                    f"DeepSeek V4.1 --dcp requires TP=3 (world_size == dcp_degree == 3), got TP={dcp_world}"
+                )
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("DeepSeek V4.1 --dcp is not supported on SM103; select SM120 GPUs")
+            if self.multi_host or (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)):
+                raise UsageError("DeepSeek V4.1 --dcp Phase 1 requires single-host PCIe TP=3")
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")

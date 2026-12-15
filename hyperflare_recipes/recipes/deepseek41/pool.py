@@ -11,6 +11,7 @@ from ignition.components.state import StateLayout
 from hyperflare_recipes.components.paged_state import PagedStateStorage
 
 PAGE_TOKENS = 128
+LOCAL_PAGE_TOKENS = PAGE_TOKENS
 SWA_RECORD_BYTES = 528
 COMPRESSED_RECORD_BYTES = 288
 INDEX_RECORD_BYTES = 68
