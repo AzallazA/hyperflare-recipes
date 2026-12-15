@@ -49,7 +49,7 @@ def _ranges_disjoint(tensor_a, byte_start_a, byte_end_a, tensor_b):
     return hi_a <= lo_b or hi_b <= lo_a
 
 
-def attention_benchmark_inputs(arguments, *, reuse_disposable=False):
+def attention_benchmark_inputs(arguments, *, reuse_disposable=False, storage=None):
     """Private finite QKV and one full-capacity image for attention tuning."""
     query = arguments["q"]
     out = arguments.get("out")
@@ -69,7 +69,13 @@ def attention_benchmark_inputs(arguments, *, reuse_disposable=False):
         byte_end = last * source.element_size()
         need_bytes = byte_end - byte_start
         borrow = False
-        if reuse_disposable and source.is_cuda and _ranges_disjoint(source, byte_start, byte_end, out):
+        base_ptr = source.untyped_storage().data_ptr()
+        backed = (
+            storage is None
+            or not hasattr(storage, "has_backed_span")
+            or storage.has_backed_span(base_ptr + byte_start, base_ptr + byte_end)
+        )
+        if backed and reuse_disposable and source.is_cuda and _ranges_disjoint(source, byte_start, byte_end, out):
             try:
                 free_bytes, _ = torch.cuda.mem_get_info(source.device)
             except Exception:
@@ -106,7 +112,7 @@ def attention_benchmark_inputs(arguments, *, reuse_disposable=False):
 def input_factory(arguments, *, storage=None, session=None):
     def allocate():
         with (nullcontext() if storage is None else storage.transient(allow_pinned=True)):
-            return attention_benchmark_inputs(arguments, reuse_disposable=storage is not None)
+            return attention_benchmark_inputs(arguments, reuse_disposable=storage is not None, storage=storage)
 
     return candidate_inputs(allocate, session=session)
 

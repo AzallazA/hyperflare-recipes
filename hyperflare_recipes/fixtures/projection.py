@@ -20,13 +20,18 @@ def _tensor_byte_span(tensor):
 
 
 class Inputs:
-    def __init__(self, source, output, *, reuse_disposable=False):
+    def __init__(self, source, output, *, reuse_disposable=False, storage=None):
         borrow = False
         if reuse_disposable and source.is_cuda and output.is_cuda and source.device == output.device:
             s_lo, s_hi, s_off, s_end = _tensor_byte_span(source)
             o_lo, o_hi, o_off, o_end = _tensor_byte_span(output)
             need_bytes = (s_end - s_off) + (o_end - o_off)
-            if s_hi <= o_lo or o_hi <= s_lo:
+            backed = (
+                storage is None
+                or not hasattr(storage, "has_backed_span")
+                or (storage.has_backed_span(s_lo, s_hi) and storage.has_backed_span(o_lo, o_hi))
+            )
+            if backed and (s_hi <= o_lo or o_hi <= s_lo):
                 try:
                     free_bytes, _ = torch.cuda.mem_get_info(source.device)
                 except Exception:
@@ -77,6 +82,6 @@ class Inputs:
 def input_factory(source, output, *, storage=None, session=None):
     def allocate():
         with (nullcontext() if storage is None else storage.transient(allow_pinned=True)):
-            return Inputs(source, output, reuse_disposable=storage is not None)
+            return Inputs(source, output, reuse_disposable=storage is not None, storage=storage)
 
     return candidate_inputs(allocate, session=session)
