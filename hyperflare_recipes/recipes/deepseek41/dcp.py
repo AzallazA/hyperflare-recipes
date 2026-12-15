@@ -303,7 +303,7 @@ def filter_expand_dcp_blocks_tensor(
     flat_mask = exp_valid.reshape(rows, num_blocks * bs)
     # Compact valid entries densely to the front with -1 trailing padding (static-shape, graph-safe).
     width = num_blocks * bs
-    counts = flat_mask.to(torch.int32).sum(dim=1)
+    counts = flat_mask.sum(dim=1, dtype=torch.int32)
     # Sort descending by validity using stable argsort on int8 mask (1 before 0).
     order = torch.argsort(flat_mask.to(torch.int8), dim=1, descending=True, stable=True)
     compacted = torch.gather(flat_vals, 1, order)
