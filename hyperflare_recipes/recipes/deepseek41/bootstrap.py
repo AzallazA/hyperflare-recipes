@@ -2737,10 +2737,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 policy is not None
                 and policy.memory.rotate_attention_groups
                 and shard.world_size > 1
-                and getattr(forward, "compilation_variant", "shared") == "shared"
-                and kind != "vision"
+                and kind in ("prefill", "terminal_prefill", "scored_prefill", "decode", "speculative")
             ):
-                forward.compilation_variant = f"rank{shard.rank}"
+                base_variant = str(getattr(forward, "compilation_variant", "shared"))
+                rank_tag = f"rank{shard.rank}"
+                if rank_tag not in base_variant.split("_"):
+                    forward.compilation_variant = (
+                        rank_tag if base_variant == "shared" else f"{base_variant}_{rank_tag}"
+                    )
             forwards[name] = forward
             signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled,
                                               packed_token_capacity=packed_tokens, draft_tokens=draft_tokens,

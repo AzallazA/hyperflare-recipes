@@ -1111,3 +1111,199 @@ def test_non_rotated_sigs_preserve_oa_and_mla_flags():
     assert _attention_sig(attn_a, exclude_head_dependent=True) == _attention_sig(
         attn_b, exclude_head_dependent=True
     )
+
+
+def test_multilayer_and_whole_graph_fallback_variants_distinct_across_ranks():
+    """Every multi-layer compiled unit or whole-graph fallback touching rotated layers MUST get distinct variants per rank.
+
+    Regression test for:
+      - ``terminal_prefill18432`` / ``prefill18432`` whole-graph fallbacks (``compiled_stages() is None``)
+        where ``PreparedGeneration.compilation_variant == 'sample'/'record'`` previously bypassed
+        ``bootstrap.py``'s ``== 'shared'`` check, causing cross-rank ``BindingMismatch`` on
+        ``layers[20].attention.attention.sink`` (expected 24, actual 16).
+      - ``speculative1x1`` ``_ParallelDraftStemStage`` running rotated 3-layer draft + target L0, where
+        Ranks 0 and 1 share target L0=24h but have distinct draft head tuples ``(16,24,24)`` vs ``(24,16,24)``.
+      - ``terminal_prefill12288`` monolithic encoder stage (``tokens > staged_row_shard_max_tokens``).
+    """
+    from dataclasses import replace
+
+    from hyperflare_recipes.recipes.deepseek41.staged import (
+        StagedPackedSpeculativeForward,
+        StagedParallelDraftForward,
+    )
+    from tests.recipes.test_deepseek41_staged import (
+        _FakeBatch,
+        _FakeCuteMegakernel,
+        _FakePackedProposalSource,
+        _FakePackedRound,
+        _FakePackedTarget,
+        _FakePreparedGeneration,
+        _build_ds41_40layer_standard_decoder,
+        _build_ds41_row_shard_decoder,
+        _make_fake_spec_owner,
+    )
+
+    pol_tp3 = DeepSeek41TP3Policy.resolve(world_size=3)
+    assert pol_tp3.memory.rotate_attention_groups is True
+    pol_tp3_rs6k = replace(
+        pol_tp3, prefill=replace(pol_tp3.prefill, staged_row_shard_max_tokens=6144)
+    )
+    term18k_variants = []
+    pf18k_variants = []
+    term12k_mono_keys = []
+    term12k_mono_variants = []
+    spec1x1_stem_keys = []
+    spec1x1_stem_variants = []
+    prop4x6_keys = []
+    prop4x6_variants = []
+    unstaged_decode_variants = []
+
+    pol_unstaged = replace(pol_tp3, prefill=replace(pol_tp3.prefill, staged_compile=False))
+
+    def _make_rotated_draft(rank: int, batch: int):
+        draft_layers = []
+        for d_idx in range(3):
+            dg0, dg1 = rotated_attention_group_range(8, rank, 3, 40 + d_idx)
+            d_heads = (dg1 - dg0) * 8
+            d_mega = _FakeCuteMegakernel(9200 + d_idx, tokens=batch, full_layer=True)
+            d_mega.oa = d_heads * 128
+            draft_layers.append(
+                SimpleNamespace(
+                    cute_megakernel=d_mega,
+                    cute_megakernel_full_layer=True,
+                    attention=SimpleNamespace(
+                        query_shape=(batch, d_heads, 512),
+                        mla_fused_q_rope=(d_heads == 24),
+                        mla_fuses_mxfp8_wo=(d_heads == 16),
+                    ),
+                )
+            )
+        return SimpleNamespace(layers=tuple(draft_layers))
+
+    for rank in range(3):
+        # 1a. terminal_prefill18432 (is_asym_row_shard=False, gen.compilation_variant='sample')
+        dec_t18 = _build_ds41_row_shard_decoder(
+            tokens=768, encoder_only=False, with_suffix128=True, hidden=64, policy=pol_tp3
+        )
+        dec_t18.weights.shard = TensorParallelShard(rank, 3)
+        dec_t18.is_asym_row_shard = False
+        dec_t18.weight_gather.rank = rank
+        dec_t18.weight_gather.has_rotated_groups = True
+        _apply_rotated_head_dependent_attrs(dec_t18, rank=rank, start_idx=20)
+        batch_t18 = _FakeBatch(tokens=768, rows=1)
+        gen_t18 = _FakePreparedGeneration(dec_t18, batch_t18, sample=True)
+        assert gen_t18.compilation_variant == "sample"
+        staged_t18 = StagedRowShardPrefillForward(gen_t18, name="terminal_prefill18432", policy=pol_tp3)
+        staged_t18._meta_layout = replace(staged_t18._meta_layout, tokens=18432)
+        assert staged_t18.compiled_stages() is None
+        term18k_variants.append(staged_t18.compilation_variant)
+        # Inner forward variant remains untouched for any staged consumer
+        assert gen_t18.compilation_variant == "sample"
+
+        # 1b. prefill18432 (encoder_only=True, is_asym_row_shard=False, gen.compilation_variant='record')
+        dec_p18 = _build_ds41_row_shard_decoder(
+            tokens=768, encoder_only=True, with_suffix128=False, hidden=64, policy=pol_tp3
+        )
+        dec_p18.weights.shard = TensorParallelShard(rank, 3)
+        dec_p18.is_asym_row_shard = False
+        dec_p18.weight_gather.rank = rank
+        dec_p18.weight_gather.has_rotated_groups = True
+        gen_p18 = _FakePreparedGeneration(dec_p18, _FakeBatch(tokens=768, rows=1), sample=False, with_context=False)
+        assert gen_p18.compilation_variant == "record"
+        staged_p18 = StagedRowShardPrefillForward(gen_p18, name="prefill18432", policy=pol_tp3)
+        staged_p18._meta_layout = replace(staged_p18._meta_layout, tokens=18432)
+        assert staged_p18.compiled_stages() is None
+        pf18k_variants.append(staged_p18.compilation_variant)
+
+        # 2. terminal_prefill12288 (monolithic encoder + staged suffix128 when staged_row_shard_max_tokens=6144)
+        dec_t12 = _build_ds41_row_shard_decoder(
+            tokens=768, encoder_only=False, with_suffix128=True, hidden=64, policy=pol_tp3_rs6k
+        )
+        dec_t12.weights.shard = TensorParallelShard(rank, 3)
+        dec_t12.is_asym_row_shard = False
+        dec_t12.weight_gather.rank = rank
+        dec_t12.weight_gather.has_rotated_groups = True
+        dec_t12.weight_gather.layer_rank_groups = lambda idx: rotated_attention_rank_groups(8, 3, idx)
+        dec_t12.weight_gather.layer_local_groups = (
+            lambda idx, r=rank: rotated_attention_rank_groups(8, 3, idx)[r]
+        )
+        _apply_rotated_head_dependent_attrs(dec_t12, rank=rank, start_idx=20)
+        gen_t12 = _FakePreparedGeneration(dec_t12, _FakeBatch(tokens=768, rows=1), sample=True)
+        staged_t12 = StagedRowShardPrefillForward(gen_t12, name="terminal_prefill12288", policy=pol_tp3_rs6k)
+        staged_t12._meta_layout = replace(staged_t12._meta_layout, tokens=12288)
+        t12_stages = staged_t12.compiled_stages()
+        assert t12_stages is not None
+        term12k_mono_keys.append(t12_stages[0].item_key)
+        term12k_mono_variants.append(t12_stages[0].variant)
+
+        # 3. speculative1x1 (_ParallelDraftStemStage runs BOTH rotated 3-layer draft AND target L0!)
+        owner = _make_fake_spec_owner(max_batch=8, hidden=64)
+        tgt_1x1 = _FakePackedTarget(
+            owner, 1, 2, 2, use_cute_megakernel=True, cute_full_layer=True, generate_proposals=True
+        )
+        tgt_1x1.draft = _make_rotated_draft(rank, batch=1)
+        tgt_1x1.decoder.weights.shard = TensorParallelShard(rank, 3)
+        _apply_rotated_head_dependent_attrs(tgt_1x1.decoder, rank=rank)
+        st_1x1 = StagedParallelDraftForward(tgt_1x1, name="speculative1x1", policy=pol_tp3).compiled_stages()
+        assert st_1x1 is not None
+        spec1x1_stem_keys.append(st_1x1[0].item_key)
+        spec1x1_stem_variants.append(st_1x1[0].variant)
+
+        # 4. packed-speculative4x6 (_PackedProposalStage runs rotated 3-layer draft)
+        prop_src = _FakePackedProposalSource(owner, 4, 6, draft_uses_cute=True)
+        prop_src.draft = _make_rotated_draft(rank, batch=4)
+        tgt_4x6 = _FakePackedTarget(
+            owner, 4, 6, 16, use_cute_megakernel=True, cute_full_layer=True, generate_proposals=False
+        )
+        tgt_4x6.decoder.weights.shard = TensorParallelShard(rank, 3)
+        _apply_rotated_head_dependent_attrs(tgt_4x6.decoder, rank=rank)
+        st_4x6 = StagedPackedSpeculativeForward(
+            _FakePackedRound(prop_src, tgt_4x6), name="packed-speculative4x6", policy=pol_tp3
+        ).compiled_stages()
+        assert st_4x6 is not None
+        prop4x6_keys.append(st_4x6[0].item_key)
+        prop4x6_variants.append(st_4x6[0].variant)
+
+        # 5. StagedNonDmaGenerationForward whole-graph fallback (staged_compile=False)
+        dec_d16 = _build_ds41_40layer_standard_decoder(
+            mode="decode", tokens=16, rows=16, hidden=64, policy=pol_unstaged
+        )
+        dec_d16.weights.shard = TensorParallelShard(rank, 3)
+        _apply_rotated_head_dependent_attrs(dec_d16, rank=rank)
+        gen_d16 = _FakePreparedGeneration(dec_d16, _FakeBatch(tokens=16, rows=16), sample=True)
+        staged_d16 = StagedNonDmaGenerationForward(gen_d16, name="decode16", policy=pol_unstaged)
+        assert staged_d16.compiled_stages() is None
+        unstaged_decode_variants.append(staged_d16.compilation_variant)
+
+    # All whole-graph fallbacks MUST have 3 distinct variants across Ranks 0/1/2!
+    assert term18k_variants == ["sample_rank0", "sample_rank1", "sample_rank2"]
+    assert pf18k_variants == ["record_rank0", "record_rank1", "record_rank2"]
+    assert unstaged_decode_variants == ["sample_rank0", "sample_rank1", "sample_rank2"]
+
+    # All multi-layer stages MUST have IDENTICAL item_keys across ranks AND 3 DISTINCT variants!
+    assert term12k_mono_keys[0] == term12k_mono_keys[1] == term12k_mono_keys[2]
+    assert len(set(term12k_mono_variants)) == 3, f"expected 3 distinct mono variants, got {term12k_mono_variants}"
+
+    assert spec1x1_stem_keys[0] == spec1x1_stem_keys[1] == spec1x1_stem_keys[2]
+    assert len(set(spec1x1_stem_variants)) == 3, (
+        f"speculative1x1 stem must distinguish all 3 ranks (R0 & R1 share L0=24h but differ in draft!): "
+        f"{spec1x1_stem_variants}"
+    )
+
+    assert prop4x6_keys[0] == prop4x6_keys[1] == prop4x6_keys[2]
+    assert len(set(prop4x6_variants)) == 3, f"expected 3 distinct proposal variants, got {prop4x6_variants}"
+
+    # Non-rotated decoder leaves compilation_variant untouched ('sample' across all ranks)
+    non_rot_variants = []
+    for rank in range(3):
+        dec_nr = _build_ds41_40layer_standard_decoder(
+            mode="decode", tokens=16, rows=16, hidden=64, policy=pol_unstaged
+        )
+        dec_nr.weights.shard = TensorParallelShard(rank, 3)
+        for layer in dec_nr.layers:
+            layer.attention.query_shape = (16, 24, 512)
+        gen_nr = _FakePreparedGeneration(dec_nr, _FakeBatch(tokens=16, rows=16), sample=True)
+        staged_nr = StagedNonDmaGenerationForward(gen_nr, name="decode16", policy=pol_unstaged)
+        assert staged_nr.compiled_stages() is None
+        non_rot_variants.append(staged_nr.compilation_variant)
+    assert non_rot_variants == ["sample", "sample", "sample"]

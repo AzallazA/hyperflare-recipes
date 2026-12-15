@@ -955,6 +955,57 @@ def _rotated_layer_variant(variant: str, decoder, layer) -> str:
     return _append_variant_tag(variant, _rotated_head_variant_tag(layer))
 
 
+def _rotated_layers_variant_tag(layers, *, prefix: str = "d", force: bool = False) -> str:
+    """Variant suffix capturing ordered per-layer head/oa/MLA signatures for multi-layer stages."""
+    layers = tuple(layers or ())
+    if not layers:
+        return ""
+    heads = tuple(_layer_attn_heads(layer) for layer in layers)
+    positive = {h for h in heads if h > 0}
+    if not positive:
+        return ""
+    if not force and len(positive) <= 1:
+        return ""
+    tags = tuple(_rotated_head_variant_tag(layer) or f"h{h}" for layer, h in zip(layers, heads, strict=True))
+    return f"{prefix}" + "_".join(tags)
+
+
+def _rotated_whole_graph_variant(base: str, forward) -> str:
+    """Return a rank-scoped variant when a whole-graph forward touches rotated attention layers."""
+    decoder = getattr(forward, "decoder", None)
+    if decoder is None:
+        target = getattr(forward, "target", None)
+        decoder = getattr(target, "decoder", None) if target is not None else None
+    source = getattr(forward, "source", None)
+    draft = getattr(source, "draft", None) if source is not None else getattr(forward, "draft", None)
+    wg = getattr(decoder, "weight_gather", None) if decoder is not None else None
+    has_rotated = bool(
+        (decoder is not None and _decoder_has_rotated_heads(decoder))
+        or (wg is not None and getattr(wg, "has_rotated_groups", False))
+        or bool(_rotated_layers_variant_tag(getattr(draft, "layers", ())))
+    )
+    if not has_rotated:
+        return base
+    rank = getattr(wg, "rank", None)
+    if rank is None and decoder is not None:
+        rank = getattr(getattr(getattr(decoder, "weights", None), "shard", None), "rank", None)
+    if rank is not None:
+        rank_tag = f"rank{int(rank)}"
+        if rank_tag in base.split("_"):
+            return base
+        return rank_tag if base == "shared" else f"{base}_{rank_tag}"
+    parts: list[str] = []
+    if decoder is not None:
+        tag = _rotated_layers_variant_tag(getattr(decoder, "layers", ()), prefix="l", force=True)
+        if tag:
+            parts.append(tag)
+    if draft is not None:
+        dtag = _rotated_layers_variant_tag(getattr(draft, "layers", ()), prefix="d", force=True)
+        if dtag:
+            parts.append(dtag)
+    return _append_variant_tag(base, "_".join(parts)) if parts else base
+
+
 def _attention_sig(attn, *, exclude_head_dependent: bool = False) -> tuple:
     if attn is None:
         return ("none",)
@@ -1755,6 +1806,18 @@ class _StagedForwardBase:
         if forward is None:
             raise AttributeError(item)
         return getattr(forward, item)
+
+    @property
+    def compilation_variant(self) -> str:
+        override = self.__dict__.get("_compilation_variant")
+        if override is not None:
+            return override
+        base = str(getattr(self.forward, "compilation_variant", "shared"))
+        return _rotated_whole_graph_variant(base, self.forward)
+
+    @compilation_variant.setter
+    def compilation_variant(self, value: str) -> None:
+        self.__dict__["_compilation_variant"] = str(value)
 
     def compiled_stages(self) -> tuple[CompiledStage, ...] | None:
         if not _policy_staged_compile_enabled(self._policy):
@@ -3496,11 +3559,13 @@ def _build_verify_or_packed_stages(
             packed.broadcast is not None,
             bool(packed.fuse_decode_prologue),
         )
-        draft_heads = tuple(_layer_attn_heads(l) for l in getattr(draft, "layers", ()))
-        prop_variant = (
-            _append_variant_tag(variant, "dh" + "_".join(str(h) for h in draft_heads))
-            if len({h for h in draft_heads if h > 0}) > 1
-            else variant
+        prop_variant = _append_variant_tag(
+            variant,
+            _rotated_layers_variant_tag(
+                getattr(draft, "layers", ()),
+                prefix="d",
+                force=_decoder_has_rotated_heads(decoder),
+            ),
         )
         stages.append(
             CompiledStage(
@@ -3634,6 +3699,14 @@ def _build_verify_or_packed_stages(
                 exclude_head_dependent=_decoder_has_rotated_heads(decoder),
             ),
         )
+        spec_stem_variant = _append_variant_tag(
+            _rotated_layer_variant(variant, decoder, decoder.layers[0]),
+            _rotated_layers_variant_tag(
+                getattr(getattr(target, "draft", None), "layers", ()),
+                prefix="d",
+                force=_decoder_has_rotated_heads(decoder),
+            ),
+        )
         stages.append(
             CompiledStage(
                 key=f"ds41_spec_stem_b{target.batch}_w{target.width}_p{tokens}_{_short_sig_tag(stem_sig)}",
@@ -3654,7 +3727,7 @@ def _build_verify_or_packed_stages(
                     has_aux=has_aux,
                 ),
                 example_args=None,
-                variant=_rotated_layer_variant(variant, decoder, decoder.layers[0]),
+                variant=spec_stem_variant,
                 namespace_exclude=stem_ns_exclude,
                 writes=tuple(stem_writes),
             )
@@ -6372,9 +6445,16 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 self._suffix_geom_layout.has_image_mask,
             )
             _mono_wg = getattr(decoder, "weight_gather", None)
+            _mono_rank = getattr(_mono_wg, "rank", None)
+            if _mono_rank is None:
+                _mono_rank = getattr(getattr(getattr(decoder, "weights", None), "shard", None), "rank", None)
+            _mono_rotated = bool(
+                (_mono_wg is not None and getattr(_mono_wg, "has_rotated_groups", False))
+                or _decoder_has_rotated_heads(decoder)
+            )
             _mono_variant = (
-                _append_variant_tag(enc_variant, f"r{_mono_wg.rank}")
-                if _mono_wg is not None and getattr(_mono_wg, "has_rotated_groups", False)
+                _append_variant_tag(enc_variant, f"r{int(_mono_rank)}")
+                if _mono_rotated and _mono_rank is not None
                 else enc_variant
             )
             mono_stage = CompiledStage(
