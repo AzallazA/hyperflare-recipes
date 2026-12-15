@@ -193,9 +193,15 @@ def side_budgets(num_sms: int, k: int) -> tuple[int, int]:
     return num_sms - k, k
 
 
+def _sanitize_ids(ids: torch.Tensor, num_experts: int) -> torch.Tensor:
+    """Map out-of-range / masked router sentinels (e.g. -1 from packed prefill) to bucket ``num_experts``."""
+    sentinel = torch.full_like(ids, num_experts)
+    return torch.where((ids >= 0) & (ids < num_experts), ids, sentinel)
+
+
 def torch_prep(ids, weights, hidden, num_experts: int, hot_rows: int):
     rows, top_k = ids.shape
-    flat = ids.reshape(-1).to(torch.int64)
+    flat = _sanitize_ids(ids, num_experts).reshape(-1).to(torch.int64)
     order = torch.argsort(flat, stable=True)
     token_sorted = torch.div(order, top_k, rounding_mode="floor")
     weight_sorted = weights.reshape(-1).index_select(0, order).to(torch.float16)
@@ -218,7 +224,7 @@ def fused_prep_outputs(ext, ids, weights, hidden, num_experts: int, hot_rows: in
     x16 = torch.empty((rows, xmoe.HIDDEN), dtype=torch.float16, device=dev)
     acc = torch.empty((rows, xmoe.HIDDEN), dtype=torch.float32, device=dev)
     ext.xmoe_decode_prep(
-        ids.contiguous(),
+        _sanitize_ids(ids, num_experts).contiguous(),
         weights.contiguous(),
         hidden.contiguous(),
         int(hot_rows),
@@ -753,7 +759,7 @@ def _moe(handle: int, hidden, ids, weights, out, limit: float, add=None):
     if FUSED_PREP and not prefill and rows <= FUSED_PREP_MAX_ROWS:
         _fused_moe(ext, bank, groups, hidden, ids, weights, out, limit, add=add)
         return
-    flat = ids.reshape(-1).to(torch.int64)
+    flat = _sanitize_ids(ids, bank.num_experts).reshape(-1).to(torch.int64)
     order = torch.argsort(flat, stable=True)
     token_sorted = torch.div(order, top_k, rounding_mode="floor")
     weight_sorted = weights.reshape(-1).index_select(0, order).to(torch.float16)
@@ -900,9 +906,19 @@ def ds41_exl3_moe_prep(
 
     bank, _, _ = _BANKS[handle]
     hot_rows = bank.hot_rows if bank.parked else bank.num_experts + 1
-    table = hot_map if hot_map is not None else torch.empty(0, dtype=torch.int32, device=ids.device)
+    if hot_map is not None:
+        safe_idx = ids.clamp(0, bank.num_experts - 1).to(torch.int64)
+        mapped = torch.index_select(hot_map, 0, safe_idx.reshape(-1)).view(ids.shape)
+        safe_ids = torch.where(
+            (ids >= 0) & (ids < bank.num_experts),
+            mapped,
+            torch.full_like(mapped, bank.num_experts),
+        ).contiguous()
+    else:
+        safe_ids = _sanitize_ids(ids, bank.num_experts).contiguous()
+    table = torch.empty(0, dtype=torch.int32, device=ids.device)
     merges.extension().xmoe_decode_prep_mapped(
-        ids.contiguous(), table, weights.contiguous(), hidden.contiguous(),
+        safe_ids, table, weights.contiguous(), hidden.contiguous(),
         int(hot_rows), token_sorted, weight_sorted, hot, cold, x16, acc,
     )
 
