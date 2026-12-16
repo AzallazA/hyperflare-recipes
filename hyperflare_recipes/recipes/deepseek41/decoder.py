@@ -4603,6 +4603,8 @@ class PreparedLayer:
                 activation_mode="auto",
                 encoded=ffn_shared_encoded,
                 strided_a=bool(self._strided_ffn_a_requested and shared_native_strided_a),
+                fused_swiglu_up_quant=bool(prefill_pol.fused_swiglu_up_quant),
+                shdn_dp_tactics=bool(prefill_pol.shdn_dp_tactics),
             )
             self.concurrent_shared = None
             if shared_overlap_active:
@@ -5294,6 +5296,8 @@ class PreparedLayer:
                 swiglu_limit=text["swiglu_limit"],
                 round_silu=False,
                 activation_mode="auto",
+                fused_swiglu_up_quant=bool(prefill_pol.fused_swiglu_up_quant),
+                shdn_dp_tactics=bool(prefill_pol.shdn_dp_tactics),
             )
             self.concurrent_shared = None
             self.mlp_reduce = None

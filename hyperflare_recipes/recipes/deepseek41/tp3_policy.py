@@ -107,11 +107,42 @@ _TP3_PREFILL_LADDERS: dict[int, tuple[int, ...]] = {
     9216: (64, 128, 256, 512, 768, 1536, 3072, 4608, 6144, 8448, 9216),
     12288: (64, 128, 256, 512, 768, 1536, 3072, 4608, 6144, 8448, 9216, 12288),
     15360: (64, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360),
-    18432: (64, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360, 18432),
+    18432: (64, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 10752, 12288, 14592, 15360, 18432),
 }
 
 # Default encoder-only skip-suffix capacities for TP=3 chunks.
 SKIP_SUFFIX_DEFAULT: tuple[int, ...] = (3072, 3584, 4096)
+
+
+def _b12x_supports_direct_dst_targets() -> bool:
+    """Return True when b12x PCIe DMA supports zero-SM multi-target all-gather + data_done_event."""
+    try:
+        from b12x.comm import pcie
+    except ImportError:
+        return False
+    return bool(
+        getattr(pcie, "SUPPORTS_DIRECT_DST_TARGETS", False)
+        and getattr(pcie, "SUPPORTS_DATA_DONE_EVENT", False)
+    )
+
+
+def _b12x_supports_fused_swiglu_up_quant() -> bool:
+    """Return True when b12x exposes fused 288-thread Prefill128x256 SwiGLU+MXFP8Quant."""
+    try:
+        from b12x._lib.dense_gemm.compile import _get_compiled_prefill_128x256_swiglu_quant
+        from b12x._lib.dense_gemm.config import _prefill_128x256_v15_enabled
+    except ImportError:
+        return False
+    return bool(callable(_get_compiled_prefill_128x256_swiglu_quant) and _prefill_128x256_v15_enabled())
+
+
+def _b12x_supports_shdn_dp_tactics() -> bool:
+    """Return True when b12x exposes Prefill128x256 v15 data-parallel dense GEMM tactics."""
+    try:
+        from b12x._lib.dense_gemm.config import _prefill_128x256_v15_enabled
+    except ImportError:
+        return False
+    return bool(_prefill_128x256_v15_enabled())
 
 
 def default_tp3_prefill_ladder(chunk_size: int) -> tuple[int, ...] | None:
@@ -127,7 +158,9 @@ def default_tp3_skip_suffix(
     chunk = int(chunk_size)
     if chunk <= 128:
         return None
-    if chunk in (9216, 12288, 15360, 18432):
+    if chunk == 18432:
+        return (6144, 8448, 10752, 12288, 14592, 15360, 18432)
+    if chunk in (9216, 12288, 15360):
         return (chunk,)
     if chunk == 7680:
         return (3072, 4608, 6144, 7680)
@@ -362,6 +395,7 @@ class PrefillSchedulePolicy:
 
     # DMA & packed-prefill shaping.
     prefill_dma: bool = False
+    use_memop_sync: bool = False
     rs_only_dma: bool = False
     half_slot_prefill_ar: bool = False
     chunked_live_rows_ar: bool = False
@@ -369,6 +403,7 @@ class PrefillSchedulePolicy:
     non_ar_packed_prefill_max_tokens: int = 1024
     prefill_graphs: tuple[int, ...] | None = None
     prefill_skip_suffix: tuple[int, ...] | None = None
+    sym_ag_fast_mode: int = 1
 
     # Zero-rep attention weight gather (components/weight_gather.py).
     weight_prepack: bool = False
@@ -381,7 +416,10 @@ class PrefillSchedulePolicy:
     vec_unpack_views3: bool = False
     wg_woa_views3: bool = False
     asym_wob_phased: bool = False
+    direct_dst_wg: bool = False
     moe_reserve_sms: int | None = None
+    fused_swiglu_up_quant: bool = False
+    shdn_dp_tactics: bool = False
 
     # Peak-pool0 discipline (<= 962 MiB at PREFILL=18432).
     defer_qb_half_b: bool = False
@@ -823,7 +861,7 @@ class DeepSeek41TP3Policy:
             memory = MemoryPlacementPolicy(
                 embed_host=True,
                 embed_rows=True,
-                host_embed_max_ctas=128,
+                host_embed_max_ctas=256,
                 shard_host_embed=use_rs,
                 vision_host=True,
                 vision_stage=True,
@@ -846,7 +884,7 @@ class DeepSeek41TP3Policy:
                 engram_full_projection=True,
                 peer_slab=True,
                 compact_oneshot=True,
-                engram_single_chunk_decode=True,
+                engram_single_chunk_decode=not tight_tp3,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
                 graph_overhead_bytes=1 << 30,
@@ -864,12 +902,14 @@ class DeepSeek41TP3Policy:
 
             prefill = PrefillSchedulePolicy(
                 prefill_dma=True,
+                use_memop_sync=True,
                 rs_only_dma=rs_only_dma,
                 half_slot_prefill_ar=True,
                 chunked_live_rows_ar=True,
                 non_ar_packed_prefill_max_tokens=1024 if rs_only_dma else 2048,
                 prefill_graphs=ladder,
                 prefill_skip_suffix=skip_suffix,
+                sym_ag_fast_mode=1,
                 weight_prepack=use_rsa,
                 phased_wg_l1_19=use_rsa,
                 asym_wg_dma=use_rsa,
@@ -880,10 +920,13 @@ class DeepSeek41TP3Policy:
                 vec_unpack_views3=use_rsa,
                 wg_woa_views3=use_rsa,
                 asym_wob_phased=use_rsa,
-                moe_reserve_sms=2 if use_rs else None,
+                direct_dst_wg=use_rsa and _b12x_supports_direct_dst_targets(),
+                moe_reserve_sms=6 if use_rs else None,
+                fused_swiglu_up_quant=_b12x_supports_fused_swiglu_up_quant(),
+                shdn_dp_tactics=_b12x_supports_shdn_dp_tactics(),
                 defer_qb_half_b=use_rsa,
                 hide_wob_8k=use_rsa,
-                hide_wob_max_h=4224,
+                hide_wob_max_h=7680,
                 comp_views3=use_rsa,
                 ffn_packed_views3=use_rs,
                 comp_pre_qb_half_b=use_rsa,
@@ -923,7 +966,7 @@ class DeepSeek41TP3Policy:
                 overlap_engram_lookup=use_rs,
                 decouple_engram_dma=use_rs,
                 decollide_engram1_mlp0=use_rs,
-                pace_engram_cr_mlp1=1 if use_rsa else 0,
+                pace_engram_cr_mlp1=2 if use_rsa else 0,
                 fix_l14_engram_overlap=use_rs,
                 engram_prefill_chunk_rows=6144,
                 engram_chunk_rows=768,
@@ -938,7 +981,7 @@ class DeepSeek41TP3Policy:
                 engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
-                staged_row_shard_max_tokens=0,
+                staged_row_shard_max_tokens=18432,
             )
 
             decode = DecodeFusionPolicy(

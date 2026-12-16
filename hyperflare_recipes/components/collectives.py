@@ -249,20 +249,36 @@ def create_dma_all_reduce_runtime(
     hidden_size,
     ipc=None,
     element_bytes=2,
+    use_memop_sync: bool = False,
+    sym_ag_fast_mode: int | None = None,
 ):
     """Allocate a b12x copy-engine ring for prefill reductions in caller-owned shared storage."""
+    import inspect
     from b12x.comm.pcie import DmaAllReduce
 
     if any(type(value) is not int or value <= 0 for value in (max_tokens, hidden_size)):
         raise ValueError("all-reduce capacities must be positive integers")
     if element_bytes not in (2, 4):
         raise ValueError("all-reduce storage must use two- or four-byte elements")
-    return DmaAllReduce(
+    kwargs = dict(
         exchange_group=group,
         device=device,
         max_bytes=max_tokens * hidden_size * element_bytes,
         ipc=ipc,
     )
+    try:
+        params = inspect.signature(DmaAllReduce.__init__).parameters
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = False
+    if use_memop_sync:
+        kwargs["use_memop_sync"] = True
+    elif "use_memop_sync" in params or has_var_kw:
+        kwargs["use_memop_sync"] = False
+    if sym_ag_fast_mode is not None and ("sym_ag_fast_mode" in params or has_var_kw):
+        kwargs["sym_ag_fast_mode"] = int(sym_ag_fast_mode)
+    return DmaAllReduce(**kwargs)
 
 
 def create_prefill_dma_all_reduce_runtime(

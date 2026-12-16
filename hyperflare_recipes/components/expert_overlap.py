@@ -17,8 +17,10 @@ from hyperflare_recipes.components.dense_epilogues import (
     _align_streamk_nbytes,
     allocate_mxfp8_activation_bases,
     is_fused_swiglu_down_plan,
+    is_fused_swiglu_up_quant_plan,
     mxfp8_bases_from_byte_buffer,
     run_fused_swiglu_down,
+    run_fused_swiglu_up_quant,
 )
 from hyperflare_recipes.components.linear import QuantizedProjection
 from ignition.preparation.scratch import ScratchArena
@@ -162,32 +164,68 @@ def _run_shared_expert(
             )
 
     gate_up, intermediate, projected = outputs[:3]
-    fused_down = is_fused_swiglu_down_plan(plans[1])
-    if not fused_down and plans[-1] == 0:
+    fused_up_quant = is_fused_swiglu_up_quant_plan(plans[0])
+    fused_down = (not fused_up_quant) and is_fused_swiglu_down_plan(plans[1])
+    if not fused_up_quant and not fused_down and plans[-1] == 0:
         raise ValueError("missing shared-expert activation plan")
     with torch.cuda.stream(auxiliary):
-        project(source, 0, gate_up)
-        if fused_down:
-            bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
-            sk_ws = _carve_streamk_workspace(workspace, streamk_offset, streamk_nbytes)
-            run_fused_swiglu_down(
-                gate_up,
-                bases[0],
-                bases[1],
-                bases[2],
+        if fused_up_quant:
+            from b12x import gemm
+            from b12x.preparation.types import plan_from_handle
+            from b12x.quantization import mxfp8
+
+            down_bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
+            if quantizers[0] <= 0:
+                a_values, a_scale_mma = external_encoded[0], external_encoded[2]
+            else:
+                up_bases = encoded[encoding_offsets[0] : encoding_offsets[1]]
+                mxfp8.quantize_dense_rows(
+                    source, *up_bases, plan=plan_from_handle(quantizers[0])
+                )
+                a_values, a_scale_mma = up_bases[0], up_bases[2]
+            run_fused_swiglu_up_quant(
+                a_values,
+                a_scale_mma,
+                weights[0],
+                scales[0],
+                down_bases[0],
+                down_bases[2],
+                workspace,
+                plans[0],
+                stream=auxiliary,
+            )
+            gemm.mxfp8_mm_bases(
+                down_bases[0],
+                down_bases[2],
                 weights[1],
                 scales[1],
                 projected,
-                plans[1],
-                stream=auxiliary,
-                streamk_workspace=sk_ws,
+                workspace,
+                plan=plan_from_handle(plans[1]),
             )
         else:
-            if activation == "relu2":
-                torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])
+            project(source, 0, gate_up)
+            if fused_down:
+                bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
+                sk_ws = _carve_streamk_workspace(workspace, streamk_offset, streamk_nbytes)
+                run_fused_swiglu_down(
+                    gate_up,
+                    bases[0],
+                    bases[1],
+                    bases[2],
+                    weights[1],
+                    scales[1],
+                    projected,
+                    plans[1],
+                    stream=auxiliary,
+                    streamk_workspace=sk_ws,
+                )
             else:
-                torch.ops.b12x.hyperconnection_swiglu(gate_up, intermediate, limit, round_silu, plans[-1])
-            project(intermediate, 1, projected)
+                if activation == "relu2":
+                    torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])
+                else:
+                    torch.ops.b12x.hyperconnection_swiglu(gate_up, intermediate, limit, round_silu, plans[-1])
+                project(intermediate, 1, projected)
         if len(weights) == 3:
             project(source, 2, outputs[3])
 
@@ -568,6 +606,9 @@ class ConcurrentSharedExpert:
         self.defer_launch = bool(defer_launch)
         self.accept_external_encoded = bool(accept_external_encoded)
         self.stage_strided_external_a = bool(stage_strided_external_a and accept_external_encoded)
+        self._fused_swiglu_up_quant = bool(
+            getattr(mlp.up_projection, "is_fused_swiglu_up_quant", False)
+        )
         self.projections = (mlp.up_projection, mlp.down_projection)
         self.outputs = [mlp.up_projection.output, mlp.intermediate, mlp.down_projection.output]
         if gate_projection is not None:
@@ -576,10 +617,19 @@ class ConcurrentSharedExpert:
         self.weights, self.scales, self.gains, self.activation_scales, self.scale_kinds = [], [], [], [], []
         self.bound_encoded = []
         self.encoding_offsets = [0]
-        for projection in self.projections:
+        for index, projection in enumerate(self.projections):
             if projection.bias is not None:
                 raise ValueError("shared-expert overlap requires unbiased projections")
-            if getattr(projection, "is_fused_swiglu_down", False):
+            if getattr(projection, "is_fused_swiglu_up_quant", False):
+                values, scales = projection.parts[:2]
+                gain, activation_scale, kind = None, None, "none"
+                if projection.quantizer_plan is not None:
+                    self.bound_encoded.extend(projection.input_encoded_bases)
+            elif getattr(projection, "is_fused_swiglu_down", False):
+                values, scales = projection.parts[:2]
+                gain, activation_scale, kind = None, None, "none"
+                self.bound_encoded.extend(projection.encoded_bases)
+            elif index == 1 and self._fused_swiglu_up_quant:
                 values, scales = projection.parts[:2]
                 gain, activation_scale, kind = None, None, "none"
                 self.bound_encoded.extend(projection.encoded_bases)
@@ -644,6 +694,17 @@ class ConcurrentSharedExpert:
                     self.encoded_layouts.append(((columns // 128, rows), torch.float32))
                     self.encoded_layouts.append((tuple(projection.weight.scales.T.shape), torch.float32))
                 sizes.append(_workspace_bytes(projection.plan))
+            elif getattr(projection, "is_fused_swiglu_up_quant", False):
+                if projection.quantizer_plan is None:
+                    if index == 0 and getattr(self, "accept_external_encoded", False):
+                        self.quantizers[index] = 0
+                    else:
+                        raise ValueError("shared expert overlap requires projection-owned activation encoding")
+                else:
+                    self.encoded_layouts.extend(projection.input_encoded_layout)
+                    self.quantizers[index] = projection.quantizer_plan.handle
+                self.weights[index], self.scales[index] = projection.parts[:2]
+                sizes.append(int(getattr(projection, "streamk_nbytes", 0)))
             elif getattr(projection, "is_fused_swiglu_down", False):
                 self.fused_down_layout = (len(self.encoded_layouts), projection.encoded_layout)
                 self.encoded_layouts.extend(projection.encoded_layout)
@@ -652,6 +713,13 @@ class ConcurrentSharedExpert:
                 self.streamk_offset = 0
                 self.streamk_nbytes = sk_nbytes
                 sizes.append(sk_nbytes)
+            elif index == 1 and getattr(self, "_fused_swiglu_up_quant", False):
+                layout = projection.encoded_layout
+                down_layout = (layout[0], ((1, 1), torch.uint8), layout[2])
+                self.encoded_layouts.extend(down_layout)
+                self.quantizers[index] = 0
+                self.weights[index], self.scales[index] = projection.parts[:2]
+                sizes.append(projection.plan.memory_requirements().scratch_nbytes)
             else:
                 layout = getattr(projection, "encoded_layout", None)
                 if layout is not None:
@@ -675,6 +743,11 @@ class ConcurrentSharedExpert:
                     sizes.append(projection.plan.memory_requirements().scratch_nbytes)
             self.encoding_offsets.append(len(self.encoded_layouts))
         self.workspace_nbytes = max(sizes, default=0)
+        if getattr(self, "_fused_swiglu_up_quant", False) and len(self.output_layouts) >= 3:
+            self.output_layouts = tuple(
+                ((1, 1), (1, 1), dtype) if idx in (0, 1) else (shape, stride, dtype)
+                for idx, (shape, stride, dtype) in enumerate(self.output_layouts)
+            )
         self.bound_encoded = []
         self.workspace = self.arena = self.mlp = self.parallel_plans = None
 

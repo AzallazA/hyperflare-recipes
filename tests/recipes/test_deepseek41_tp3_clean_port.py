@@ -95,7 +95,7 @@ def test_tp3_resident_18k_policy_defaults():
     m = pol.memory
     assert m.embed_host is True
     assert m.embed_rows is True
-    assert m.host_embed_max_ctas == 128
+    assert m.host_embed_max_ctas == 256
     assert m.shard_host_embed is True
     assert m.vision_host is True
     assert m.vision_stage is True
@@ -134,12 +134,14 @@ def test_tp3_resident_18k_policy_defaults():
         assert 32 not in ladder
         assert ladder[:3] == (64, 128, 256)
         assert all(bucket > 0 and bucket % 64 == 0 for bucket in ladder)
-    assert p.prefill_skip_suffix == (18432,)
+    assert p.prefill_skip_suffix == (6144, 8448, 10752, 12288, 14592, 15360, 18432)
+    assert p.use_memop_sync is True
+    assert p.sym_ag_fast_mode == 1
     assert p.weight_prepack is True
     assert p.phased_wg_l1_19 is True
     assert p.wg_decouple_wob is True
     assert p.wob_double_buf is True
-    assert p.hide_wob_max_h == 4224
+    assert p.hide_wob_max_h == 7680
     assert p.comp_views3 is True
     assert p.ffn_packed_views3 is True
     assert p.indexer_query_rows == 3072
@@ -148,7 +150,7 @@ def test_tp3_resident_18k_policy_defaults():
     assert p.engram_cute_blocks4 is True
     assert p.fused_post_engram_halfa is True
     assert p.staged_compile is True
-    assert p.staged_row_shard_max_tokens == 0
+    assert p.staged_row_shard_max_tokens == 18432
 
     # Decode fusion & native CuTe megakernel.
     d = pol.decode
@@ -556,7 +558,7 @@ def test_row_shard_splits_and_pinned_qproj_plans():
     assert mid96["qkv_a"]["split_k_slices"] == 4 and mid96["q_b"]["tile_m"] == 128
 
     assert default_tp3_skip_suffix(7680) == (3072, 4608, 6144, 7680)
-    assert default_tp3_skip_suffix(18432) == (18432,)
+    assert default_tp3_skip_suffix(18432) == (6144, 8448, 10752, 12288, 14592, 15360, 18432)
 
 
 def test_weight_layout_fingerprints_reflect_memory_placement():
@@ -1050,7 +1052,7 @@ def test_policy_defaults_and_validation_all_regimes():
     assert pol_tp3.prefill.overlap_engram_lookup is True
     assert pol_tp3.prefill.decouple_engram_dma is True
     assert pol_tp3.prefill.decollide_engram1_mlp0 is True
-    assert pol_tp3.prefill.pace_engram_cr_mlp1 == 1
+    assert pol_tp3.prefill.pace_engram_cr_mlp1 == 2
     assert pol_tp3.prefill.fix_l14_engram_overlap is True
     assert pol_tp3.decode.engram2_stage1_layer == 10
     assert pol_tp3.decode.engram2_stage2_layer == 13

@@ -197,6 +197,27 @@ def _dma_all_reduce_capable_target():
     return None, None
 
 
+def _dma_runtime_kwargs(target, *, use_memop_sync: bool, sym_ag_fast_mode: int = 1) -> dict[str, object]:
+    """Return ``use_memop_sync`` / ``sym_ag_fast_mode`` kwargs accepted by ``target``."""
+    try:
+        params = inspect.signature(target.__init__ if isinstance(target, type) else target).parameters
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, object] = {}
+        if "use_memop_sync" in params or has_var_kw:
+            kwargs["use_memop_sync"] = bool(use_memop_sync)
+        if "sym_ag_fast_mode" in params or has_var_kw:
+            kwargs["sym_ag_fast_mode"] = int(sym_ag_fast_mode)
+        return kwargs
+    except (TypeError, ValueError):
+        return {}
+
+
+def _dma_memop_sync_kwargs(target, use_memop_sync: bool) -> dict[str, bool]:
+    """Return ``{"use_memop_sync": bool}`` when accepted by ``target``."""
+    kw = _dma_runtime_kwargs(target, use_memop_sync=use_memop_sync)
+    return {"use_memop_sync": bool(kw["use_memop_sync"])} if "use_memop_sync" in kw else {}
+
+
 def prefill_collective_all_reduce_capable(config, *, dma_ar_mode=None) -> bool:
     """Return False when single-host PCIe allocates ``prefill_collective`` with ``all_reduce_capable=False``."""
     world = len(config.devices)
@@ -1118,7 +1139,28 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
                          load_engram_full=False, small_ipc=None):
     """Share one RoCE channel across ordered graph collectives on separate hosts."""
     if len(config.devices) == 1:
-        return None, None, None, None, None
+        return None, None
+
+
+def _dma_runtime_kwargs(target, *, use_memop_sync: bool, sym_ag_fast_mode: int = 1) -> dict[str, object]:
+    """Return ``use_memop_sync`` / ``sym_ag_fast_mode`` kwargs accepted by ``target``."""
+    try:
+        params = inspect.signature(target.__init__ if isinstance(target, type) else target).parameters
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, object] = {}
+        if "use_memop_sync" in params or has_var_kw:
+            kwargs["use_memop_sync"] = bool(use_memop_sync)
+        if "sym_ag_fast_mode" in params or has_var_kw:
+            kwargs["sym_ag_fast_mode"] = int(sym_ag_fast_mode)
+        return kwargs
+    except (TypeError, ValueError):
+        return {}
+
+
+def _dma_memop_sync_kwargs(target, use_memop_sync: bool) -> dict[str, bool]:
+    """Return ``{"use_memop_sync": bool}`` when accepted by ``target``."""
+    kw = _dma_runtime_kwargs(target, use_memop_sync=use_memop_sync)
+    return {"use_memop_sync": bool(kw["use_memop_sync"])} if "use_memop_sync" in kw else {}, None, None, None
     tokens = max(config.prefill_chunk_size, config.decode_tokens, config.request_capacity * config.draft_block_size)
     sample_rows = max(verification_samples, config.request_capacity * config.draft_block_size)
     layouts = ()
@@ -1204,15 +1246,20 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
                 dma_tokens = ((config.prefill_chunk_size + 63) // 64) * 64 + row_pad
             else:
                 dma_tokens = _prefill_dma_tokens(config) + row_pad
+            use_memop_sync = bool(policy is not None and policy.prefill.use_memop_sync)
+            sym_ag_fast_mode = 1 if policy is None else int(policy.prefill.sym_ag_fast_mode)
             if rs_only_prefill and dma_ar_mode == "wrapper":
                 prefill = dma_ar_target(group, device,
-                    max_tokens=dma_tokens, hidden_size=5120, ipc=ipc, all_reduce_capable=False)
+                    max_tokens=dma_tokens, hidden_size=5120, ipc=ipc, all_reduce_capable=False,
+                    **_dma_runtime_kwargs(dma_ar_target, use_memop_sync=use_memop_sync, sym_ag_fast_mode=sym_ag_fast_mode))
             elif rs_only_prefill and dma_ar_mode == "direct":
                 prefill = dma_ar_target(exchange_group=group, device=device,
-                    max_bytes=dma_tokens * 5120 * 2, ipc=ipc, all_reduce_capable=False)
+                    max_bytes=dma_tokens * 5120 * 2, ipc=ipc, all_reduce_capable=False,
+                    **_dma_runtime_kwargs(dma_ar_target, use_memop_sync=use_memop_sync, sym_ag_fast_mode=sym_ag_fast_mode))
             else:
                 prefill = create_dma_all_reduce_runtime(group, device,
-                    max_tokens=dma_tokens, hidden_size=5120, ipc=ipc)
+                    max_tokens=dma_tokens, hidden_size=5120, ipc=ipc,
+                    **_dma_runtime_kwargs(create_dma_all_reduce_runtime, use_memop_sync=use_memop_sync, sym_ag_fast_mode=sym_ag_fast_mode))
         else:
             prefill = None
     _, local_vocab = TensorParallelShard(0, world).padded_partition(129280, alignment=64)
@@ -2006,17 +2053,20 @@ def _kv_gather_runtime(config, group, device, *, coordinator, core_storage, pref
         dma_ar_mode, dma_ar_target = _dma_all_reduce_capable_target()
         kv_hidden = 1024 if defer_mode == "all" else 512
         kv_ipc = small_ipc if (small_ipc is not None and kv_hidden == 512) else core_storage.peer_storage
+        use_memop_sync = bool(policy is not None and policy.prefill.use_memop_sync)
         if dma_ar_mode == "wrapper":
             return dma_ar_target(
                 group, device,
                 max_tokens=world * max_kv_shard_rows, hidden_size=kv_hidden,
                 ipc=kv_ipc, all_reduce_capable=False,
+                **_dma_memop_sync_kwargs(dma_ar_target, use_memop_sync),
             )
         if dma_ar_mode == "direct":
             return dma_ar_target(
                 exchange_group=group, device=device,
                 max_bytes=world * max_kv_shard_rows * kv_hidden * 2,
                 ipc=kv_ipc, all_reduce_capable=False,
+                **_dma_memop_sync_kwargs(dma_ar_target, use_memop_sync),
             )
     if prefill_collective is not None and policy is not None and policy.prefill.share_kv_on_prefill:
         return None

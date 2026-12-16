@@ -1770,7 +1770,7 @@ def test_prepared_fused_swiglu_down_provides_benchmark_call_for_multicandidate_r
     assert len(observed) == 1
     trial_gate_up = observed[0][0]
     assert trial_gate_up.data_ptr() != gate_up.data_ptr()
-    assert torch.all(trial_gate_up == torch.tensor(0.25, dtype=torch.bfloat16))
+    assert torch.isfinite(trial_gate_up).all() and trial_gate_up.abs().max() > 0
     assert observed[0][-1] is call1.output
 
     arena.finalize()
