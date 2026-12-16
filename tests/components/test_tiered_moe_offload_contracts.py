@@ -1197,7 +1197,8 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
     assert glm_plan.parameters.tiered_moe_offload.predictor_mode == "auto"
     assert glm_plan.parameters.tiered_moe_offload.predictor_weights is None
 
-    # Exercise deepseek41.recipe.prepare on standard MXFP4 (no TrellisMX sidecar): TP2 keeps learned.
+    # Exercise deepseek41.recipe.prepare on standard MXFP4 (no TrellisMX sidecar):
+    # TP>=2 resolves auto -> none + pinned deepseek41 knapsack weights; TP=1 keeps learned.
     import ignition.preparation.rank_group as rank_group_mod
     import hyperflare_recipes.recipes.deepseek41.trellismx as ds41_trellismx
 
@@ -1227,10 +1228,29 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         lambda snapshot, config, fn, **kw: ds41_seen.setdefault("config", config),
     )
     ds41_recipe.prepare(tmp_path, ds41_plan, compile_forwards=False, kernel_cache=tmp_path, progress=None)
-    assert ds41_seen["config"].parameters.tiered_moe_offload.predictor_mode == "learned"
+    assert ds41_seen["config"].parameters.tiered_moe_offload.predictor_mode == "none"
     assert ds41_seen["config"].parameters.tiered_moe_offload.predictor_weights == str(tmp_path / "deepseek41_model.safetensors")
     assert ds41_plan.parameters.tiered_moe_offload.predictor_mode == "auto"
     assert ds41_plan.parameters.tiered_moe_offload.predictor_weights is None
+
+    ds41_tp1_seen = {}
+    ds41_tp1_plan = replace(ds41_plan, world_size=1, gpus=(0,)) if hasattr(ds41_plan, "__dataclass_fields__") else SimpleNamespace(
+        parameters=ds41_params,
+        speculation=None,
+        world_size=1,
+        gpus=(0,),
+        hub_cache=tmp_path,
+        checkpoint=ds41_recipe.RECIPE.checkpoints[0],
+        minimum_pages=0,
+    )
+    monkeypatch.setattr(
+        ds41_bootstrap,
+        "prepare_rank",
+        lambda snapshot, config, **kw: ds41_tp1_seen.setdefault("config", config),
+    )
+    ds41_recipe.prepare(tmp_path, ds41_tp1_plan, compile_forwards=False, kernel_cache=tmp_path, progress=None)
+    assert ds41_tp1_seen["config"].parameters.tiered_moe_offload.predictor_mode == "learned"
+    assert ds41_tp1_seen["config"].parameters.tiered_moe_offload.predictor_weights == str(tmp_path / "deepseek41_model.safetensors")
 
     # Exercise deepseek41.recipe.prepare with a TrellisMX sidecar: TP2 resolves auto -> none + knapsack.
     ds41_tmx_seen = {}

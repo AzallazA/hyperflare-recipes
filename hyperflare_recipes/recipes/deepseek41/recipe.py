@@ -116,7 +116,7 @@ class _DeepSeek41OffloadParameters(TieredMoeOffloadParameters):
         if (
             self.enabled
             and self.default_multi_gpu_predictor is None
-            and _trellismx_sidecar_bytes(context.checkpoint) is not None
+            and not _is_exl3_checkpoint(context.checkpoint)
         ):
             return replace(self, default_multi_gpu_predictor="none").status_parts(context)
         return super().status_parts(context)
@@ -146,6 +146,7 @@ class DeepSeek41Parameters(RecipeParameters):
     tiered_moe_offload: TieredMoeOffloadParameters = _DeepSeek41OffloadParameters(
         offloaded_expert_bytes=288_777_830_400,
         default_predictor_model="deepseek41",
+        default_multi_gpu_predictor="none",
     )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4", "mxfp8"),
@@ -998,6 +999,12 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             offload_params = replace(
                 offload_params,
                 default_predictor_model=model_tag,
+                default_multi_gpu_predictor="none",
+            )
+        elif not is_exl3 and plan.world_size >= 2 and offload_params.default_multi_gpu_predictor is None:
+            offload_params = replace(
+                offload_params,
+                default_predictor_model=offload_params.default_predictor_model or model_tag,
                 default_multi_gpu_predictor="none",
             )
         resolved_offload = TieredMoeAttachment.resolve_parameters(

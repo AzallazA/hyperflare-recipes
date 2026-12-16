@@ -2391,6 +2391,69 @@ def _capture_w4a8_resident_repack(
     )
 
 
+def _allocate_dcp_recon_runtime(
+    *,
+    tiered_moe_enabled: bool,
+    dcp_subgroup: bool,
+    prefill_collective,
+    dcp_group,
+    dcp_deg: int,
+    device,
+    dcp_ipc,
+) -> tuple[object | None, bool]:
+    """Allocate or reuse the Active-KV prefill reconstruction runtime for DCP.
+
+    Returns ``(runtime, owned)``. When ``tiered_moe_enabled`` is True, Helios
+    ``model.rs`` forbids combining ``Execution.async_transfers`` with
+    ``Node::Copy(Memory::Peer)`` (``cudaMemcpyAsync`` / ``dma_copy``), so we
+    allocate the zero-DMA SM-P2P ``PCIeSmP2PAllGather`` runtime over ``dcp_ipc``
+    instead of ``PCIeDmaAllReduce``.
+    """
+    recon_bytes = dcp_deg * DCP_RECON_MAX_CHUNK_BYTES
+    if tiered_moe_enabled:
+        from b12x.comm.pcie.pcie_sm_allgather import PCIeSmP2PAllGather
+
+        runtime = PCIeSmP2PAllGather.from_exchange_group(
+            exchange_group=dcp_group,
+            device=device,
+            max_bytes=recon_bytes,
+            ipc=dcp_ipc,
+            stream_affine=False,
+        )
+        return runtime, True
+    if (
+        not dcp_subgroup
+        and prefill_collective is not None
+        and callable(getattr(prefill_collective, "all_gather_to_dst", None))
+    ):
+        return prefill_collective, False
+    # Dedicated AG-only DMA channel for subgroup DCP (e.g. TP=4 DCP=2 pairs) or
+    # non-offload non-prefill-DMA configs so 4-source Active-KV prefill reconstruction
+    # stays fast instead of falling back to tiled PCIeDCPKVGather.
+    dma_ar_mode, dma_ar_target = _dma_all_reduce_capable_target()
+    runtime = None
+    if dma_ar_mode == "wrapper":
+        runtime = dma_ar_target(
+            dcp_group,
+            device,
+            max_tokens=max(1, recon_bytes // (2 * 4096)),
+            hidden_size=4096,
+            ipc=dcp_ipc,
+            all_reduce_capable=False,
+        )
+    elif dma_ar_mode == "direct":
+        runtime = dma_ar_target(
+            exchange_group=dcp_group,
+            device=device,
+            max_bytes=recon_bytes,
+            ipc=dcp_ipc,
+            all_reduce_capable=False,
+        )
+    if runtime is not None and callable(getattr(runtime, "all_gather_to_dst", None)):
+        return runtime, True
+    return None, False
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -2458,6 +2521,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         offload_params = replace(
             offload_params,
             default_predictor_model=model_tag,
+            default_multi_gpu_predictor="none",
+        )
+    elif (
+        not is_exl3
+        and offload_params.enabled
+        and shard.world_size >= 2
+        and offload_params.default_multi_gpu_predictor is None
+    ):
+        offload_params = replace(
+            offload_params,
+            default_predictor_model=offload_params.default_predictor_model or model_tag,
             default_multi_gpu_predictor="none",
         )
     tiered = TieredMoeAttachment.configure(
@@ -2831,43 +2905,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 dcp_reduction_runtime = collective
             dcp_recon_runtime = None
             if coordinator is not None and not coordinator.spans_hosts:
-                if (
-                    not dcp_subgroup
-                    and prefill_collective is not None
-                    and callable(getattr(prefill_collective, "all_gather_to_dst", None))
-                ):
-                    dcp_recon_runtime = prefill_collective
-                else:
-                    # Dedicated AG-only DMA channel for subgroup DCP (e.g. TP=4 DCP=2 pairs) OR
-                    # non-prefill-DMA configs (e.g. TP=2 MXFP4 tiered_offload) so 4-source Active-KV
-                    # prefill reconstruction stays fast instead of falling back to tiled PCIeDCPKVGather.
-                    # Use dcp_ipc directly (PeerStorage / subgroup PeerStorage) so 8 MiB/rank recon
-                    # buffers never overflow small_peer_slab or depend on peer_slab=True.
-                    dma_ar_mode, dma_ar_target = _dma_all_reduce_capable_target()
-                    recon_bytes = dcp_deg * DCP_RECON_MAX_CHUNK_BYTES
-                    if dma_ar_mode == "wrapper":
-                        dcp_recon_runtime = dma_ar_target(
-                            dcp_group,
-                            device,
-                            max_tokens=max(1, recon_bytes // (2 * 4096)),
-                            hidden_size=4096,
-                            ipc=dcp_ipc,
-                            all_reduce_capable=False,
-                        )
-                    elif dma_ar_mode == "direct":
-                        dcp_recon_runtime = dma_ar_target(
-                            exchange_group=dcp_group,
-                            device=device,
-                            max_bytes=recon_bytes,
-                            ipc=dcp_ipc,
-                            all_reduce_capable=False,
-                        )
-                    if dcp_recon_runtime is not None and callable(
-                        getattr(dcp_recon_runtime, "all_gather_to_dst", None)
-                    ):
-                        dcp_owned_extra.append(dcp_recon_runtime)
-                    else:
-                        dcp_recon_runtime = None
+                dcp_recon_runtime, dcp_recon_owned = _allocate_dcp_recon_runtime(
+                    tiered_moe_enabled=bool(config.tiered_moe_offload.enabled),
+                    dcp_subgroup=dcp_subgroup,
+                    prefill_collective=prefill_collective,
+                    dcp_group=dcp_group,
+                    dcp_deg=dcp_deg,
+                    device=device,
+                    dcp_ipc=dcp_ipc,
+                )
+                if dcp_recon_owned and dcp_recon_runtime is not None:
+                    dcp_owned_extra.append(dcp_recon_runtime)
             dcp_identity_page_table = persistent_copy(
                 torch.arange(blocks * dcp_deg, dtype=torch.int32, device=device).view(
                     1, blocks * dcp_deg
@@ -2878,6 +2926,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if (
                 coordinator is not None
                 and not coordinator.spans_hosts
+                and not config.tiered_moe_offload.enabled
                 and config.row_shard_attention
                 and config.prefill_chunk_size >= 768
             ):

@@ -976,6 +976,14 @@ class DeepSeek41TP3Policy:
         is_trellismx_pcie = not is_sm103 and not is_roce and bool(trellismx)
         is_trellismx_resident = is_trellismx_pcie and not tiered_offload and world >= 2
         is_trellismx_offload = is_trellismx_pcie and bool(tiered_offload)
+        is_tp2_mxfp4_offload = (
+            not is_sm103
+            and not is_roce
+            and not is_exl3
+            and not trellismx
+            and world == 2
+            and bool(tiered_offload)
+        )
         # Tight VRAM on 96 GiB SM120 cards at TP=3 all-resident (HOT=384, 0 parked experts).
         tight_tp3 = is_tp3_resident and (
             resident_budget_bytes is None or resident_budget_bytes <= (100 << 30)
@@ -1505,6 +1513,96 @@ class DeepSeek41TP3Policy:
                 cute_megakernel_max_rows=96,
                 cute_megakernel_draft=use_dspark_markov,
                 cute_megakernel_full_layer=True,
+            )
+            return cls(
+                world_size=world,
+                prefill_chunk_size=chunk,
+                row_shard_prefill=bool(row_shard_prefill),
+                row_shard_attention=bool(row_shard_attention),
+                memory=memory,
+                prefill=prefill,
+                decode=decode,
+                resident_budget_bytes=resident_budget_bytes,
+                dcp_degree=dcp_degree,
+            )
+
+        if is_tp2_mxfp4_offload:
+            use_dspark_markov = bool(dspark and not is_dfly2)
+            use_vp = bool(vocabulary_parallel_sampling)
+            memory = MemoryPlacementPolicy(
+                embed_host=True,
+                embed_rows=True,
+                vision_host=True,
+                vision_stage=True,
+                vision_stage_copy="kernel",
+                vision_arena_host=True,
+                shared_vision_slab=True,
+                markov_embed_host=use_dspark_markov,
+                markov_stage_rows=use_dspark_markov and use_vp,
+                engram_staging_host=True,
+                admission_histogram_host=True,
+                share_engram_token_map=True,
+                share_engram_residual=True,
+                trim_vocab_gather=use_vp,
+                skip_draft_vocab_gather=use_vp and use_dspark_markov,
+                share_vocab_columns=use_vp,
+                zero_rep_attention=False,
+                rep_wob=False,
+                engram_projection_gather=False,
+                engram_full_projection=True,
+                peer_slab=True,
+                skip_unused_bf16_twoshot=True,
+                share_bf16_gemv_flags=True,
+                engram_single_chunk_decode=True,
+                scratch_pool_split=8,
+                examples_pool_flush_bytes=16 << 20,
+            )
+            prefill = PrefillSchedulePolicy(
+                prefill_dma=False,
+                rs_only_dma=False,
+                chunked_live_rows_ar=True,
+                index_side_prefill=True,
+                wo_micro_chunk=True,
+                engram_lookup_mode="vec4",
+                engram_no_readiness_barrier=True,
+                staged_compile=bool(staged_compile),
+                staged_row_shard_max_tokens=0 if dcp_degree > 1 else 6144,
+            )
+            decode = DecodeFusionPolicy(
+                spec_graph_budget=int(speculative_graph_budget),
+                prune_wide_p64=False,
+                fuse_decode_prologue=True,
+                rotary_once=True,
+                glue_pass2=True,
+                mma_pad_once=True,
+                pin_small_qproj=True,
+                pin_mid_qkv_norm=True,
+                a16_qkv=False,
+                qkva_tile_m=32,
+                qkva_split_k=5,
+                qkv_sk5_max_m=64,
+                qb_tile_n=128,
+                fuse_window_writer=True,
+                hoist_decode_l1_engram=True,
+                engram_side_layers=frozenset({1, 14}),
+                engram_side_split=True,
+                engram2_dsa_overlap=True,
+                engram2_stage1_layer=10,
+                engram2_stage2_layer=13,
+                engram_low_prio_mode="after_q_b",
+                index_side_stream=True,
+                dsa_r2_hoist_kva=True,
+                context_side_stream=use_dspark_markov,
+                defer_aux_mhc=True,
+                vocab_fused_summary=use_vp,
+                deferred_vocab_norm=use_vp,
+                markov_batched_opt=3,
+                draft_head_auto_act=True,
+                verify_score_block=2048,
+                verify_correction_block=256,
+                logprob_single_exchange=use_vp,
+                single_row_commit=True,
+                use_cute_megakernel=False,
             )
             return cls(
                 world_size=world,

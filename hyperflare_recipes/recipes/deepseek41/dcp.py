@@ -883,7 +883,7 @@ except ImportError:
 
 
 class _ReconAllGatherOp:
-    """Single fixed-shape zero-SM ``DmaAllReduce.all_gather_to_dst`` plan for DCP KV reconstruct."""
+    """Single fixed-shape ``all_gather_to_dst`` op (DMA or SM-P2P) for DCP KV reconstruct."""
 
     def __init__(
         self,
@@ -904,7 +904,13 @@ class _ReconAllGatherOp:
         self.runtime = runtime
         self.plan = None
         bf16_cols = self.local_page_bytes // 2
-        if session is not None and getattr(runtime, "group", None) is not None and torch.device(device).type == "cuda":
+        is_sm_p2p = bool(getattr(runtime, "SM_P2P_ALL_GATHER", False))
+        if is_sm_p2p:
+            if session is not None and torch.device(device).type == "cuda":
+                prepare_kernel = getattr(runtime, "prepare_kernel", None)
+                if callable(prepare_kernel):
+                    register_finalizer(session, prepare_kernel)
+        elif session is not None and getattr(runtime, "group", None) is not None and torch.device(device).type == "cuda":
             import torch.distributed as dist
             from b12x.comm import pcie
             from b12x.preparation import CollectiveRequirement, PreparedCall
