@@ -150,7 +150,7 @@ def test_tp3_resident_18k_policy_defaults():
     assert p.engram_cute_blocks4 is True
     assert p.fused_post_engram_halfa is True
     assert p.staged_compile is True
-    assert p.staged_row_shard_max_tokens == 18432
+    assert p.staged_row_shard_max_tokens == 0
 
     # Decode fusion & native CuTe megakernel.
     d = pol.decode

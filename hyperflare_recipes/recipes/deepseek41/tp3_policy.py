@@ -981,7 +981,7 @@ class DeepSeek41TP3Policy:
                 engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
-                staged_row_shard_max_tokens=18432,
+                staged_row_shard_max_tokens=0,
             )
 
             decode = DecodeFusionPolicy(
