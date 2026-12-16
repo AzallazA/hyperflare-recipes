@@ -2127,6 +2127,22 @@ def test_target_b1_l20_dcp_blk_hoist_fork_join_and_inplace_staged_buffers():
     assert torch.equal(cand_counts_dst, exp_counts)
 
 
+def test_target_a3_disjoint_sm_p2p_recon_unlocks_prefill_dma_overlap():
+    """Target A3: PCIeDCPKVReconstruct (USES_DMA_COPY=False) does not serialize prefill_collective DMA
+    ops (wo_b/wo/cr_mlp_1b/kv_b/ffn_a) while preserving Half-A -> Half-B recon_deps ordering."""
+    import inspect
+    from b12x.comm.pcie.pcie_dcp_kv_reconstruct import PCIeDCPKVReconstruct
+    from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer
+
+    assert PCIeDCPKVReconstruct.USES_DMA_COPY is False
+    src = inspect.getsource(PreparedLayer)
+    assert "dcp_recon_uses_prefill_dma = bool(" in src
+    assert 'getattr(_recon_rt, "USES_DMA_COPY", True)' in src
+    assert 'recon_src_kw_b["recon_deps"] = (att_a, kv_b_dep)' in src
+    assert 'recon_src_kw_b2["recon_deps"] = (att_a, kv_b_done)' in src
+
+
+
 
 
 

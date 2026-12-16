@@ -8355,6 +8355,14 @@ class PreparedLayer:
                 getattr(self.attention, "dcp_prefill_recon", False)
                 and getattr(self.attention, "global_kv", None) is not None
             )
+            # Only serialize prefill_collective DMA ops behind dcp_recon when recon actually
+            # shares prefill_collective DMA (USES_DMA_COPY=True). PCIeDCPKVReconstruct and
+            # PCIeSmP2PAllGather own disjoint Memory::Peer slabs + signal flags (USES_DMA_COPY=False),
+            # so wo_b/wo/cr_mlp_1b/kv_b/ffn_a DMA overlap freely with dynamic SM-P2P recon.
+            _recon_rt = getattr(getattr(self.attention, "dcp_context", None), "recon_runtime", None)
+            dcp_recon_uses_prefill_dma = bool(
+                is_dcp_recon_src and getattr(_recon_rt, "USES_DMA_COPY", True)
+            )
             phased_cur_qb = attn_weights if isinstance(attn_weights, PhasedDS41Qb) else None
             if phased_cur_qb is None and defer_cur_qb:
                 if deferred_cur_qb_ready[0] is not None:
@@ -8467,7 +8475,7 @@ class PreparedLayer:
                 p_mlp_b_half1 = None
                 kv_a_gathered_holder = []
                 early_mla_cr_1b = bool(
-                    not is_dcp_recon_src
+                    not dcp_recon_uses_prefill_dma
                     and self.wg_decouple_wob
                     and self.dsa_r2_hoist_kva
                     and phased_cur_qb is not None
@@ -8545,7 +8553,7 @@ class PreparedLayer:
                 after_recon_a_cbs = []
                 if phased_cur_qb is not None and weight_gather is not None and weight_channel_token is not None:
                     defer_mlp1 = bool(
-                        not is_dcp_recon_src
+                        not dcp_recon_uses_prefill_dma
                         and has_p_mlp_b
                         and self.defer_cr_mlp1_include_compressors
                         and getattr(self, "kv_uses_separate_dma", False)
@@ -8604,7 +8612,7 @@ class PreparedLayer:
                             and hasattr(weight_gather, "start_wo_b_unpack")
                         )
                         p_ph_wob_holder = []
-                        if is_dcp_recon_src:
+                        if dcp_recon_uses_prefill_dma:
                             def _start_wob_after_recon(
                                 r_dep,
                                 _lidx=phased_cur_qb.layer_index,
@@ -8658,7 +8666,7 @@ class PreparedLayer:
                         p_ph_wo_holder = []
                         if p_ph_wo_early is not None:
                             p_ph_wo_holder.append(p_ph_wo_early)
-                        elif is_dcp_recon_src:
+                        elif dcp_recon_uses_prefill_dma:
                             def _start_wo_after_recon(r_dep, _lidx=phased_cur_qb.layer_index, _deps=wo_deps):
                                 p_ph_wo_holder.append(
                                     weight_gather.start_wo(_lidx, [*_deps, r_dep], channel_token=weight_channel_token)
@@ -8758,7 +8766,7 @@ class PreparedLayer:
                     mask=mask_a,
                     num_valid_tokens=valid_a,
                 )
-                defer_ffn_a = bool(self.defer_ffna_behind_kvb or is_dcp_recon_src)
+                defer_ffn_a = bool(self.defer_ffna_behind_kvb or dcp_recon_uses_prefill_dma)
                 attn_mix_b = torch.empty_like(pre_mix_b)
                 if not has_p_mlp_b:
                     if not defer_ffn_a:
@@ -8807,6 +8815,8 @@ class PreparedLayer:
                 if local_recon_index is not None:
                     recon_src_kw_b["dcp_recon_index"] = local_recon_index
                 if is_dcp_recon_src:
+                    recon_src_kw_b["recon_deps"] = (att_a, kv_b_dep)
+                if dcp_recon_uses_prefill_dma:
                     p_ffn_a_holder = []
 
                     def _after_recon_b_b1(r_dep):
@@ -8815,7 +8825,6 @@ class PreparedLayer:
                         _maybe_start_blk0_mla((_ffn_pending_output(_pf), r_dep))
 
                     recon_src_kw_b["after_recon_fn"] = _after_recon_b_b1
-                    recon_src_kw_b["recon_deps"] = (att_a, kv_b_dep)
                 else:
                     if defer_ffn_a:
                         p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=kv_b_dep)
@@ -8841,7 +8850,7 @@ class PreparedLayer:
                     pending_compress=pending_compress,
                     **src_kw_b,
                 )
-                if is_dcp_recon_src:
+                if dcp_recon_uses_prefill_dma:
                     p_ffn_a = p_ffn_a_holder[0]
                 local_recon_index = None
                 if sel_a_sh is not None:
@@ -9282,7 +9291,7 @@ class PreparedLayer:
                             and hasattr(weight_gather, "start_wo_b_unpack")
                         )
                         p_ph_wob_holder = []
-                        if is_dcp_recon_src:
+                        if dcp_recon_uses_prefill_dma:
                             def _start_wob_after_recon2(
                                 r_dep,
                                 _lidx=phased_cur_qb.layer_index,
@@ -9332,7 +9341,7 @@ class PreparedLayer:
                         p_ph_wo_holder = []
                         if p_ph_wo_early is not None:
                             p_ph_wo_holder.append(p_ph_wo_early)
-                        elif is_dcp_recon_src:
+                        elif dcp_recon_uses_prefill_dma:
                             def _start_wo_after_recon2(r_dep, _lidx=phased_cur_qb.layer_index, _kd=kv_a_done):
                                 p_ph_wo_holder.append(
                                     weight_gather.start_wo(_lidx, [_kd, r_dep], channel_token=weight_channel_token)
@@ -9373,7 +9382,7 @@ class PreparedLayer:
                     p_kv_b_ph_holder = []
                     if (
                         not defer_qb
-                        and is_dcp_recon_src
+                        and dcp_recon_uses_prefill_dma
                         and not getattr(self, "kv_uses_separate_dma", False)
                         and not after_recon_a2_cbs
                     ):
@@ -9453,7 +9462,7 @@ class PreparedLayer:
                             )
                     elif p_kv_b_ph_holder:
                         p_kv_b = p_kv_b_ph_holder[0]
-                    elif is_dcp_recon_src and not getattr(self, "kv_uses_separate_dma", False):
+                    elif dcp_recon_uses_prefill_dma and not getattr(self, "kv_uses_separate_dma", False):
                         p_kv_b = _start_kv(1, kv_b_sh, (kv_a_done, att_a))
                     else:
                         p_kv_b = _start_kv(1, kv_b_sh, (kv_a_done,))
@@ -9464,7 +9473,7 @@ class PreparedLayer:
                         recon_src_kw_a2["dcp_recon_index"] = local_recon_index_b2
                     p_kv_b_holder = []
                     if not defer_qb:
-                        if is_dcp_recon_src and not getattr(self, "kv_uses_separate_dma", False):
+                        if dcp_recon_uses_prefill_dma and not getattr(self, "kv_uses_separate_dma", False):
                             def _start_kv_b_after_recon(r_dep):
                                 p_kv_b_holder.append(_start_kv(1, kv_b_sh, (kv_a_done, r_dep)))
 
@@ -9557,6 +9566,8 @@ class PreparedLayer:
                 if local_recon_index_b2 is not None:
                     recon_src_kw_b2["dcp_recon_index"] = local_recon_index_b2
                 if is_dcp_recon_src:
+                    recon_src_kw_b2["recon_deps"] = (att_a, kv_b_done)
+                if dcp_recon_uses_prefill_dma:
                     p_ffn_a_holder2 = []
 
                     def _after_recon_b_b2(r_dep):
@@ -9565,7 +9576,6 @@ class PreparedLayer:
                         _maybe_start_blk0_mla((_ffn_pending_output(_pf),))
 
                     recon_src_kw_b2["after_recon_fn"] = _after_recon_b_b2
-                    recon_src_kw_b2["recon_deps"] = (att_a, kv_b_done)
                 else:
                     p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=kv_b_done)
                     _maybe_start_blk0_mla((_ffn_pending_output(p_ffn_a),))
@@ -9585,7 +9595,7 @@ class PreparedLayer:
                     **src_kw_b,
                     **recon_src_kw_b2,
                 )
-                if is_dcp_recon_src:
+                if dcp_recon_uses_prefill_dma:
                     p_ffn_a = p_ffn_a_holder2[0]
                 local_recon_index_b2 = None
                 if sel_a_sh is not None:
