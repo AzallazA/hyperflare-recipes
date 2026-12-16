@@ -2907,7 +2907,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 ipc=dcp_small_ipc,
             )
             dcp_local_flat_slots = persistent_copy(
-                torch.arange(DCP_RSA_TILE_ROWS * DCP_TOPK, dtype=torch.int32, device=device)
+                torch.arange(
+                    max(DCP_RSA_TILE_ROWS, dcp_gather_max_rows) * DCP_TOPK,
+                    dtype=torch.int32,
+                    device=device,
+                )
             )
             record_numeric_tensor(dcp_local_flat_slots)
             dcp_owned_extra: list[object] = []

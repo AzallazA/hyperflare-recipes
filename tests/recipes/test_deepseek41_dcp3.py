@@ -1859,6 +1859,102 @@ def test_tp2_dcp2_all_modes_policy_and_geometry():
         assert sum(int(dcp_local_record_counts(g_len, r, 2, g_rec).item()) for r in range(2)) == total_toks // ratio
 
 
+def test_suffix128_tiled_follower_gather_reuse_and_fallback():
+    """Target A2: suffix128 reuses slots (0, 1) across followers (10 gathers on L20..L39 vs 40),
+    while tokens=192 (> 2 * tile_rows) falls back to normal gathers on every layer."""
+    from hyperflare_recipes.recipes.deepseek41.attention import PreparedAttention
+    from hyperflare_recipes.recipes.deepseek41.dcp import (
+        DCP_GATHER_INDEXED_PAGE_SIZE,
+        DCP_PREFILL_TILE_ROWS,
+        NVFP4_LATENT_RECORD_BYTES,
+        dcp_tile_rows,
+    )
+
+    slot_views = (
+        torch.full((64 * 8, DCP_GATHER_INDEXED_PAGE_SIZE * NVFP4_LATENT_RECORD_BYTES), 0x11, dtype=torch.uint8),
+        torch.full((64 * 8, DCP_GATHER_INDEXED_PAGE_SIZE * NVFP4_LATENT_RECORD_BYTES), 0x22, dtype=torch.uint8),
+    )
+
+    def _run_l20_l39(tokens: int) -> tuple[int, list[tuple[int, int, torch.Tensor, torch.Tensor]]]:
+        tile = dcp_tile_rows(tokens, DCP_PREFILL_TILE_ROWS)
+        gather_count = 0
+        mla_calls: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
+        source_layers = {20, 24, 28, 32, 36}
+        flat_slots = torch.arange(tile * 512, dtype=torch.int32).view(tile, 512)
+        global_selected = torch.randint(-1, 500, (tokens, 512), dtype=torch.int32)
+        query_block = torch.zeros((tokens, 4, 8), dtype=torch.bfloat16)
+        win_idx = torch.zeros((tokens, 1), dtype=torch.int32)
+        win_len = torch.ones((tokens,), dtype=torch.int32)
+        idx_len = torch.full((tokens,), 512, dtype=torch.int32)
+        metadata = SimpleNamespace(
+            page_table=torch.zeros((1, 4), dtype=torch.int32),
+            requests=torch.zeros((tokens,), dtype=torch.int32),
+        )
+
+        for layer_idx in range(20, 40):
+            is_source = layer_idx in source_layers
+            reuse = (not is_source) and (tokens <= 2 * tile)
+
+            def _make_gather(slot: int):
+                def _gather(gidx, cache, pt, *, request_ids=None, dependencies=()):
+                    nonlocal gather_count
+                    gather_count += 1
+                    s_idx = torch.where(gidx >= 0, flat_slots, -1)
+                    return slot_views[slot], s_idx
+                return _gather
+
+            def _make_attn(l_idx: int):
+                def _attn(q, wi, wl, *, indexed, indexed_indices, indexed_lengths, page_table, window):
+                    mla_calls.append((l_idx, int(q.shape[0]), indexed, indexed_indices.clone()))
+                    return torch.zeros_like(q)
+                return _attn
+
+            fake_attn = SimpleNamespace(
+                dcp_mla_tile_rows=tile,
+                dcp_gather_slot=0,
+                dcp_tiled_follower_reuse=reuse,
+                dcp_consumer_kv_views=slot_views,
+                _dcp_local_flat_slots=flat_slots,
+                dcp_kv_gather_tiles=() if reuse else (_make_gather(0), _make_gather(1)),
+                dcp_latent_cache=None,
+                row_shard_attention=False,
+                mla_fused_q_rope=False,
+                attention=_make_attn(layer_idx),
+            )
+            out = PreparedAttention._dcp_run_tiled_mla(
+                fake_attn,
+                query_block,
+                win_idx,
+                win_len,
+                global_selected=global_selected,
+                idx_len=idx_len,
+                metadata=metadata,
+                window_cache=None,
+                layer_angles=None,
+            )
+            assert out.shape == query_block.shape
+        return gather_count, mla_calls
+
+    # tokens=128 (2 tiles == 2 persistent slots): only 5 source layers x 2 tiles = 10 gathers!
+    gathers_128, calls_128 = _run_l20_l39(128)
+    assert gathers_128 == 10
+    assert len(calls_128) == 20 * 2
+    # Every follower layer in [L21..23] receives the exact same slot views & scratch_indices as L20.
+    src_t0_kv, src_t0_idx = calls_128[0][2], calls_128[0][3]
+    src_t1_kv, src_t1_idx = calls_128[1][2], calls_128[1][3]
+    for follower_off in (1, 2, 3):
+        assert calls_128[follower_off * 2][2] is src_t0_kv
+        assert torch.equal(calls_128[follower_off * 2][3], src_t0_idx)
+        assert calls_128[follower_off * 2 + 1][2] is src_t1_kv
+        assert torch.equal(calls_128[follower_off * 2 + 1][3], src_t1_idx)
+
+    # tokens=192 (3 tiles > 2 persistent slots): fallback to normal gather on all 20 layers (60 gathers)!
+    gathers_192, calls_192 = _run_l20_l39(192)
+    assert gathers_192 == 20 * 3
+    assert len(calls_192) == 20 * 3
+
+
+
 
 
 

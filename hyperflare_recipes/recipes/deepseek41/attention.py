@@ -2875,6 +2875,7 @@ class PreparedAttention:
     dcp_enabled = False
     dcp_prefill_recon = False
     dcp_tiled_mla = False
+    dcp_tiled_follower_reuse = False
     dcp_mla_tile_rows = 0
     dcp_gather_rows = 0
     dcp_gather_slot = 0
@@ -3709,23 +3710,64 @@ class PreparedAttention:
                         examples=examples,
                     )
         elif self.dcp_enabled:
+            self.dcp_tiled_follower_reuse = bool(
+                self.dcp_tiled_mla
+                and not self.row_shard_attention
+                and not self.selectors
+                and self.dcp_mla_tile_rows > 0
+                and tokens <= 2 * self.dcp_mla_tile_rows
+            )
             if self.dcp_tiled_mla:
-                self.dcp_kv_gather_tiles = (
-                    PreparedDCPKVGather(
-                        runtime=self.dcp_context.kv_gather,
-                        rows=self.dcp_gather_rows,
-                        ratio=self.ratio,
-                        slot=0,
-                        session=session,
-                    ),
-                    PreparedDCPKVGather(
-                        runtime=self.dcp_context.kv_gather,
-                        rows=self.dcp_gather_rows,
-                        ratio=self.ratio,
-                        slot=1,
-                        session=session,
-                    ),
-                )
+                if self.dcp_tiled_follower_reuse:
+                    self.dcp_kv_gather_tiles = ()
+                    self.dcp_consumer_kv_views = tuple(
+                        (
+                            self.dcp_context.kv_gather.mla_kv_view(
+                                self.dcp_mla_tile_rows,
+                                slot=slot,
+                                indexed_page_size=DCP_GATHER_INDEXED_PAGE_SIZE,
+                            )
+                            if self.dcp_context.kv_gather.device.type == "cuda"
+                            else torch.empty(
+                                (
+                                    self.dcp_mla_tile_rows * 8,
+                                    DCP_GATHER_INDEXED_PAGE_SIZE * NVFP4_LATENT_RECORD_BYTES,
+                                ),
+                                dtype=torch.uint8,
+                                device=device,
+                            )
+                        )
+                        for slot in (0, 1)
+                    )
+                    shared_slots = getattr(self.dcp_context, "local_flat_slots", None)
+                    if shared_slots is not None and int(shared_slots.numel()) >= self.dcp_mla_tile_rows * 512:
+                        self._dcp_local_flat_slots = shared_slots[: self.dcp_mla_tile_rows * 512].view(
+                            self.dcp_mla_tile_rows, 512
+                        )
+                    else:
+                        self._dcp_local_flat_slots = persistent_copy(
+                            torch.arange(self.dcp_mla_tile_rows * 512, dtype=torch.int32, device=device).view(
+                                self.dcp_mla_tile_rows, 512
+                            )
+                        )
+                        record_numeric_tensor(self._dcp_local_flat_slots)
+                else:
+                    self.dcp_kv_gather_tiles = (
+                        PreparedDCPKVGather(
+                            runtime=self.dcp_context.kv_gather,
+                            rows=self.dcp_gather_rows,
+                            ratio=self.ratio,
+                            slot=0,
+                            session=session,
+                        ),
+                        PreparedDCPKVGather(
+                            runtime=self.dcp_context.kv_gather,
+                            rows=self.dcp_gather_rows,
+                            ratio=self.ratio,
+                            slot=1,
+                            session=session,
+                        ),
+                    )
             elif self.selectors:
                 self.dcp_kv_gather = PreparedDCPKVGather(
                     runtime=self.dcp_context.kv_gather,
@@ -4795,15 +4837,21 @@ class PreparedAttention:
         half_offset = tiles_per_half if is_second_half else 0
         prev_dep = None
         for tile_idx, t in enumerate(range(0, rows, tile)):
-            gather_op = self.dcp_kv_gather_tiles[(self.dcp_gather_slot + half_offset + tile_idx) & 1]
-            tile_req = None if req_base is None else req_base[t : t + tile].contiguous()
-            tile_kv_view, tile_scratch_idx = gather_op(
-                global_selected[t : t + tile].contiguous(),
-                self.dcp_latent_cache,
-                metadata.page_table,
-                request_ids=tile_req,
-                dependencies=extra_deps if prev_dep is None else (prev_dep,),
-            )
+            slot = (self.dcp_gather_slot + half_offset + tile_idx) & 1
+            if getattr(self, "dcp_tiled_follower_reuse", False):
+                tile_kv_view = self.dcp_consumer_kv_views[slot]
+                tile_gidx = global_selected[t : t + tile]
+                tile_scratch_idx = torch.where(tile_gidx >= 0, self._dcp_local_flat_slots, -1)
+            else:
+                gather_op = self.dcp_kv_gather_tiles[slot]
+                tile_req = None if req_base is None else req_base[t : t + tile].contiguous()
+                tile_kv_view, tile_scratch_idx = gather_op(
+                    global_selected[t : t + tile].contiguous(),
+                    self.dcp_latent_cache,
+                    metadata.page_table,
+                    request_ids=tile_req,
+                    dependencies=extra_deps if prev_dep is None else (prev_dep,),
+                )
             tile_out = self.attention(
                 query_block[t : t + tile],
                 win_idx[t : t + tile],
