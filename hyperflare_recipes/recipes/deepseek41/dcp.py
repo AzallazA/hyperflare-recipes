@@ -855,8 +855,8 @@ class _ReconAllGatherOp:
         if session is not None and getattr(runtime, "group", None) is not None and torch.device(device).type == "cuda":
             import torch.distributed as dist
             from b12x.comm import pcie
+            from b12x.preparation import CollectiveRequirement, PreparedCall
             from ignition.preparation.examples import declaration_tensor
-            from ignition.preparation.plan import CollectiveRequirement, PreparedCall
             from ignition.preparation.tuning import declare
 
             src_ex = declaration_tensor(
