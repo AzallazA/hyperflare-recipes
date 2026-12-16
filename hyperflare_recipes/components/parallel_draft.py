@@ -1727,8 +1727,6 @@ class PreparedParallelDraftRound:
         if early is None:
             if getattr(self, "overlap_context", False):
                 pending_context = self.context.start_prepare(auxiliary, metadata, anchors=(logits,))
-            elif getattr(self, "overlap_context_main", False):
-                pending_context_main = self.context.start_prepare_main(auxiliary, anchors=(logits,))
         raw_lse = None
         limit_kwargs = {} if token_limits is None else {"token_limits": query_limits}
         if self.vocabulary_parallel:
@@ -1816,6 +1814,14 @@ class PreparedParallelDraftRound:
             acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
                 target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,
                 **verify_kwargs, **limit_kwargs)
+        # Wave 45.1 T2.2c: defer local main_proj ([320x1x1] on dspark-context)
+        # until after target.run/WordExchange completes so it never contends
+        # with _score_tiles / TP=3 WordExchange sync, while still overlapping
+        # with logprobs + commit + decoder.commit.
+        if early is None and pending_context is None and getattr(self, "overlap_context_main", False):
+            pending_context_main = self.context.start_prepare_main(
+                auxiliary, anchors=(acceptance.counts, hidden)
+            )
         logprobs_obj = getattr(commit, "logprobs", None)
         can_overlap_logprobs = bool(
             logprobs_obj is not None

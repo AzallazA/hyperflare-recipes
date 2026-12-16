@@ -15,7 +15,7 @@ from hyperflare_recipes.components.host_embedding import HostRowGather
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.tuning import register_finalizer
 
-from .attention import AttentionGeometry, AttentionIndices, Rotary, layer_attention_heads
+from .attention import AttentionGeometry, AttentionIndices, Rotary, layer_attention_heads, should_use_split_swa_h24
 from .decoder import (
     PreparedLayer,
     _collapse_and_normalize,
@@ -81,6 +81,7 @@ class PreparedDraft:
             self.host_rows = backbone.host_rows
             self.embedding = backbone.embedding
             self.glue_pass2 = backbone.glue_pass2
+            self.split_swa_h24 = bool(getattr(backbone, "split_swa_h24", False))
             self.window_metadata = backbone.window_metadata
             self.layers = backbone.layers
             self.mma_pad_layouts = backbone.mma_pad_layouts
@@ -101,9 +102,39 @@ class PreparedDraft:
             ).functional(session=session, dynamic_inputs=True)
             rotary = Rotary(weights.config, scratch.embedding.device)
             self.glue_pass2 = bool(policy is not None and policy.decode.glue_pass2)
+            _attn_scratch = getattr(scratch, "attention", None)
+            _q_buf = None if _attn_scratch is None else getattr(_attn_scratch, "query", None)
+            _default_q_heads = int(_q_buf.shape[1]) if _q_buf is not None else 0
+            _cfg_num_heads = int(weights.config.text.get("num_attention_heads", 64))
+            _cfg_head_dim = int(weights.config.text.get("head_dim", 512))
+            _cfg_o_groups = int(weights.config.text.get("o_groups", 8))
+            _draft_heads = tuple(
+                layer_attention_heads(
+                    layer.attention,
+                    default_heads=_default_q_heads,
+                    head_dim=_cfg_head_dim,
+                    heads_per_group=_cfg_num_heads // _cfg_o_groups,
+                )
+                for layer in weights.draft.layers
+                if isinstance(getattr(layer, "attention", None), Mapping)
+            )
+            _uniform_q_heads = (
+                _draft_heads[0]
+                if (_draft_heads and len(set(_draft_heads)) == 1)
+                else (min(_draft_heads) if _draft_heads else _default_q_heads)
+            )
+            self.split_swa_h24 = should_use_split_swa_h24(
+                metadata.positions.numel(),
+                mode="draft",
+                max_query_tokens=metadata.max_query_tokens,
+                num_q_heads=_uniform_q_heads,
+                mla_compute_mode=mla_compute_mode,
+                device=metadata.positions.device,
+            )
             page_size = 128 + metadata.max_query_tokens
             self.window_metadata = AttentionIndices(metadata, mode="draft",
-                tokens=metadata.positions.numel(), page_size=page_size, width=page_size)
+                tokens=metadata.positions.numel(), page_size=page_size, width=page_size,
+                **({"compact_slots": True} if self.split_swa_h24 else {}))
             draft_layers: list[PreparedLayer] = []
             for i, layer in enumerate(weights.draft.layers):
                 draft_layers.append(

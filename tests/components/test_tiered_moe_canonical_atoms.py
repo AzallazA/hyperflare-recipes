@@ -42,6 +42,7 @@ class _FakeW4A8Value:
         num_experts: int,
         n64_repack: bool,
         source_format: str = "fp4_e8m0_k32",
+        weight_pack: str = "standard",
     ) -> None:
         self.w13_rp = w13_rp
         self.w2_rp = w2_rp
@@ -50,6 +51,7 @@ class _FakeW4A8Value:
         self.num_experts = num_experts
         self.n64_repack = n64_repack
         self.source_format = source_format
+        self.weight_pack = weight_pack
 
 
 class _FakeW4A8Rep:
@@ -72,6 +74,7 @@ class _FakeW4A8Impl:
         intermediate_size: int,
         n64_repack: bool,
         source_format: str = "fp4_e8m0_k32",
+        weight_pack: str = "standard",
     ) -> None:
         self.num_experts = num_experts
         self.hidden_size = hidden_size
@@ -105,6 +108,7 @@ class _FakeW4A8Impl:
                 num_experts=num_experts,
                 n64_repack=n64_repack,
                 source_format=source_format,
+                weight_pack=weight_pack,
             ),
         )
 
@@ -119,6 +123,7 @@ def _make_fake_w4a8_prepared(
     hidden_size: int,
     intermediate_size: int,
     n64_repack: bool,
+    weight_pack: str = "standard",
 ) -> fused_moe.PreparedExperts:
     num_experts = int(w3_u8.shape[0])
     w13_logical = torch.cat((w3_u8, w1_u8), dim=1).contiguous()
@@ -128,6 +133,7 @@ def _make_fake_w4a8_prepared(
         size_k=hidden_size,
         n64_repack=n64_repack,
         group_rows=intermediate_size,
+        weight_pack=weight_pack,
     )
     w2_rp = repack_w4a8_weight(
         w2_u8,
@@ -135,6 +141,7 @@ def _make_fake_w4a8_prepared(
         size_k=intermediate_size,
         n64_repack=n64_repack,
         group_rows=hidden_size,
+        weight_pack=weight_pack,
     )
     impl = _FakeW4A8Impl(
         w13_rp=w13_rp,
@@ -145,6 +152,7 @@ def _make_fake_w4a8_prepared(
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         n64_repack=n64_repack,
+        weight_pack=weight_pack,
     )
     outer_plan = SimpleNamespace(
         geometry=SimpleNamespace(
@@ -321,8 +329,9 @@ def test_unified_export_variants_optional_resident_for_lcm_shards(tmp_path: Path
         (512, 576, True),
     ],
 )
+@pytest.mark.parametrize("weight_pack", ["standard", "canonical_presplit"])
 def test_w4a8_repack_unrepack_roundtrip_and_cuda_formula_equivalence(
-    hidden_size: int, intermediate_size: int, n64_repack: bool,
+    hidden_size: int, intermediate_size: int, n64_repack: bool, weight_pack: str,
 ):
     from flashinfer.experimental.b12x.moe.fused_moe._impl import (
         _copy_qweight_to_w4a8_rp_inplace,
@@ -342,6 +351,7 @@ def test_w4a8_repack_unrepack_roundtrip_and_cuda_formula_equivalence(
         size_k=hidden_size,
         n64_repack=n64_repack,
         group_rows=intermediate_size,
+        weight_pack=weight_pack,
     )
     w2_rp = repack_w4a8_weight(
         w2_u8,
@@ -349,6 +359,7 @@ def test_w4a8_repack_unrepack_roundtrip_and_cuda_formula_equivalence(
         size_k=intermediate_size,
         n64_repack=n64_repack,
         group_rows=hidden_size,
+        weight_pack=weight_pack,
     )
     if not n64_repack:
         assert tuple(w13_rp.shape) == (E, *_w4a8_rp_shape(2 * intermediate_size, hidden_size))
@@ -362,12 +373,14 @@ def test_w4a8_repack_unrepack_roundtrip_and_cuda_formula_equivalence(
                 w13_logical[e].view(torch.int32).reshape(2 * intermediate_size, hidden_size // 8),
                 size_k=hidden_size,
                 size_n=2 * intermediate_size,
+                weight_pack=weight_pack,
             )
             _copy_qweight_to_w4a8_rp_inplace(
                 ref_w2[e],
                 w2_u8[e].view(torch.int32).reshape(hidden_size, intermediate_size // 8),
                 size_k=intermediate_size,
                 size_n=hidden_size,
+                weight_pack=weight_pack,
             )
         assert torch.equal(w13_rp, ref_w13)
         assert torch.equal(w2_rp, ref_w2)
@@ -378,10 +391,13 @@ def test_w4a8_repack_unrepack_roundtrip_and_cuda_formula_equivalence(
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         n64_repack=n64_repack,
+        weight_pack=weight_pack,
     )
     assert torch.equal(rec_w3, w3_u8)
     assert torch.equal(rec_w1, w1_u8)
     assert torch.equal(rec_w2, w2_u8)
+    if weight_pack == "canonical_presplit":
+        return
 
     # Verify element-by-element agreement with the exact index arithmetic used in unpack_w4a8.cuh.
     if n64_repack:
@@ -469,24 +485,31 @@ def test_w4a8_repack_unrepack_roundtrip_and_cuda_formula_equivalence(
 
 
 @pytest.mark.parametrize("group_rows", [None, 384])
-def test_w4a8_down_projection_has_one_padded_row_group(group_rows):
+@pytest.mark.parametrize("weight_pack", ["standard", "canonical_presplit"])
+def test_w4a8_down_projection_has_one_padded_row_group(group_rows, weight_pack):
     from flashinfer.experimental.b12x.moe.fused_moe._impl import _copy_qweight_to_w4a8_rp_inplace
 
     hidden, inter = 384, 352
     gen = torch.Generator().manual_seed(42)
     w13 = torch.randint(256, (2, 2 * inter, hidden // 2), dtype=torch.uint8, generator=gen)
     w2 = torch.randint(256, (2, hidden, inter // 2), dtype=torch.uint8, generator=gen)
-    packed13 = repack_w4a8_weight(w13, size_n=2 * inter, size_k=hidden, n64_repack=False, group_rows=inter)
-    packed2 = repack_w4a8_weight(w2, size_n=hidden, size_k=inter, n64_repack=False, group_rows=group_rows)
+    packed13 = repack_w4a8_weight(
+        w13, size_n=2 * inter, size_k=hidden, n64_repack=False, group_rows=inter, weight_pack=weight_pack,
+    )
+    packed2 = repack_w4a8_weight(
+        w2, size_n=hidden, size_k=inter, n64_repack=False, group_rows=group_rows, weight_pack=weight_pack,
+    )
 
     # The b12x CPU reference takes complete 256 x 128 tiles. Only W13 splits its row padding.
     padded = torch.nn.functional.pad(w2, (0, (384 - inter) // 2, 0, 512 - hidden))
     expected = torch.empty_like(packed2)
     for dst, src in zip(expected, padded, strict=True):
-        _copy_qweight_to_w4a8_rp_inplace(dst, src.view(torch.int32), size_n=512, size_k=384)
+        _copy_qweight_to_w4a8_rp_inplace(
+            dst, src.view(torch.int32), size_n=512, size_k=384, weight_pack=weight_pack,
+        )
     assert torch.equal(packed2, expected)
     up, gate, down = unrepack_w4a8_to_logical(
-        packed13, packed2, hidden_size=hidden, intermediate_size=inter, n64_repack=False,
+        packed13, packed2, hidden_size=hidden, intermediate_size=inter, n64_repack=False, weight_pack=weight_pack,
     )
     assert torch.equal(up, w13[:, :inter])
     assert torch.equal(gate, w13[:, inter:])

@@ -62,6 +62,47 @@ def state_uses_mxfp8_inv_rope_out(state) -> bool:
     return bool(getattr(state, "uses_mxfp8_inv_rope_out", False))
 
 
+def supports_split_swa_h24() -> bool:
+    """Return True when native b12x compressed_sparse_mla supports split-SWA H24 gather."""
+    try:
+        return "swa_history_present" in inspect.signature(mla.invocation_from_tensors).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def state_uses_swa_history(state) -> bool:
+    """Return True when a prepared native b12x compressed-MLA state gathers split SWA history."""
+    return bool(getattr(state, "uses_swa_history", False))
+
+
+def supports_kv_ready_before_pdl() -> bool:
+    """Return True when native b12x compressed_sparse_mla exposes plan-time kv_ready_before_pdl."""
+    try:
+        return "kv_ready_before_pdl" in inspect.signature(mla.invocation_from_tensors).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _mla_forward_accepts_kv_ready_before_pdl() -> bool:
+    """Return True when native b12x compressed_sparse_mla accepts kv_ready_before_pdl at run time."""
+    try:
+        if "kv_ready_before_pdl" in inspect.signature(mla.run).parameters:
+            return True
+    except (TypeError, ValueError):
+        pass
+    try:
+        from b12x.attention._shared.mla.compressed_api import compressed_sparse_mla_decode_forward
+
+        return "kv_ready_before_pdl" in inspect.signature(compressed_sparse_mla_decode_forward).parameters
+    except (ImportError, TypeError, ValueError):
+        return False
+
+
+def state_uses_kv_ready_before_pdl(state) -> bool:
+    """Return True when a prepared native b12x compressed-MLA state enables early SWA KV prefetch."""
+    return bool(getattr(state, "uses_kv_ready_before_pdl", False))
+
+
 def supports_fused_mxfp8_wo() -> bool:
     """Return True when the installed b12x supports prepared fused MLA->MXFP8 WO output."""
     try:
@@ -152,7 +193,10 @@ def _attend(q: torch.Tensor, swa: torch.Tensor, indices: torch.Tensor, lengths: 
             indexed_lengths: torch.Tensor | None, page_table: torch.Tensor | None,
             sink: torch.Tensor, out: torch.Tensor, scratch: torch.Tensor, scale: float, handle: int,
             q_angles: torch.Tensor | None = None,
-            request_ids: torch.Tensor | None = None) -> None:
+            request_ids: torch.Tensor | None = None,
+            swa_history: torch.Tensor | None = None,
+            swa_history_rows: torch.Tensor | None = None,
+            kv_ready_before_pdl: bool = False) -> None:
     plan = plan_from_handle(handle)
     bind_kw = {} if request_ids is None else {"indexed_request_ids": request_ids}
     if q_angles is not None and _mla_bind_accepts_q_angles():
@@ -161,13 +205,19 @@ def _attend(q: torch.Tensor, swa: torch.Tensor, indices: torch.Tensor, lengths: 
         indexed_indices=indexed_indices, indexed_lengths=indexed_lengths, indexed_page_table=page_table,
         **bind_kw)
     run_kw = {"q_angles": q_angles} if (q_angles is not None and _mla_forward_accepts_q_angles()) else {}
+    if swa_history is not None or swa_history_rows is not None:
+        run_kw["swa_history"] = swa_history
+        run_kw["swa_history_rows"] = swa_history_rows
+    if kv_ready_before_pdl and _mla_forward_accepts_kv_ready_before_pdl():
+        run_kw["kv_ready_before_pdl"] = True
     mla.run(binding=binding, swa_k_cache=swa, indexed_k_cache=indexed,
             attn_sink=sink, sm_scale=scale, out=out, **run_kw)
 
 
 @_attend.register_fake
 def _attend_fake(q, swa, indices, lengths, indexed, indexed_indices, indexed_lengths,
-                 page_table, sink, out, scratch, scale, handle, q_angles=None, request_ids=None):
+                 page_table, sink, out, scratch, scale, handle, q_angles=None, request_ids=None,
+                 swa_history=None, swa_history_rows=None, kv_ready_before_pdl=False):
     pass
 
 
@@ -251,10 +301,12 @@ class PreparedCompressedMLA:
                  window_page_size=128, indexed_page_size=64, mode="decode", session, name, workspace,
                  cache_format="deepseek_v41", decode_row_capacity=None, compute_mode="auto",
                  mxfp8_wo_bases=None, positions=None, cos_sin_cache=None, mxfp8_heads_per_group=None,
-                 q_angles_present=False, mxfp8_inv_rope_heads_per_group=0):
+                 q_angles_present=False, mxfp8_inv_rope_heads_per_group=0,
+                 swa_history_present=False, kv_ready_before_pdl=False):
         validate_mla_compute_mode(compute_mode)
         self.fused_mxfp8_wo = mxfp8_wo_bases is not None
         self.mxfp8_inv_rope_heads_per_group = int(mxfp8_inv_rope_heads_per_group)
+        self.kv_ready_before_pdl = bool(kv_ready_before_pdl)
         width = 0 if indexed_indices is None else indexed_indices.shape[1]
         caps_kwargs = dict(
             device=query.device, num_q_heads=query.shape[1], max_q_rows=query.shape[0],
@@ -346,6 +398,14 @@ class PreparedCompressedMLA:
             inv_kw = {}
             if q_angles_present and "q_angles_present" in inv_params:
                 inv_kw["q_angles_present"] = True
+            if swa_history_present:
+                if "swa_history_present" not in inv_params:
+                    raise ValueError(
+                        "split-SWA H24 MLA requires b12x with invocation_from_tensors(swa_history_present)"
+                    )
+                inv_kw["swa_history_present"] = True
+            if kv_ready_before_pdl and "kv_ready_before_pdl" in inv_params:
+                inv_kw["kv_ready_before_pdl"] = True
             if self.mxfp8_inv_rope_heads_per_group > 0:
                 if "mxfp8_inv_rope_heads_per_group" not in inv_params:
                     raise ValueError(
@@ -356,7 +416,10 @@ class PreparedCompressedMLA:
             invocation = mla.invocation_from_tensors(
                 q=query, swa_k_cache=window, indexed_k_cache=indexed, attn_sink=sink, out=output, **inv_kw,
             )
-            fixture_kwargs = {"mxfp8_inv_rope_heads_per_group": self.mxfp8_inv_rope_heads_per_group}
+            fixture_kwargs = {
+                "mxfp8_inv_rope_heads_per_group": self.mxfp8_inv_rope_heads_per_group,
+                "swa_history_present": bool(swa_history_present),
+            }
         caps = mla.Caps(**caps_kwargs)
         self.plan = mla.plan(caps, invocation=invocation)
         self.query, self.window, self.indexed, self.output = query, window, indexed, output
@@ -389,6 +452,9 @@ class PreparedCompressedMLA:
             binding = state.bind_for_preparation(scratch=scratch, **bind_args)
             q_angles = inputs.q_angles if uses_rope else None
             run_kw = {"q_angles": q_angles} if (uses_rope and _mla_forward_accepts_q_angles()) else {}
+            if state_uses_swa_history(state):
+                run_kw["swa_history"] = inputs.swa_history
+                run_kw["swa_history_rows"] = inputs.swa_history_rows
             if self.fused_mxfp8_wo:
                 return PreparedCall(
                     run=lambda: state.run(
@@ -433,6 +499,18 @@ class PreparedCompressedMLA:
         state = require_prepared(self.plan, "attention.compressed_sparse_mla", self.device)
         return state_uses_mxfp8_inv_rope_out(state)
 
+    def uses_split_swa(self) -> bool:
+        from b12x.preparation.types import require_prepared
+
+        state = require_prepared(self.plan, "attention.compressed_sparse_mla", self.device)
+        return state_uses_swa_history(state)
+
+    def uses_kv_ready_before_pdl(self) -> bool:
+        from b12x.preparation.types import require_prepared
+
+        state = require_prepared(self.plan, "attention.compressed_sparse_mla", self.device)
+        return state_uses_kv_ready_before_pdl(state)
+
     def rebind(self):
         self.scratch = planned_scratch(self.plan.scratch_specs(), self.workspace)
 
@@ -461,10 +539,14 @@ class PreparedCompressedMLA:
 
     def __call__(self, query=None, indices=None, lengths=None, *, indexed_indices=None,
                  indexed_lengths=None, page_table=None, request_ids=None, window=None, indexed=None, q_angles=None,
+                 swa_history=None, swa_history_rows=None, kv_ready_before_pdl=False,
                  positions=None, cos_sin_cache=None,
                  wo_scratch=None, wo_handle=None, inv_rope_angles=None):
         if self.inputs is not None:
-            return self._bound_call(q_angles=q_angles, wo_scratch=wo_scratch,
+            return self._bound_call(q_angles=q_angles, swa_history=swa_history,
+                                    swa_history_rows=swa_history_rows,
+                                    kv_ready_before_pdl=kv_ready_before_pdl,
+                                    wo_scratch=wo_scratch,
                                     wo_handle=wo_handle, inv_rope_angles=inv_rope_angles)
         scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
         active_indexed = self.indexed if indexed is None else indexed
@@ -492,10 +574,13 @@ class PreparedCompressedMLA:
         output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
         _attend(query, self.window if window is None else window, indices, lengths, active_indexed,
                 indexed_indices, indexed_lengths, page_table, self.sink, output, scratch, self.scale,
-                self.plan.handle, q_angles, request_ids)
+                self.plan.handle, q_angles, request_ids, swa_history, swa_history_rows,
+                bool(kv_ready_before_pdl))
         return output
 
-    def _bound_call(self, *, q_angles=None, wo_scratch=None, wo_handle=None, inv_rope_angles=None):
+    def _bound_call(self, *, q_angles=None, swa_history=None, swa_history_rows=None,
+                    kv_ready_before_pdl=False,
+                    wo_scratch=None, wo_handle=None, inv_rope_angles=None):
         args = self.inputs
         if self.fused_mxfp8_wo:
             values, scale_rows, scale_mma = self.mxfp8_wo_bases
@@ -517,5 +602,6 @@ class PreparedCompressedMLA:
         _attend(self.query, self.window, args["swa_indices"], args["swa_lengths"], self.indexed,
                 args["indexed_indices"], args["indexed_lengths"], args["indexed_page_table"],
                 self.sink, self.output, self.scratch, self.scale, self.plan.handle, q_angles,
-                args.get("indexed_request_ids"))
+                args.get("indexed_request_ids"), swa_history, swa_history_rows,
+                bool(kv_ready_before_pdl))
         return self.output

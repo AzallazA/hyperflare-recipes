@@ -20,7 +20,7 @@ from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_ow
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import RecordedPreparationSession, declare, register_finalizer
 
-_ASYNC_CSF_PERSISTENT_CTAS = 376
+_ASYNC_CSF_PERSISTENT_CTAS = 0
 
 
 def _probe_csf_decode_cta_cap(decoder_obj) -> tuple[str, int] | None:

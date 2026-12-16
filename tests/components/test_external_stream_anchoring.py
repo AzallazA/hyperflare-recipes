@@ -1179,7 +1179,10 @@ def test_parallel_draft_actual_caller_anchors_dspark_context_before_target_run(m
     lowered_ops, names, adj = _trace_storage_dag(forward)
     assert "flare::snapshot" not in lowered_ops
     start_h = names.index(start_op)
-    target_h = names.index("flare::test_anchor_main_rw")
+    mains = _indices(names, "flare::test_anchor_main_rw")
+    # overlap_context launches before target.run (mains[0]); overlap_context_main
+    # (Wave 45.1 T2.2c) defers past target.run+verify.run and overlaps commit/save_hidden (mains[-1]).
+    target_h = mains[0] if mode == "overlap_context" else mains[-1]
     join_h = names.index(join_op)
     assert _has_dep_path(adj, start_h, target_h)
     assert _has_dep_path(adj, target_h, join_h)

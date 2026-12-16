@@ -32,14 +32,23 @@ def _mhc_bound_mxfp8_op():
     op = getattr(mhc, "bound_mxfp8_op", None)
     if op is not None:
         return op
+    # Trigger lazy registration of b12x.norm.mhc._ops when bound_mxfp8_op is accessed via torch.ops.
+    getattr(mhc, "bound_op", None)
     return getattr(torch.ops.b12x, "mhc_bound_mxfp8", None)
 
 
-def supports_finalize_mxfp8() -> bool:
-    """Return True when the active b12x build exposes fused mHC finalize + MXFP8 quantization."""
+def supports_inplace_finalize_mxfp8() -> bool:
+    """Return True when the active b12x build exposes in-place lagged mHC finalize + MXFP8 quantization."""
     return bool(
         callable(getattr(mhc, "supports_fused_finalize_mxfp8", None))
         and hasattr(mhc, "post_pre_lagged_inplace_mxfp8")
+    )
+
+
+def supports_finalize_mxfp8() -> bool:
+    """Return True when the active b12x build exposes general (bound + in-place) mHC finalize + MXFP8 quantization."""
+    return bool(
+        supports_inplace_finalize_mxfp8()
         and _mhc_bound_mxfp8_op() is not None
     )
 
@@ -204,8 +213,10 @@ class PreparedMHC:
                     "in_place_post_pre=True requires b12x norm.mhc in-place post_pre support (flashinfer#343)"
                 )
             self.in_place_post_pre = bool(in_place_post_pre)
-        if emit_mxfp8 and not supports_finalize_mxfp8():
-            raise ValueError("installed b12x norm.mhc does not support emit_mxfp8")
+        if emit_mxfp8:
+            use_inplace_mxfp8 = bool(self.in_place_post_pre and pre_mix is not None)
+            if not (supports_inplace_finalize_mxfp8() if use_inplace_mxfp8 else supports_finalize_mxfp8()):
+                raise ValueError("installed b12x norm.mhc does not support emit_mxfp8")
         self.emit_mxfp8 = bool(emit_mxfp8)
         self.write_bf16 = bool(write_bf16)
         self.mxfp8_min_amax = float(mxfp8_min_amax)
@@ -438,7 +449,8 @@ class PreparedMHC:
         eff_write_bf16 = self.write_bf16 if write_bf16 is None else bool(write_bf16)
         eff_min_amax = self.mxfp8_min_amax if min_amax is None else float(min_amax)
         if eff_emit_mxfp8:
-            if not supports_finalize_mxfp8():
+            use_inplace_mxfp8 = bool(getattr(self, "in_place_post_pre", False) and pre_mix is not None)
+            if not (supports_inplace_finalize_mxfp8() if use_inplace_mxfp8 else supports_finalize_mxfp8()):
                 raise RuntimeError("installed b12x norm.mhc does not support emit_mxfp8")
             if not self.emit_mxfp8:
                 raise ValueError(

@@ -175,6 +175,7 @@ class PreparedTieredRoutedExperts:
         self._hidden_size = int(runtime.config.hidden_size)
         self._i_atom = int(getattr(runtime.layout, "i_atom", 0))
         self._n64_repack = int(bool(getattr(runtime.layout, "n64_repack", False)))
+        self._canonical_presplit = int(getattr(runtime.layout, "weight_pack", "standard") == "canonical_presplit")
         self.spec_width = spec_width
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
@@ -790,7 +791,7 @@ class PreparedTieredRoutedExperts:
                         self._layer_handle, E, self.s_active, -1, -1,
                         self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
                         self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
-                        self._hidden_size, self._i_atom, self._n64_repack,
+                        self._hidden_size, self._i_atom, self._n64_repack, self._canonical_presplit,
                     )
                     self._expand_staged_csf_scales(rt)
                     out = self.staged(
@@ -906,7 +907,7 @@ class PreparedTieredRoutedExperts:
                     local_ids, rt.feat_scratch,
                     self._layer_handle, E, self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
                     self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
-                    self._hidden_size, self._i_atom, self._n64_repack,
+                    self._hidden_size, self._i_atom, self._n64_repack, self._canonical_presplit,
                 )
                 self._expand_staged_csf_scales(rt)
                 # 4. Run unmodified b12x Routed Experts over the contiguous S_active staging buffer.
@@ -1155,7 +1156,7 @@ class PreparedTieredRoutedExperts:
                 self._layer_handle, E, self.s_active, tile_start, tile_end,
                 self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
                 self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
-                self._hidden_size, self._i_atom, self._n64_repack,
+                self._hidden_size, self._i_atom, self._n64_repack, self._canonical_presplit,
             )
             if tile_end < E:
                 _op_prefill_prefetch_tile(

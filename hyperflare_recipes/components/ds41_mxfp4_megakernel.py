@@ -83,6 +83,17 @@ from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
+_VALID_W4A8_WEIGHT_PACKS: tuple[str, ...] = ("standard", "canonical_presplit")
+
+
+def _resolve_w4a8_weight_pack(val) -> str | None:
+    """Extract and validate ``val.weight_pack`` (defaulting to ``'standard'`` when absent)."""
+    raw = getattr(val, "weight_pack", "standard")
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    return norm if norm in _VALID_W4A8_WEIGHT_PACKS else None
+
 
 _HANDLES = itertools.count(1)
 _OWNERS: weakref.WeakValueDictionary[int, object] = weakref.WeakValueDictionary()
@@ -396,8 +407,10 @@ def _validate_ffn_weights(
     if inter not in valid_inters:
         return _reject(source.device, tokens, f"intermediate={inter}", tag=tag), 0
     expected_n64 = (inter % 128) == 64
+    weight_pack = _resolve_w4a8_weight_pack(val)
     if (
-        bool(getattr(val, "n64_repack", False)) != expected_n64
+        weight_pack is None
+        or bool(getattr(val, "n64_repack", False)) != expected_n64
         or getattr(val, "source_format", None) != "fp4_e8m0_k32"
         or getattr(val, "hidden_size", None) != PERSISTENT_FFN_HIDDEN
         or getattr(val, "num_experts", None) != experts
@@ -408,8 +421,8 @@ def _validate_ffn_weights(
                 source.device,
                 tokens,
                 f"rep fmt={getattr(val, 'source_format', None)} H={getattr(val, 'hidden_size', None)} "
-                f"N={inter} n64={getattr(val, 'n64_repack', None)} E={getattr(val, 'num_experts', None)} "
-                f"layout={getattr(val, 'w13_layout', None)}",
+                f"N={inter} n64={getattr(val, 'n64_repack', None)} pack={getattr(val, 'weight_pack', None)!r} "
+                f"E={getattr(val, 'num_experts', None)} layout={getattr(val, 'w13_layout', None)}",
                 tag=tag,
             ),
             0,
@@ -650,6 +663,10 @@ class PreparedDS41Mxfp4Megakernel:
         impl = expert_weights.experts._impl
         rep_val = impl.representation.value
         self.intermediate = int(rep_val.intermediate_size)
+        weight_pack = _resolve_w4a8_weight_pack(rep_val)
+        if weight_pack is None:
+            raise ValueError(f"unsupported W4A8 weight_pack {getattr(rep_val, 'weight_pack', None)!r}")
+        self.weight_pack = weight_pack
         self.w13_rp = rep_val.w13_rp
         self.w2_rp = rep_val.w2_rp
 
@@ -708,6 +725,7 @@ class PreparedDS41Mxfp4Megakernel:
             self.intermediate,
             self.csf_inline,
             self.cps,
+            self.weight_pack,
         )
         if int(self.device.index or 0) == 0 and act_key not in _LOGGED_ACTIVATIONS:
             _LOGGED_ACTIVATIONS.add(act_key)
@@ -716,7 +734,8 @@ class PreparedDS41Mxfp4Megakernel:
                 f"M={self.tokens} (regime={self.max_rows}) N={self.intermediate} "
                 f"E={self.experts} K={self.top_k} csf_inline={self.csf_inline} "
                 f"cps={self.cps} has_img={self.has_image_mask} "
-                f"has_valid={self.has_valid_tokens} sh_dn_k={self.sh_dn_k_stride}",
+                f"has_valid={self.has_valid_tokens} sh_dn_k={self.sh_dn_k_stride} "
+                f"weight_pack={self.weight_pack}",
                 flush=True,
             )
 
@@ -732,6 +751,7 @@ class PreparedDS41Mxfp4Megakernel:
             use_pdl=self.use_pdl,
             score_func=self.score_func,
             csf_inline=self.csf_inline,
+            weight_pack=self.weight_pack,
         )
 
     def _finalize(self):
@@ -794,6 +814,8 @@ class PreparedDS41Mxfp4Megakernel:
             use_pdl=self.use_pdl,
             score_func=self.score_func,
             csf_inline=self.csf_inline,
+            weight_pack=self.weight_pack,
+            compiled=self._compiled,
         )
 
     def __call__(
@@ -1409,6 +1431,10 @@ class PreparedDS41FullLayerMegakernel:
         impl = expert_weights.experts._impl
         rep_val = impl.representation.value
         self.intermediate = int(rep_val.intermediate_size)
+        weight_pack = _resolve_w4a8_weight_pack(rep_val)
+        if weight_pack is None:
+            raise ValueError(f"unsupported W4A8 weight_pack {getattr(rep_val, 'weight_pack', None)!r}")
+        self.weight_pack = weight_pack
         self.w13_rp = rep_val.w13_rp
         self.w2_rp = rep_val.w2_rp
 
@@ -1506,13 +1532,15 @@ class PreparedDS41FullLayerMegakernel:
             self.oa,
             self.world_size,
             self.csf_inline,
+            self.weight_pack,
         )
         if int(self.device.index or 0) == 0 and act_key not in _LOGGED_ACTIVATIONS:
             _LOGGED_ACTIVATIONS.add(act_key)
             print(
                 f"[DS41-LAYER-MEGA] Activated native CuTe persistent FULL-LAYER megakernel: "
                 f"M={self.tokens} (regime={self.max_rows}) N={self.intermediate} oa={self.oa} "
-                f"TP={self.world_size} E={self.experts} K={self.top_k} csf_inline={self.csf_inline}",
+                f"TP={self.world_size} E={self.experts} K={self.top_k} csf_inline={self.csf_inline} "
+                f"weight_pack={self.weight_pack}",
                 flush=True,
             )
 
@@ -1533,6 +1561,7 @@ class PreparedDS41FullLayerMegakernel:
             world_size=self.world_size,
             fuse_post_mhc=eff_fuse,
             inbox_max_rows=LAYER_MAX_ROWS if self.world_size > 1 else self.max_rows,
+            weight_pack=self.weight_pack,
             device=int(self.device.index or 0),
         )
 
@@ -1623,6 +1652,7 @@ class PreparedDS41FullLayerMegakernel:
             rank=self.rank,
             world_size=self.world_size,
             inbox_max_rows=LAYER_MAX_ROWS if self.world_size > 1 else self.max_rows,
+            weight_pack=self.weight_pack,
             compiled=compiled,
         )
 

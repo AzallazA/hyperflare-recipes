@@ -33,9 +33,11 @@ from hyperflare_recipes.components.compressed_mla import (
     PreparedCompressedCacheWriter,
     PreparedCompressedMLA,
     supports_fused_mxfp8_wo,
+    supports_kv_ready_before_pdl,
     supports_prefill_mg_mxfp8_inv_rope_out,
     supports_prefill_mg_q_angles,
     supports_request_ids as _compressed_mla_supports_request_ids,
+    supports_split_swa_h24,
 )
 from hyperflare_recipes.components.dense_epilogues import (
     register_dense_gemm_rope,
@@ -54,6 +56,7 @@ from hyperflare_recipes.components.mla_norm_quant import (
 )
 from hyperflare_recipes.components.mxfp4_indexer import (
     PreparedMXFP4Indexer,
+    _dsa_supports_persistent_merge_state,
     _quantize as _index_quantize,
     _quantize_with_rope as _index_quantize_rope,
     quantize_q_mxfp4_with_rope,
@@ -109,6 +112,16 @@ from .tp3_policy import DeepSeek41TP3Policy, PIN_MID_QKV_ROWS, PIN_SMALL_ROWS
 _TRITON_INTERPRET = tl.constexpr(os.environ.get("TRITON_INTERPRET", "0").strip() == "1")
 
 
+def _callable_accepts_kwarg(fn, name: str) -> bool:
+    """Return True if ``fn`` declares keyword parameter ``name`` in its signature."""
+    if fn is None:
+        return False
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _is_quantized_projection(obj) -> bool:
     return isinstance(QuantizedProjection, type) and isinstance(obj, QuantizedProjection)
 
@@ -138,6 +151,15 @@ def indexer_query_rows_for_layer(
     if default_rows is not None:
         return int(default_rows)
     return indexer_query_rows()
+
+
+def _ratio2_supports_strided_vg() -> bool:
+    """Return True when ``b12x.attention.mla_compress`` accepts 2D row-strided ``values`` and ``gates``."""
+    try:
+        from b12x.attention import mla_compress
+    except ImportError:
+        return False
+    return bool(getattr(mla_compress, "SUPPORTS_STRIDED_VG", False))
 
 
 def _ratio2_supports_skip_commit() -> bool:
@@ -703,9 +725,10 @@ class AttentionIndices(PreparedWindowIndices):
 
     def __init__(self, metadata, *, mode, tokens, page_size, width, ratios=(), visible=None,
                  replay_start=None, fuse_decode_prologue: bool = True, angles3_zero_stack: bool = True,
-                 dcp_degree: int = 1, dcp_rank: torch.Tensor | int | None = None):
+                 dcp_degree: int = 1, dcp_rank: torch.Tensor | int | None = None,
+                 compact_slots: bool = False):
         super().__init__(metadata, mode=mode, tokens=tokens, page_size=page_size, width=width,
-                         visible=visible, replay_start=replay_start)
+                         visible=visible, replay_start=replay_start, compact_slots=compact_slots)
         self.ratio_ids = tuple(sorted(set(ratios)))
         if any(type(ratio) is not int or ratio not in (1, 2) for ratio in self.ratio_ids):
             raise ValueError("DeepSeek V4.1 compression ratios must be one or two")
@@ -800,7 +823,7 @@ class AttentionIndices(PreparedWindowIndices):
             pos_dtype = m.positions.dtype
             has_r1 = 1 in self.ratio_ids
             has_r2 = 2 in self.ratio_ids
-            mode_id = 0 if self.mode == "decode" else 1
+            mode_id = 0 if self.mode == "decode" else (2 if self.compact_slots else 1)
             n_pad = max(16, triton.next_power_of_2(n))
             w_pad = max(16, triton.next_power_of_2(self.width))
 
@@ -1855,11 +1878,16 @@ class PreparedCompressor:
     pending_gates_view = None
     pending_position_view = None
     _pending_views = ()
+    fuse_vg = False
+    strided_vg = False
+    vg = None
+    project_vg = None
 
     def __init__(self, layer, weights, source, metadata, pool, slots, *, session, name,
                  deferred=False, examples=None, proj_tokens=None, compress_tokens=None,
                  row_shard=False, runtime=None, coordinator=None, workspace=None,
-                 gate_plan_override=None, skip_deferred_commit=True):
+                 gate_plan_override=None, skip_deferred_commit=True,
+                 strided_compressor_gemm: bool = False):
         self.pool, self.layer = pool, layer
         self.weight = weights["norm"]
         self.deferred = deferred
@@ -1901,22 +1929,59 @@ class PreparedCompressor:
             return declaration_tensor(examples, "compressor." + role, shape, dtype, device)
 
         values_dtype = torch.float32 if ratio == 2 else torch.bfloat16
-        self.values = alloc((c_tokens, 512), values_dtype, f"values.r{ratio}")
-        self.local_values = (
-            alloc((p_tokens, 512), values_dtype, f"local_values.r{ratio}")
-            if row_shard else self.values[:p_tokens]
+        fuse_vg = bool(
+            ratio == 2
+            and not row_shard
+            and strided_compressor_gemm
+            and gate_plan_override is None
+            and "values" in weights
+            and "gates" in weights
+            and weights["values"].ndim == 2
+            and weights["gates"].ndim == 2
+            and weights["values"].shape == weights["gates"].shape
+            and weights["values"].shape[0] == 512
+            and weights["values"].dtype == weights["gates"].dtype
         )
-        self.values_gather = (
-            PreparedGatherShards(
-                self.local_values.view(torch.bfloat16), self.values.view(torch.bfloat16),
-                runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.values_gather",
+        self.fuse_vg = fuse_vg
+        self.strided_vg = bool(fuse_vg and _ratio2_supports_strided_vg())
+        self.vg = None
+        self.project_vg = None
+        if fuse_vg:
+            vg_weight = weights.get("vg") if isinstance(weights, Mapping) else None
+            if vg_weight is None:
+                vg_weight = persistent_copy(
+                    torch.cat((weights["values"], weights["gates"]), dim=0).contiguous()
+                )
+                if isinstance(weights, dict):
+                    weights["vg"] = vg_weight
+                    weights["values"] = vg_weight[:512]
+                    weights["gates"] = vg_weight[512:]
+            self.vg = alloc((c_tokens, 1024), torch.float32, f"vg.r{ratio}")
+            self.values = self.vg[:, :512]
+            self.local_values = self.values[:p_tokens]
+            self.values_gather = None
+            self.project_vg = UnquantizedProjection(
+                source[:p_tokens], vg_weight, self.vg[:p_tokens],
+                session=session, name=f"{name}.vg",
+            ).functional(session=session)
+            self.project_values = None
+        else:
+            self.values = alloc((c_tokens, 512), values_dtype, f"values.r{ratio}")
+            self.local_values = (
+                alloc((p_tokens, 512), values_dtype, f"local_values.r{ratio}")
+                if row_shard else self.values[:p_tokens]
             )
-            if row_shard else None
-        )
-        self.project_values = UnquantizedProjection(
-            source[:p_tokens], weights["values"], self.local_values,
-            session=session, name=f"{name}.values",
-        ).functional(session=session)
+            self.values_gather = (
+                PreparedGatherShards(
+                    self.local_values.view(torch.bfloat16), self.values.view(torch.bfloat16),
+                    runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.values_gather",
+                )
+                if row_shard else None
+            )
+            self.project_values = UnquantizedProjection(
+                source[:p_tokens], weights["values"], self.local_values,
+                session=session, name=f"{name}.values",
+            ).functional(session=session)
         self.output = alloc((c_tokens, 512), torch.bfloat16, "output")
         self.emitted = alloc((c_tokens,), torch.bool, "emitted")
         self.slots = alloc((c_tokens,), torch.int64, "slots")
@@ -1932,30 +1997,35 @@ class PreparedCompressor:
         self.gates_gather = None
         self.cr_gates_gather = None
         if ratio == 2:
-            self.gates = alloc(self.values.shape, self.values.dtype, "gates")
-            self.local_gates = (
-                alloc(self.local_values.shape, values_dtype, "local_gates")
-                if row_shard else self.gates[:p_tokens]
-            )
-            self.gates_gather = (
-                PreparedGatherShards(
-                    self.local_gates.view(torch.bfloat16), self.gates.view(torch.bfloat16),
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.gates_gather",
+            if fuse_vg:
+                self.gates = self.vg[:, 512:]
+                self.local_gates = self.gates[:p_tokens]
+                self.project_gates = None
+            else:
+                self.gates = alloc(self.values.shape, self.values.dtype, "gates")
+                self.local_gates = (
+                    alloc(self.local_values.shape, values_dtype, "local_gates")
+                    if row_shard else self.gates[:p_tokens]
                 )
-                if row_shard else None
-            )
-            self.project_gates = UnquantizedProjection(
-                source[:p_tokens], weights["gates"], self.local_gates,
-                session=session, name=f"{name}.gates", plan_override=gate_plan_override,
-            ).functional(session=session)
-            if (self.gates_gather is not None
-                    and isinstance(workspace, ScratchArena) and workspace.overlap
-                    and not self.gates_gather.single
-                    and self.project_values.plan is not None):
-                self.cr_gates_gather = ConcurrentGatherShards(
-                    self.gates_gather, workspace=workspace, session=session,
-                    parallel_plans=(self.project_values.plan,),
+                self.gates_gather = (
+                    PreparedGatherShards(
+                        self.local_gates.view(torch.bfloat16), self.gates.view(torch.bfloat16),
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.gates_gather",
+                    )
+                    if row_shard else None
                 )
+                self.project_gates = UnquantizedProjection(
+                    source[:p_tokens], weights["gates"], self.local_gates,
+                    session=session, name=f"{name}.gates", plan_override=gate_plan_override,
+                ).functional(session=session)
+                if (self.gates_gather is not None
+                        and isinstance(workspace, ScratchArena) and workspace.overlap
+                        and not self.gates_gather.single
+                        and self.project_values.plan is not None):
+                    self.cr_gates_gather = ConcurrentGatherShards(
+                        self.gates_gather, workspace=workspace, session=session,
+                        parallel_plans=(self.project_values.plan,),
+                    )
             self.pending = {
                 key: alloc(
                     (rows, 512) if key != "pending_position" else (rows,),
@@ -1999,9 +2069,14 @@ class PreparedCompressor:
     def release_examples(self):
         self.values = self.local_values = self.output = self.emitted = self.slots = self.arguments = None
         if self.ratio == 2:
-            self.gates = self.local_gates = self.pending = None
+            self.gates = self.local_gates = self.pending = self.vg = None
 
     def project_shard(self, source_shard):
+        if self.fuse_vg:
+            vg = self.project_vg(source_shard)
+            if self.strided_vg:
+                return vg[:, :512], vg[:, 512:]
+            return vg[:, :512].contiguous(), vg[:, 512:].contiguous()
         values = self.project_values(source_shard)
         gates = self.project_gates(source_shard) if self.ratio == 2 else None
         return values, gates
@@ -2097,6 +2172,14 @@ class PreparedCompressor:
             if side_gates is not None:
                 values = self.project_values(source)
                 gates = side_gates(values)
+            elif self.fuse_vg:
+                vg = self.project_vg(source)
+                if self.strided_vg:
+                    values = vg[:, :512]
+                    gates = vg[:, 512:]
+                else:
+                    values = vg[:, :512].contiguous()
+                    gates = vg[:, 512:].contiguous()
             else:
                 gates = self.project_gates(source)
                 if getattr(self, "cr_gates_gather", None) is not None:
@@ -2185,7 +2268,8 @@ class PreparedGlobalKV:
                  proj_tokens=None, compress_tokens=None,
                  row_shard=False, runtime=None, coordinator=None, workspace=None,
                  gate_plan_override=None,
-                 fuse_index_k_quant: bool = True, fuse_index_latent_cache: bool = True):
+                 fuse_index_k_quant: bool = True, fuse_index_latent_cache: bool = True,
+                 strided_compressor_gemm: bool = False):
         self.rotary = rotary
         self.ratio = pool.config.text["compress_ratios"][layer]
         self.fuse_index_k_quant = bool(fuse_index_k_quant)
@@ -2202,6 +2286,7 @@ class PreparedGlobalKV:
             examples=examples, proj_tokens=proj_tokens, compress_tokens=compress_tokens,
             row_shard=row_shard, runtime=runtime, coordinator=coordinator, workspace=workspace,
             gate_plan_override=gate_plan_override,
+            strided_compressor_gemm=strided_compressor_gemm,
         )
         self.index_key = UnquantizedProjection(
             self.compressor.output, weights["index_k"],
@@ -2222,14 +2307,20 @@ class PreparedGlobalKV:
         self.compressor.functional(session=session)
 
     def plans(self):
+        comp = self.compressor
         result = [
-            self.compressor.project_values.plan, self.compressor.plan,
+            *(
+                [comp.project_vg.plan]
+                if getattr(comp, "fuse_vg", False)
+                else [comp.project_values.plan]
+            ),
+            comp.plan,
             self.index_key.plan, self.writer.plan,
         ]
         if self.index_norm is not None:
             result.append(self.index_norm.plan)
-        if getattr(self.compressor, "project_gates", None) is not None:
-            result.append(self.compressor.project_gates.plan)
+        if getattr(comp, "project_gates", None) is not None:
+            result.append(comp.project_gates.plan)
         return tuple(p for p in result if p is not None)
 
     def run_half(self, values_half, gates_half, indexer, metadata, geometry, *,
@@ -2333,7 +2424,13 @@ class IndexSideChain:
             getattr(attention, "dcp_enabled", False) and not getattr(attention, "dcp_prefill_recon", False)
         )
         compressor = None if attention.global_kv is None else attention.global_kv.compressor
-        self.compressor = compressor if compressor is not None and compressor.ratio == 2 else None
+        self.compressor = (
+            compressor
+            if compressor is not None
+            and compressor.ratio == 2
+            and not getattr(compressor, "fuse_vg", False)
+            else None
+        )
         self.gates_task = None if self.compressor is None else register(self._run_gates, self.PURPOSE, device)
         self.query_task = register(self._run_query, self.PURPOSE, device)
         self.runs_selector = bool(
@@ -2576,7 +2673,8 @@ class IndexSideChain:
 
 @triton.jit
 def _commit_window(Staged, Window, State, Starts, Lengths, STRIDE: tl.constexpr,
-                   STAGED_STRIDE: tl.constexpr, BLOCK: tl.constexpr):
+                   STAGED_STRIDE: tl.constexpr, BLOCK: tl.constexpr,
+                   STAGING_OFFSET: tl.constexpr = 128):
     item = tl.program_id(0)
     request = tl.program_id(1)
     length, start, row = tl.load(Lengths + request), tl.load(Starts + request), tl.load(State + request)
@@ -2584,7 +2682,7 @@ def _commit_window(Staged, Window, State, Starts, Lengths, STRIDE: tl.constexpr,
     offset = tl.arange(0, BLOCK)
     valid = (token < length) & (row > 0) & (offset < 528)
     value = tl.load(
-        Staged + request.to(tl.int64) * STAGED_STRIDE + (128 + token) * 528 + offset,
+        Staged + request.to(tl.int64) * STAGED_STRIDE + (STAGING_OFFSET + token) * 528 + offset,
         valid,
         other=0,
     )
@@ -2645,6 +2743,7 @@ def _should_use_request_page_table(
     width_cap: int,
     page_table_stride0: int = 1,
     indexer_query_rows_limit: int | None = None,
+    dcp_enabled: bool = False,
 ) -> bool:
     """Return True when verify/draft indexing should pass [B, blocks] pages with request_ids."""
     max_query_rows = (
@@ -2652,16 +2751,25 @@ def _should_use_request_page_table(
         if indexer_query_rows_limit is None
         else int(indexer_query_rows_limit)
     )
+    min_mq_rows = 2 if (layer == candidate_source and not dcp_enabled) else 16
+    min_mq_reqs = 1 if (layer == candidate_source and not dcp_enabled) else 2
+    max_hier_blocks = 32768 if dcp_enabled else 131072
     return (
         mode in ("verify", "draft")
         and not row_shard_attention
         and supports_mxfp4_request_ids()
         and layer <= candidate_source
-        and 16 <= idx_tokens <= max_query_rows
-        and 2 <= num_requests < idx_tokens
+        and min_mq_rows <= idx_tokens <= max_query_rows
+        and min_mq_reqs <= num_requests < idx_tokens
         and page_table_stride0 != 0
         and width_cap > 512
-        and (layer < candidate_source or (width_cap + 7) // 8 <= 32768)
+        and (
+            layer < candidate_source
+            or (
+                (width_cap + 7) // 8 <= max_hier_blocks
+                and (dcp_enabled or idx_tokens * ((width_cap + 7) // 8) <= 67108864)
+            )
+        )
     )
 
 
@@ -2688,6 +2796,28 @@ def layer_attention_heads(
         if type(qb_out) is int and qb_out > 0 and qb_out % head_dim == 0:
             return qb_out // int(head_dim)
     return int(default_heads)
+
+
+def should_use_split_swa_h24(
+    tokens: int,
+    *,
+    mode: str,
+    max_query_tokens: int,
+    num_q_heads: int,
+    mla_compute_mode: str,
+    device: torch.device,
+) -> bool:
+    """Return True when verify/draft attention should use zero-copy split-SWA H24 gather."""
+    return bool(
+        supports_split_swa_h24()
+        and mode in ("verify", "draft")
+        and 0 < int(max_query_tokens) < 128
+        and int(num_q_heads) == 24
+        and mla_compute_mode == "bf16"
+        and int(tokens) > 0
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) == (12, 0)
+    )
 
 
 def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device):
@@ -2969,6 +3099,37 @@ class PreparedAttention:
             return torch.zeros(shape, dtype=dtype, device=device)
 
         self.window_page_size = 128 if mode == "decode" else 128 + metadata.max_query_tokens
+        _q_buf = None if scratch is None else getattr(scratch, "query", None)
+        _default_q_heads = int(_q_buf.shape[1]) if _q_buf is not None else 0
+        _cfg_num_heads = int(config.text.get("num_attention_heads", 64))
+        _cfg_head_dim = int(config.text.get("head_dim", 512))
+        _cfg_o_groups = int(config.text.get("o_groups", 8))
+        num_q_heads = (
+            _cfg_num_heads
+            if (self.row_shard_attention or sharded)
+            else layer_attention_heads(
+                weights,
+                default_heads=_default_q_heads,
+                head_dim=_cfg_head_dim,
+                heads_per_group=_cfg_num_heads // _cfg_o_groups,
+            )
+        )
+        shared_compact_disabled = (
+            window_metadata is not None and not getattr(window_metadata, "compact_slots", False)
+        )
+        self.split_swa_h24 = (
+            False
+            if shared_compact_disabled
+            else should_use_split_swa_h24(
+                tokens,
+                mode=mode,
+                max_query_tokens=metadata.max_query_tokens,
+                num_q_heads=num_q_heads,
+                mla_compute_mode=mla_compute_mode,
+                device=device,
+            )
+        )
+        self.staging_page_size = metadata.max_query_tokens if self.split_swa_h24 else self.window_page_size
         raw_window = (
             pool.window(dfly_target_layer, draft=False) if dfly_target_layer is not None
             else pool.window(layer, draft=draft)
@@ -2980,14 +3141,14 @@ class PreparedAttention:
             )
         self.window = rebase_view(raw_window) if staged_rebase_window else raw_window
         if window_staging is not None:
-            if (mode != "verify" or window_staging.shape != (rows, self.window_page_size * 528)
+            if (mode != "verify" or window_staging.shape != (rows, self.staging_page_size * 528)
                     or window_staging.dtype != torch.uint8 or window_staging.device != device
                     or not window_staging.is_contiguous()):
                 raise ValueError("verification window staging must match the contiguous cache geometry")
             self.window_cache = window_staging
         else:
             self.window_cache = self.window if mode == "decode" else declaration_tensor(
-                examples, "attention.window_cache", (rows, self.window_page_size * 528), torch.uint8, device,
+                examples, "attention.window_cache", (rows, self.staging_page_size * 528), torch.uint8, device,
             )
         window_width = self.window_page_size if draft else 128
         self.owns_window_metadata = window_metadata is None
@@ -2999,9 +3160,11 @@ class PreparedAttention:
                 fuse_decode_prologue=True if dec is None else dec.fuse_decode_prologue,
                 dcp_degree=1 if not self.dcp_enabled else self.dcp_context.degree,
                 dcp_rank=None if not self.dcp_enabled else self.dcp_context.shards.index,
+                compact_slots=self.split_swa_h24,
             )
         elif (window_metadata.metadata is not metadata or window_metadata.mode != mode
                 or window_metadata.window_page_size != self.window_page_size
+                or getattr(window_metadata, "compact_slots", False) != self.split_swa_h24
                 or window_metadata.window_indices.shape != (total, window_width)
                 or window_metadata.replay_start is not replay_start or window_metadata.visible is not None
                 or not isinstance(window_metadata, AttentionIndices)):
@@ -3049,7 +3212,6 @@ class PreparedAttention:
             output_weight = weights["output"]
             sink_weight = weights["sink"]
             scratch_heads = int(scratch.query.shape[1])
-            num_q_heads = layer_attention_heads(weights, default_heads=scratch_heads)
             if num_q_heads > scratch_heads:
                 raise ValueError(
                     f"layer attention heads ({num_q_heads}) exceed AttentionScratch capacity ({scratch_heads})"
@@ -3294,13 +3456,14 @@ class PreparedAttention:
             self.window_gather = None
             writer_values = scratch.window_values[:window_tokens]
             writer_slots = self.window_slots[:window_tokens]
+        use_snapshot_writer = mode in ("verify", "draft") and not self.split_swa_h24
         self.window_writer = PreparedCompressedCacheWriter(
             writer_values, self.window_cache, writer_slots,
-            page_size=self.window_page_size, kind="swa", session=session,
+            page_size=self.staging_page_size, kind="swa", session=session,
             name=f"{name}.window_write",
-            history=self.window if mode in ("verify", "draft") else None,
-            history_rows=metadata.state_rows if mode in ("verify", "draft") else None,
-            snapshot_tokens=128 if mode in ("verify", "draft") else 0,
+            history=self.window if use_snapshot_writer else None,
+            history_rows=metadata.state_rows if use_snapshot_writer else None,
+            snapshot_tokens=128 if use_snapshot_writer else 0,
         )
         self.global_kv = None
         self.selectors = []
@@ -3312,6 +3475,7 @@ class PreparedAttention:
                 proj_tokens=self.shard_tokens if self.row_shard_attention else None,
                 compress_tokens=self.half_tokens if self.row_shard_attention else None,
                 row_shard=sharded, runtime=runtime, coordinator=coordinator, workspace=workspace,
+                strided_compressor_gemm=bool(pf is not None and pf.strided_compressor_gemm),
             )
         self.kv_pack_cols = 512 + (0 if self.global_kv is None else (2048 if self.ratio == 2 else 512))
         self.candidate_source = config.text["candidate_source_layer_id"]
@@ -3350,6 +3514,7 @@ class PreparedAttention:
                     width_cap=width_cap,
                     page_table_stride0=metadata.page_table.stride(0),
                     indexer_query_rows_limit=self.indexer_query_rows,
+                    dcp_enabled=self.dcp_enabled,
                 )
             )
             self.index_query_uses_norm_quant = bool(
@@ -3474,6 +3639,9 @@ class PreparedAttention:
                     request_ids=None if decl_request_ids is None else decl_request_ids[first:last],
                     token_pages=self.page_table[first:last] if self.use_request_page_table else None,
                     examples=examples, example_role="attention.mxfp4_indexer",
+                    persistent_merge_state_max_rows=(
+                        16 if (not self.dcp_enabled and _dsa_supports_persistent_merge_state()) else 0
+                    ),
                     max_kv_len=self.dsa_max_kv_len,
                     **candidates,
                     **dcp_sel_kwargs,
@@ -3666,19 +3834,45 @@ class PreparedAttention:
             if self.fused_mxfp8_wo
             else {}
         )
+        plan_kv_ready_before_pdl = bool(
+            self.split_swa_h24
+            and not self.ratio
+            and not self.dfly_indexed
+            and mode in ("decode", "verify", "draft")
+            and (self.pinned_qproj or self.pinned_mid_qkv)
+            and self.norm_quant is not None
+            and _is_quantized_projection(self.projections["qkv_a"])
+            and self.window_writer.history is None
+            and self._want_fuse_window_writer
+            and getattr(PreparedMLANormQuant, "supports_reduce_norm", lambda: False)()
+            and supports_kv_ready_before_pdl()
+        )
+        mla_kv_ready_kwargs = (
+            {"kv_ready_before_pdl": True}
+            if (
+                plan_kv_ready_before_pdl
+                and "kv_ready_before_pdl" in inspect.signature(PreparedCompressedMLA.__init__).parameters
+            )
+            else {}
+        )
         self.attention = PreparedCompressedMLA(
             query_buf[:dcp_mla_rows], self.window_cache,
             self.window_indices[:dcp_mla_rows], self.window_lengths[:dcp_mla_rows], sink_weight,
             None if (self.fused_mxfp8_wo or self._want_mxfp8_wo) else attended_buf[:dcp_mla_rows],
-            window_page_size=self.window_page_size,
+            window_page_size=self.staging_page_size,
             mode=mla_mode,
             decode_row_capacity=tokens if mode in ("decode", "verify", "draft") else None,
             session=session, name=f"{name}.attention",
             workspace=workspace, compute_mode=mla_compute_mode,
             q_angles_present=mg_q_angles,
             mxfp8_inv_rope_heads_per_group=(wo_hpg if self._want_mxfp8_wo else 0),
+            swa_history_present=self.split_swa_h24,
+            **mla_kv_ready_kwargs,
             **mla_fused_kwargs,
             **indexed,
+        )
+        self._attention_accepts_kv_ready_before_pdl = _callable_accepts_kwarg(
+            self.attention, "kv_ready_before_pdl"
         )
         indexed_pages_tensor = indexed.get("indexed") if indexed else None
         self._indexed_num_pages = int(indexed_pages_tensor.shape[0]) if indexed_pages_tensor is not None else 0
@@ -3714,10 +3908,16 @@ class PreparedAttention:
             if self.global_kv is not None:
                 global_kv = self.global_kv
                 compressor = global_kv.compressor
-                parallel_plans.extend((
-                    compressor.project_values.plan, compressor.plan,
-                    global_kv.index_key.plan, global_kv.writer.plan,
-                ))
+                if getattr(compressor, "fuse_vg", False):
+                    parallel_plans.extend((
+                        compressor.project_vg.plan, compressor.plan,
+                        global_kv.index_key.plan, global_kv.writer.plan,
+                    ))
+                else:
+                    parallel_plans.extend((
+                        compressor.project_values.plan, compressor.plan,
+                        global_kv.index_key.plan, global_kv.writer.plan,
+                    ))
                 if global_kv.index_norm is not None:
                     parallel_plans.append(global_kv.index_norm.plan)
                 if getattr(compressor, "project_gates", None) is not None:
@@ -3817,7 +4017,7 @@ class PreparedAttention:
             fuse_kv_rope=self.angles is not None,
             split_angles=bool(self.angles is not None and self.angles.split),
             fuse_swa_write=want_fuse_swa,
-            swa_page_size=self.window_page_size,
+            swa_page_size=self.staging_page_size,
             swa_slot_dtype=self._window_slot_dtype,
             write_kv=write_kv,
         ))
@@ -3825,6 +4025,22 @@ class PreparedAttention:
 
     def _finalize_standalone_rope(self):
         attention = getattr(self, "attention", None)
+        if getattr(self, "split_swa_h24", False) and attention is not None and hasattr(attention, "uses_split_swa"):
+            if not attention.uses_split_swa():
+                raise RuntimeError(
+                    f"layer {self.layer} ({self.mode}) prepared split-SWA compact staging, "
+                    "but attention plan did not lower to a split-SWA H24 program"
+                )
+        if (
+            attention is not None
+            and hasattr(attention, "uses_kv_ready_before_pdl")
+            and attention.uses_kv_ready_before_pdl()
+            and not (self.fuse_window_writer and not self.ratio and not self.dfly_indexed)
+        ):
+            raise RuntimeError(
+                f"layer {self.layer} ({self.mode}) prepared kv_ready_before_pdl=True, "
+                "but fused pure-SWA window writer is not active"
+            )
         self.mla_fused_q_rope = bool(
             self.angles is not None and attention is not None and getattr(attention, "uses_q_rope", lambda: False)()
         )
@@ -3939,10 +4155,16 @@ class PreparedAttention:
         if self.global_kv is not None:
             global_kv = self.global_kv
             compressor = global_kv.compressor
-            result.extend((
-                compressor.project_values.plan, compressor.plan,
-                global_kv.index_key.plan, global_kv.writer.plan,
-            ))
+            if getattr(compressor, "fuse_vg", False):
+                result.extend((
+                    compressor.project_vg.plan, compressor.plan,
+                    global_kv.index_key.plan, global_kv.writer.plan,
+                ))
+            else:
+                result.extend((
+                    compressor.project_values.plan, compressor.plan,
+                    global_kv.index_key.plan, global_kv.writer.plan,
+                ))
             if global_kv.index_norm is not None:
                 result.append(global_kv.index_norm.plan)
             if getattr(compressor, "project_gates", None) is not None:
@@ -3963,8 +4185,9 @@ class PreparedAttention:
         self.lengths = self.active_width = self.index_lengths = self.page_table = None
 
     def init_window_cache(self, metadata, device):
+        staging_page_size = getattr(self, "staging_page_size", self.window_page_size)
         window_cache = torch.empty(
-            (metadata.starts.numel(), self.window_page_size * 528), dtype=torch.uint8, device=device,
+            (metadata.starts.numel(), staging_page_size * 528), dtype=torch.uint8, device=device,
         )
         if self.mode == "prefill":
             gather_rows(self.window, metadata.state_rows, window_cache[:, : 128 * 528])
@@ -4092,7 +4315,17 @@ class PreparedAttention:
 
         def _build_kv_pack(window_values):
             if self.global_kv is not None:
-                if side is not None and self.ratio == 2:
+                if self.ratio == 2 and getattr(self.global_kv.compressor, "fuse_vg", False):
+                    vg_sh = self.global_kv.compressor.project_vg(source_shard)
+                    if not pack_kv:
+                        return (
+                            window_values,
+                            vg_sh[:, :512].contiguous().view(torch.bfloat16),
+                            vg_sh[:, 512:].contiguous().view(torch.bfloat16),
+                        ), vg_sh
+                    packed = torch.cat((window_values, vg_sh.view(torch.bfloat16)), dim=1)
+                    return packed, packed
+                if side is not None and self.ratio == 2 and index_side.gates_task is not None:
                     values_sh = self.global_kv.compressor.project_values(source_shard)
                     gates_fn = index_side.gates(side)
                     gates_sh = gates_fn(values_sh) if gates_fn is not None else self.global_kv.compressor.project_gates(source_shard)
@@ -4209,18 +4442,29 @@ class PreparedAttention:
             quantize_swa_kv=quantize_swa_kv, qkv_encoded=qkv_encoded,
         )
         if self.global_kv is not None:
-            values_sh, gates_sh = self.global_kv.compressor.project_shard(source_shard)
-            if not pack_kv:
-                kv_pack_sh = (
-                    (window_values, values_sh.view(torch.bfloat16), gates_sh.view(torch.bfloat16))
-                    if self.ratio == 2 else (window_values, values_sh)
-                )
-            elif self.ratio == 2:
-                kv_pack_sh = torch.cat(
-                    (window_values, values_sh.view(torch.bfloat16), gates_sh.view(torch.bfloat16)), dim=1,
-                )
+            if self.ratio == 2 and getattr(self.global_kv.compressor, "fuse_vg", False):
+                vg_sh = self.global_kv.compressor.project_vg(source_shard)
+                if not pack_kv:
+                    kv_pack_sh = (
+                        window_values,
+                        vg_sh[:, :512].contiguous().view(torch.bfloat16),
+                        vg_sh[:, 512:].contiguous().view(torch.bfloat16),
+                    )
+                else:
+                    kv_pack_sh = torch.cat((window_values, vg_sh.view(torch.bfloat16)), dim=1)
             else:
-                kv_pack_sh = torch.cat((window_values, values_sh), dim=1)
+                values_sh, gates_sh = self.global_kv.compressor.project_shard(source_shard)
+                if not pack_kv:
+                    kv_pack_sh = (
+                        (window_values, values_sh.view(torch.bfloat16), gates_sh.view(torch.bfloat16))
+                        if self.ratio == 2 else (window_values, values_sh)
+                    )
+                elif self.ratio == 2:
+                    kv_pack_sh = torch.cat(
+                        (window_values, values_sh.view(torch.bfloat16), gates_sh.view(torch.bfloat16)), dim=1,
+                    )
+                else:
+                    kv_pack_sh = torch.cat((window_values, values_sh), dim=1)
         else:
             kv_pack_sh = window_values
         iq_sh = iw_sh = iq_quant = None
@@ -5313,9 +5557,15 @@ class PreparedAttention:
             if self.owns_window_metadata else indices
         )
         if window_cache is None:
-            window_cache = self.window if self.mode == "decode" else torch.empty(
-                (m.starts.numel(), self.window_page_size * 528), dtype=torch.uint8, device=source.device,
-            )
+            if self.mode == "decode":
+                window_cache = self.window
+            else:
+                staging_page_size = getattr(self, "staging_page_size", None)
+                if staging_page_size is None:
+                    staging_page_size = self.window_page_size
+                window_cache = torch.empty(
+                    (m.starts.numel(), staging_page_size * 528), dtype=torch.uint8, device=source.device,
+                )
         if self.mode == "prefill":
             gather_rows(self.window, m.state_rows, window_cache[:, : 128 * 528])
 
@@ -5379,12 +5629,15 @@ class PreparedAttention:
         if self.split_k_norm:
             write_qbf = bool(self.selectors and not self.index_query_uses_norm_quant)
             if self.fuse_window_writer and window_cache is not None:
+                swa_page_size = getattr(self, "staging_page_size", None)
+                if swa_page_size is None:
+                    swa_page_size = self.window_page_size
                 projected, query_low, window_values, encoded_bases = self.norm_quant.project_and_normalize(
                     qkv, source, qkv_encoded_bases, mma_pads=mma_pads,
                     angles=layer_angles, write_projected=False,
                     write_qbf=write_qbf, prequantized=qkv_prequantized,
                     swa_cache=window_cache, swa_slots=indices.window_slots,
-                    swa_page_size=self.window_page_size, write_kv=False,
+                    swa_page_size=swa_page_size, write_kv=False,
                 )
                 swa_written = True
             else:
@@ -5783,12 +6036,24 @@ class PreparedAttention:
         already_mapped = bool(
             getattr(self, "dedup_map_indexed", False) and self.ratio and selected is not None and selected.is_cuda
         )
+        split_swa_kw = (
+            {"swa_history": self.window, "swa_history_rows": m.state_rows}
+            if getattr(self, "split_swa_h24", False)
+            else {}
+        )
+        kv_ready_before_pdl = bool(swa_written and not self.ratio and not self.dfly_indexed)
+        accepts_kv_ready = getattr(self, "_attention_accepts_kv_ready_before_pdl", None)
+        if accepts_kv_ready is None:
+            accepts_kv_ready = _callable_accepts_kwarg(self.attention, "kv_ready_before_pdl")
+        kv_ready_kw = {"kv_ready_before_pdl": kv_ready_before_pdl} if accepts_kv_ready else {}
         if self.dfly_indexed:
             attended = self.attention(
                 query, window_indices, window_lengths,
                 indexed_indices=selected, indexed_lengths=candidates,
                 page_table=page_table, window=window_cache,
                 **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
+                **split_swa_kw,
+                **kv_ready_kw,
             )
             output = self.output_projection(
                 attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
@@ -5845,6 +6110,8 @@ class PreparedAttention:
                     page_table=None,
                     window=window_cache,
                     **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
+                    **split_swa_kw,
+                    **kv_ready_kw,
                 )
             else:
                 attended = self.attention(
@@ -5855,6 +6122,8 @@ class PreparedAttention:
                     window=window_cache,
                     **({"request_ids": m.requests.to(torch.int32).contiguous()} if (self.ratio and use_req_pt and not already_mapped) else {}),
                     **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
+                    **split_swa_kw,
+                    **kv_ready_kw,
                 )
             if self.external_tail:
                 record = window_cache, records
@@ -5882,9 +6151,10 @@ class PreparedAttention:
 
     def commit(self, counts, records, metadata):
         window_cache, _ = records
+        staging_offset = 0 if getattr(self, "split_swa_h24", False) else 128
         torch.library.wrap_triton(_commit_window)[(128, metadata.starts.numel())](
             window_cache, self.window, metadata.state_rows, metadata.starts, counts,
-            self.window.stride(0), window_cache.stride(0), 1024,
+            self.window.stride(0), window_cache.stride(0), 1024, staging_offset,
         )
         self.commit_pending(counts, records, metadata)
 

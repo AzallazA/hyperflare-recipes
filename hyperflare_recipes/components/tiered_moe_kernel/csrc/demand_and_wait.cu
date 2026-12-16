@@ -1157,7 +1157,8 @@ __global__ void tiered_moe_gather_or_unpack_w4a8_kernel(
     CanonicalAtomConfig atom_cfg,
     int32_t hidden_size,
     int32_t i_atom,
-    int32_t n64_repack
+    int32_t n64_repack,
+    int32_t canonical_presplit
 ) {
     const int U = *active_count_ptr;
     if (U <= 0) return;
@@ -1242,7 +1243,7 @@ __global__ void tiered_moe_gather_or_unpack_w4a8_kernel(
                 stg_w2 + static_cast<int64_t>(u) * b_w2,
                 start, stride,
                 atom_cfg.atoms_per_expert, atom_cfg.atom_bytes,
-                hidden_size, i_atom, n64_repack, b_w1, b_w2);
+                hidden_size, i_atom, n64_repack, b_w1, b_w2, canonical_presplit);
 
             const uint4* s1s = src + raw_sfb_off_u4;
             uint4* d1s = dst_w1s + static_cast<int64_t>(u) * v_w1s;
@@ -1511,7 +1512,7 @@ void tiered_moe_wait_and_gather(
     c10::optional<torch::Tensor> vram_slot_needs_unpack,
     c10::optional<torch::Tensor> wait_n_cmds,
     int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
-    int hidden_size, int i_atom, int n64_repack
+    int hidden_size, int i_atom, int n64_repack, int canonical_presplit
 ) {
     // Materialize post-wait kernels before tiered_moe_wait_kernel launches so
     // CUDA lazy module loading cannot serialize against the concurrent host DMA stream.
@@ -1598,7 +1599,7 @@ void tiered_moe_wait_and_gather(
             layer_a1g.data_ptr<float>(), layer_w1a.data_ptr<float>(),
             layer_a2g.data_ptr<float>(), layer_w2a.data_ptr<float>(),
             slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
-            atom_cfg, hidden_size, i_atom, n64_repack);
+            atom_cfg, hidden_size, i_atom, n64_repack, canonical_presplit);
 
         tiered_moe_writeback_unpacked_kernel<<<752, 256, 0, stream>>>(
             dir_meta.data_ptr<int64_t>(),

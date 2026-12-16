@@ -49,6 +49,8 @@ from hyperflare_recipes.components.mhc import (
     PreparedMHC,
     PreparedMHCPost,
     supports_finalize_mxfp8,
+    supports_inplace_finalize_mxfp8,
+    supports_inplace_post_pre,
 )
 from hyperflare_recipes.components.mhc_overlap import (
     PreparedFusedMhcAllReducePostYNorm,
@@ -173,6 +175,7 @@ from .attention import (
     layer_attention_heads,
     normalize,
     query_dep_tensor,
+    should_use_split_swa_h24,
 )
 from .config import DFly2Config
 from .dcp import (
@@ -1966,8 +1969,9 @@ def _start_concurrent(collective, source, *, output=None, dependencies=(), copy_
         kwargs["anchors"] = anchors
     pending = collective.start(source, **kwargs)
     if anchors and not pass_anchors:
+        out = getattr(pending, "output", pending)
         for anchor in anchors:
-            order_barrier(anchor, [pending.output])
+            order_barrier(anchor, [out])
     return pending
 
 
@@ -4604,14 +4608,18 @@ class PreparedLayer:
                 else (source[:st],)
             )
             attn_hc_mxfp8_kw = {}
+            _can_attn_hc_mxfp8 = (
+                (supports_inplace_post_pre() and supports_inplace_finalize_mxfp8())
+                if carry
+                else supports_finalize_mxfp8()
+            )
             if (
-                carry
+                _can_attn_hc_mxfp8
                 and self.row_shard_attention
                 and st >= POST_PRE_INPLACE_MIN_TOKENS
                 and s.attention_hc.normalized.device.type == "cuda"
                 and s.attention_hc.normalized.shape[1] % 128 == 0
                 and isinstance(weights.attention, dict)
-                and supports_finalize_mxfp8()
             ):
                 from b12x.quantization import mxfp8 as _b12x_mxfp8
                 from hyperflare_recipes.components import sm103_projection as _sm103_proj
@@ -4674,6 +4682,28 @@ class PreparedLayer:
                 )
         else:
             incoming = (s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,)
+            attn_hc_mxfp8_kw = {}
+            if (
+                not carry
+                and weights.engram is not None
+                and boundary is None
+                and tokens >= POST_PRE_INPLACE_MIN_TOKENS
+                and s.attention_hc.normalized.device.type == "cuda"
+                and s.attention_hc.normalized.shape[1] % 128 == 0
+                and isinstance(weights.attention, dict)
+                and supports_finalize_mxfp8()
+            ):
+                from b12x.quantization import mxfp8 as _b12x_mxfp8
+                from hyperflare_recipes.components import sm103_projection as _sm103_proj
+
+                if (
+                    not _sm103_proj.is_sm103(s.attention_hc.normalized.device)
+                    and isinstance(getattr(weights.attention.get("qkv_a"), "weight", None), _b12x_mxfp8.MXFP8Rows)
+                    and isinstance(getattr(weights.attention.get("q_b"), "weight", None), _b12x_mxfp8.MXFP8Rows)
+                ):
+                    self.attn_hc_emit_mxfp8 = True
+                    _needs_bf16 = bool(("compressor" in weights.attention) or ("index_q" in weights.attention))
+                    attn_hc_mxfp8_kw = dict(emit_mxfp8=True, write_bf16=_needs_bf16, mxfp8_min_amax=1e-4)
             self.attention_hc = (
                 None
                 if boundary is not None
@@ -4687,6 +4717,7 @@ class PreparedLayer:
                     pre_mix=s.pre_mix,
                     pre_out=s.attn_mix,
                     **({"in_place_post_pre": True} if carry and tokens >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
+                    **attn_hc_mxfp8_kw,
                     **options,
                 )
             )
@@ -5457,6 +5488,11 @@ class PreparedLayer:
                         workspace=workspace,
                         defer_launch=False,
                         stream=side_streams.side_stream(device, "ds41-prefill-shared"),
+                        down_stream=(
+                            side_streams.side_stream(device, "ds41-prefill-shared-down", low_priority=True)
+                            if h < 4608
+                            else None
+                        ),
                         accept_external_encoded=ffn_shared_encoded is not None,
                         stage_strided_external_a=bool(self._strided_ffn_a_requested and not shared_native_strided_a),
                     )
@@ -6042,6 +6078,8 @@ class PreparedLayer:
                 round_silu=False,
                 activation_mode="auto",
                 encoded=ffn_shared_encoded,
+                fused_swiglu_up_quant=bool(prefill_pol.fused_swiglu_up_quant),
+                shdn_dp_tactics=bool(prefill_pol.shdn_dp_tactics),
             )
             self.concurrent_shared = None
             self.ffn_compute_plans = tuple(
@@ -6487,6 +6525,8 @@ class PreparedLayer:
                         swiglu_limit=text["swiglu_limit"],
                         round_silu=False,
                         activation_mode="auto",
+                        fused_swiglu_up_quant=bool(prefill_pol.fused_swiglu_up_quant),
+                        shdn_dp_tactics=bool(prefill_pol.shdn_dp_tactics),
                     )
                     self.concurrent_shared = None
                     if (
@@ -6542,6 +6582,13 @@ class PreparedLayer:
                             workspace=workspace,
                             defer_launch=False,
                             stream=side_streams.side_stream(device, "ds41-prefill-shared"),
+                            down_stream=(
+                                side_streams.side_stream(
+                                    device, "ds41-prefill-shared-down", low_priority=True
+                                )
+                                if s.mlp_partial.shape[0] < 4608
+                                else None
+                            ),
                         )
                 if use_padded_dma:
                     self.mlp_reduce = PreparedAllReduce(
@@ -7121,8 +7168,39 @@ class PreparedLayer:
             ffn_encoded_bases = (full_vals, full_srows, full_smma)
             if concurrent_shared is not None:
                 out_proj_kw = {"out_projected": out_partial} if (preinit_scatter and out_partial is not None) else {}
+                if preinit_scatter and hasattr(concurrent_shared, "start_up") and hasattr(concurrent_shared, "start_down"):
+                    use_up_down = int(getattr(self, "half_tokens", 0)) >= 4608
+                    down_stream_h = (
+                        concurrent_shared.stream_handle
+                        if use_up_down
+                        else getattr(concurrent_shared, "down_stream_handle", concurrent_shared.stream_handle)
+                    )
+                    down_kw = {"use_up_stream": True} if use_up_down else {}
+                    pending_shared = concurrent_shared.start_up(
+                        full_vals, encoded_bases=ffn_encoded_bases, anchors=(), **out_proj_kw
+                    )
+                    _join_pending_csf(pending_shared.outputs[2])
+                    down_anchor = joined_csf_storage[0] if joined_csf_storage is not None else pending_shared.outputs[2]
+                    concurrent_shared.start_down(pending_shared, anchor=down_anchor, **down_kw)
+                    routed = _call_experts(
+                        full_vals,
+                        route_ids,
+                        route_weights,
+                        a_scales=full_srows,
+                        router_logits=None,
+                        selected_logits=None,
+                        image_mask=None,
+                        output=pending_shared.outputs[2],
+                        skip_zero_scatter=True,
+                        pre_phase2_stream=down_stream_h,
+                    )
+                    concurrent_shared.release_preinit(pending_shared, routed)
+                    return _ret(routed, route_ids)
                 pending_shared = concurrent_shared.start(
-                    full_vals, encoded_bases=ffn_encoded_bases, anchors=(route_ids,), **out_proj_kw
+                    full_vals,
+                    encoded_bases=ffn_encoded_bases,
+                    anchors=() if preinit_scatter else (route_ids,),
+                    **out_proj_kw,
                 )
                 if preinit_scatter:
                     _join_pending_csf(pending_shared.outputs[2])
@@ -7179,8 +7257,39 @@ class PreparedLayer:
             route_weights = route_bf16[:, 2 * top_k :].contiguous().view(torch.float32)
             if concurrent_shared is not None:
                 out_proj_kw = {"out_projected": out_partial} if (preinit_scatter and out_partial is not None) else {}
+                if preinit_scatter and hasattr(concurrent_shared, "start_up") and hasattr(concurrent_shared, "start_down"):
+                    use_up_down = int(getattr(self, "half_tokens", 0)) >= 4608
+                    down_stream_h = (
+                        concurrent_shared.stream_handle
+                        if use_up_down
+                        else getattr(concurrent_shared, "down_stream_handle", concurrent_shared.stream_handle)
+                    )
+                    down_kw = {"use_up_stream": True} if use_up_down else {}
+                    pending_shared = concurrent_shared.start_up(
+                        full_vals, encoded_bases=ffn_encoded_bases, anchors=(), **out_proj_kw
+                    )
+                    _join_pending_csf(pending_shared.outputs[2])
+                    down_anchor = joined_csf_storage[0] if joined_csf_storage is not None else pending_shared.outputs[2]
+                    concurrent_shared.start_down(pending_shared, anchor=down_anchor, **down_kw)
+                    routed = _call_experts(
+                        full_vals,
+                        route_ids,
+                        route_weights,
+                        a_scales=full_srows,
+                        router_logits=None,
+                        selected_logits=None,
+                        image_mask=None,
+                        output=pending_shared.outputs[2],
+                        skip_zero_scatter=True,
+                        pre_phase2_stream=down_stream_h,
+                    )
+                    concurrent_shared.release_preinit(pending_shared, routed)
+                    return _ret(routed, route_ids)
                 pending_shared = concurrent_shared.start(
-                    full_vals, encoded_bases=ffn_encoded_bases, anchors=(route_ids,), **out_proj_kw
+                    full_vals,
+                    encoded_bases=ffn_encoded_bases,
+                    anchors=() if preinit_scatter else (route_ids,),
+                    **out_proj_kw,
                 )
                 if preinit_scatter:
                     routed = _call_experts(
@@ -7227,7 +7336,36 @@ class PreparedLayer:
         route_weights = route_words[:, top_k:].contiguous().view(torch.float32)
         if concurrent_shared is not None:
             out_proj_kw = {"out_projected": out_partial} if (preinit_scatter and out_partial is not None) else {}
-            pending_shared = concurrent_shared.start(vals_full_bf16, anchors=(route_ids,), **out_proj_kw)
+            if preinit_scatter and hasattr(concurrent_shared, "start_up") and hasattr(concurrent_shared, "start_down"):
+                use_up_down = int(getattr(self, "half_tokens", 0)) >= 4608
+                down_stream_h = (
+                    concurrent_shared.stream_handle
+                    if use_up_down
+                    else getattr(concurrent_shared, "down_stream_handle", concurrent_shared.stream_handle)
+                )
+                down_kw = {"use_up_stream": True} if use_up_down else {}
+                pending_shared = concurrent_shared.start_up(vals_full_bf16, anchors=(), **out_proj_kw)
+                _join_pending_csf(pending_shared.outputs[2])
+                down_anchor = joined_csf_storage[0] if joined_csf_storage is not None else pending_shared.outputs[2]
+                concurrent_shared.start_down(pending_shared, anchor=down_anchor, **down_kw)
+                routed = _call_experts(
+                    vals_full_bf16,
+                    route_ids,
+                    route_weights,
+                    router_logits=None,
+                    selected_logits=None,
+                    image_mask=None,
+                    output=pending_shared.outputs[2],
+                    skip_zero_scatter=True,
+                    pre_phase2_stream=down_stream_h,
+                )
+                concurrent_shared.release_preinit(pending_shared, routed)
+                return _ret(routed, route_ids)
+            pending_shared = concurrent_shared.start(
+                vals_full_bf16,
+                anchors=() if preinit_scatter else (route_ids,),
+                **out_proj_kw,
+            )
             if preinit_scatter:
                 routed = _call_experts(
                     vals_full_bf16,
@@ -11994,6 +12132,8 @@ class PreparedLayer:
         else:
             pending_attn_hc = None
             prequant_qkv_bases = None
+            deferred_attn_hc_start = False
+            sinkhorn_anchors = ()
             if pipelined_attn_hc:
                 mlp_a, prev_res_a, prev_post_a, prev_comb_a, p_mlp_b, prev_res_b, prev_post_b, prev_comb_b = incoming
                 pre_mix_a, pre_mix_b = pre_mix
@@ -12031,31 +12171,44 @@ class PreparedLayer:
                         residual, normalized, attn_pq_0, attn_pq_1 = self.attention_hc.post_y_norm(
                             *incoming, pre_mix=pre_mix, **({} if mma_pads is None else {"mma_pads": mma_pads})
                         )
-                    post = comb = attn_mix = None
-                    if getattr(self, "ffn_fused_mhc", None) is not None or getattr(
-                        self, "cute_megakernel_full_layer", False
-                    ):
-                        if isinstance(attn_pq_0, tuple):
-                            sinkhorn_anchors = tuple(t for t in attn_pq_0 if isinstance(t, torch.Tensor))
-                        elif attn_pq_0 is not None and attn_pq_1 is not None:
-                            sinkhorn_anchors = (attn_pq_0, attn_pq_1)
-                        elif prequant_qkv_bases is not None:
-                            sinkhorn_anchors = tuple(t for t in prequant_qkv_bases if isinstance(t, torch.Tensor))
-                        else:
-                            sinkhorn_anchors = ()
-                        pending_attn_hc = self.attention_hc.start_sinkhorn(
-                            residual, normalized, anchors=sinkhorn_anchors
-                        )
                     if isinstance(attn_pq_0, tuple):
+                        sinkhorn_anchors = tuple(t for t in attn_pq_0 if isinstance(t, torch.Tensor))
                         prequant_qkv_bases = attn_pq_0
                     elif attn_pq_0 is not None and attn_pq_1 is not None:
+                        sinkhorn_anchors = (attn_pq_0, attn_pq_1)
                         hidden = normalized.shape[1]
                         qkv_srows = attn_pq_1.view(1, normalized.shape[0], hidden // 32)
                         qkv_smma = pack_mxfp8_scale_mma(attn_pq_1, hidden)
                         prequant_qkv_bases = (attn_pq_0.view(torch.float8_e4m3fn), qkv_srows, qkv_smma)
+                    elif prequant_qkv_bases is not None:
+                        sinkhorn_anchors = tuple(t for t in prequant_qkv_bases if isinstance(t, torch.Tensor))
+                    else:
+                        sinkhorn_anchors = ()
+                    post = comb = attn_mix = None
+                    if getattr(self, "cute_megakernel_full_layer", False):
+                        if (
+                            hasattr(self.attention, "_run")
+                            and int(normalized.shape[0]) <= int(getattr(self, "defer_mhc_join_max_m", 18))
+                        ):
+                            deferred_attn_hc_start = True
+                        else:
+                            pending_attn_hc = self.attention_hc.start_sinkhorn(
+                                residual, normalized, anchors=sinkhorn_anchors
+                            )
+                    elif getattr(self, "ffn_fused_mhc", None) is not None:
+                        pending_attn_hc = self.attention_hc.start_sinkhorn(
+                            residual, normalized, anchors=sinkhorn_anchors
+                        )
                 else:
                     attn_mix = torch.empty_like(pre_mix)
-                    residual, post, comb, normalized = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
+                    if getattr(self, "attn_hc_emit_mxfp8", False):
+                        residual, post, comb, _norm_bf16, _fp8_vals, _fp8_smma = self.attention_hc(
+                            *incoming, pre_mix=pre_mix, pre_out=attn_mix
+                        )
+                        normalized = _norm_bf16 if _norm_bf16 is not None else _fp8_vals
+                        prequant_qkv_bases = (_fp8_vals, None, _fp8_smma)
+                    else:
+                        residual, post, comb, normalized = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
             else:
                 (residual, post, comb, normalized), attn_mix = boundary
             if residual_handoff is not None:
@@ -12103,7 +12256,35 @@ class PreparedLayer:
             if dcp_recon_index is not None:
                 recon_attn_kw["dcp_recon_index"] = dcp_recon_index
             if hasattr(self.attention, "_run"):
-                after_q_b = _launch_engram_side if defer_engram_side else None
+                after_q_b = None
+                if deferred_attn_hc_start:
+                    def _start_attn_hc_for_mla(dep):
+                        nonlocal pending_attn_hc
+                        pending_attn_hc = self.attention_hc.start_sinkhorn(
+                            residual, dep, anchors=sinkhorn_anchors
+                        )
+
+                    after_q_b = _start_attn_hc_for_mla
+                elif (
+                    pending_attn_hc is not None
+                    and getattr(self, "cute_megakernel_full_layer", False)
+                    and int(normalized.shape[0]) > int(getattr(self, "defer_mhc_join_max_m", 18))
+                ):
+                    def _finish_attn_hc_before_mla(dep):
+                        nonlocal post, comb, attn_mix, pending_attn_hc
+                        post, comb, attn_mix = self.attention_hc.finish_sinkhorn(pending_attn_hc, dep)
+                        pending_attn_hc = None
+
+                    after_q_b = _finish_attn_hc_before_mla
+                if defer_engram_side:
+                    prev_after_q_b = after_q_b
+
+                    def _after_q_b_with_engram(dep):
+                        if prev_after_q_b is not None:
+                            prev_after_q_b(dep)
+                        _launch_engram_side(dep)
+
+                    after_q_b = _after_q_b_with_engram
                 attended, records, selection, observations = self.attention._run(
                     normalized,
                     metadata,
@@ -12116,6 +12297,10 @@ class PreparedLayer:
                     **({} if after_q_b is None else {"after_q_b": after_q_b}),
                     **recon_attn_kw,
                 )
+                if deferred_attn_hc_start and pending_attn_hc is None:
+                    pending_attn_hc = self.attention_hc.start_sinkhorn(
+                        residual, attended, anchors=sinkhorn_anchors
+                    )
                 if defer_engram_side and side is None:
                     _launch_engram_side(attended)
             else:
@@ -12894,15 +13079,45 @@ class PreparedDecoder:
         self._shard_host_rows_b_task = None
         self.embedding = None
         self.rotary = Rotary(weights.config, scratch.embedding.device)
+        _attn_scratch = getattr(scratch, "attention", None)
+        _q_buf = None if _attn_scratch is None else getattr(_attn_scratch, "query", None)
+        _default_q_heads = int(_q_buf.shape[1]) if _q_buf is not None else 0
+        _cfg_num_heads = int(weights.config.text.get("num_attention_heads", 64))
+        _cfg_head_dim = int(weights.config.text.get("head_dim", 512))
+        _cfg_o_groups = int(weights.config.text.get("o_groups", 8))
+        _layer_heads = tuple(
+            layer_attention_heads(
+                layer.attention,
+                default_heads=_default_q_heads,
+                head_dim=_cfg_head_dim,
+                heads_per_group=_cfg_num_heads // _cfg_o_groups,
+            )
+            for layer in weights.layers
+            if isinstance(getattr(layer, "attention", None), Mapping)
+        )
+        _uniform_q_heads = (
+            _layer_heads[0]
+            if (_layer_heads and len(set(_layer_heads)) == 1)
+            else (min(_layer_heads) if _layer_heads else _default_q_heads)
+        )
+        self.split_swa_h24 = should_use_split_swa_h24(
+            metadata.positions.numel(),
+            mode=mode,
+            max_query_tokens=metadata.max_query_tokens,
+            num_q_heads=_uniform_q_heads,
+            mla_compute_mode=mla_compute_mode,
+            device=metadata.positions.device,
+        )
         self.window_commit = None
         if mode == "verify":
+            staging_tokens = metadata.max_query_tokens if self.split_swa_h24 else (128 + metadata.max_query_tokens)
             staging = (
                 None
                 if examples is None
                 else declaration_tensor(
                     examples,
                     "verification.window_staging",
-                    (len(weights.layers), metadata.state_rows.numel(), (128 + metadata.max_query_tokens) * 528),
+                    (len(weights.layers), metadata.state_rows.numel(), staging_tokens * 528),
                     torch.uint8,
                     metadata.positions.device,
                 )
@@ -12916,6 +13131,7 @@ class PreparedDecoder:
                 window_tokens=128,
                 record_bytes=528,
                 staging=staging,
+                **({"compact_staging": True} if self.split_swa_h24 else {}),
             )
         ratios = weights.config.text["compress_ratios"][: len(weights.layers)]
         prefix_ratios = ratios if (self.packing is None and not self.encoder_only) else ratios[: decoder_start + 1]
@@ -12931,6 +13147,7 @@ class PreparedDecoder:
             fuse_decode_prologue=decode_pol.fuse_decode_prologue,
             dcp_degree=dcp_degree,
             dcp_rank=dcp_rank,
+            **({"compact_slots": True} if self.split_swa_h24 else {}),
         )
         self.suffix_window_metadata = None
         if self.packing is not None:
@@ -14015,9 +14232,9 @@ class PreparedDecoder:
             prev_defer_mlp_b = defer_mlp_b
         recon_max_latent_pages = max(
             (
-                int(getattr(layer.attention, "dcp_recon_latent_pages", 0))
+                int(getattr(getattr(layer, "attention", None), "dcp_recon_latent_pages", 0))
                 for layer in self.layers
-                if getattr(layer.attention, "dcp_prefill_recon", False)
+                if getattr(getattr(layer, "attention", None), "dcp_prefill_recon", False)
             ),
             default=0,
         )
@@ -14030,14 +14247,15 @@ class PreparedDecoder:
             (
                 layer.attention.dcp_index_recon.dst_shape
                 for layer in self.layers
-                if getattr(layer.attention, "dcp_prefill_recon", False)
-                and getattr(layer.attention, "ratio", 0) == 1
-                and getattr(layer.attention, "dcp_index_recon", None) is not None
+                if getattr(getattr(layer, "attention", None), "dcp_prefill_recon", False)
+                and getattr(getattr(layer, "attention", None), "ratio", 0) == 1
+                and getattr(getattr(layer, "attention", None), "dcp_index_recon", None) is not None
             ),
             None,
         )
         self.dcp_recon_has_suffix = any(
-            getattr(layer.attention, "dcp_prefill_recon", False) and getattr(layer.attention, "ratio", 0) == 1
+            getattr(getattr(layer, "attention", None), "dcp_prefill_recon", False)
+            and getattr(getattr(layer, "attention", None), "ratio", 0) == 1
             for layer in self.layers
         )
         attn_template = None

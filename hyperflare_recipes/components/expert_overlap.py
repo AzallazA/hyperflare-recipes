@@ -49,7 +49,117 @@ def _carve_streamk_workspace(
     return workspace.narrow(0, offset, aligned_nbytes).view(torch.float32)
 
 
-def _run_shared_expert(
+def _project_shared_expert(
+    value,
+    index,
+    output,
+    *,
+    weights,
+    scales,
+    gains,
+    activation_scales,
+    scale_kinds,
+    workspace,
+    plans,
+    encoded,
+    encoding_offsets,
+    quantizers,
+    external_encoded=(),
+):
+    from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
+
+    bases = encoded[encoding_offsets[index] : encoding_offsets[index + 1]]
+    if index == 0 and external_encoded and not quantizers[0]:
+        from b12x import gemm
+        from b12x.preparation.types import plan_from_handle
+
+        if len(external_encoded) < 3:
+            raise ValueError(
+                "shared-expert external_encoded must provide (values, scale_rows, scale_mma) "
+                f"tensors, got {len(external_encoded)}"
+            )
+        a_values = external_encoded[0]
+        if not a_values.is_contiguous() and not getattr(gemm, "MXFP8_MM_BASES_SUPPORTS_STRIDED_A", False):
+            if not bases:
+                raise ValueError(
+                    "strided external MXFP8 activation requires a contiguous staging buffer in encoded"
+                )
+            bases[0].view(torch.uint8).copy_(a_values.view(torch.uint8))
+            a_values = bases[0]
+        gemm.mxfp8_mm_bases(
+            a_values,
+            external_encoded[2],
+            weights[index],
+            scales[index],
+            output,
+            workspace,
+            plan=plan_from_handle(plans[index]),
+        )
+        return
+    if quantizers[index]:
+        from b12x import gemm
+        from b12x.preparation.types import plan_from_handle
+        from b12x.quantization import mxfp8
+
+        mxfp8.quantize_dense_rows(value, *bases, plan=plan_from_handle(quantizers[index]))
+        gemm.mxfp8_mm_bases(
+            bases[0],
+            bases[2],
+            weights[index],
+            scales[index],
+            output,
+            workspace,
+            plan=plan_from_handle(plans[index]),
+        )
+        return
+    if scales[index] is None:
+        from b12x.preparation.types import plan_from_handle
+        from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
+        from hyperflare_recipes.components.sm103_projection import DENSE_COMPONENT, _dense_out_workspace
+
+        if (
+            plan_from_handle(plans[index]).component_id == DENSE_COMPONENT
+            and workspace.numel() >= DEFAULT_WORKSPACE_SIZE
+        ):
+            _dense_out_workspace(value, weights[index], output, workspace, plans[index])
+        else:
+            bf16_out(value, weights[index], output, plans[index])
+    elif scale_kinds[index] == 3 and bases:
+        from hyperflare_recipes.components.block_fp8 import _project_out, _quantize_out
+
+        _quantize_out(value, bases[0], bases[1])
+        activation_scales_local = bases[1]
+        weight_scales = scales[index]
+        if len(bases) == 4:
+            bases[2].copy_(activation_scales_local.T)
+            bases[3].copy_(weight_scales.T)
+            activation_scales_local = bases[2]
+            weight_scales = bases[3]
+        _project_out(
+            bases[0], activation_scales_local, weights[index], weight_scales, output, workspace, plans[index]
+        )
+    elif scale_kinds[index] == 3:
+        from b12x.preparation.types import plan_from_handle
+        from hyperflare_recipes.components.block_fp8 import _project
+
+        output.copy_(_project(value, weights[index], scales[index], plan_from_handle(plans[index])))
+    else:
+        packed_out_workspace(
+            value,
+            weights[index],
+            scales[index],
+            gains[index],
+            activation_scales[index],
+            output,
+            workspace,
+            ("none", "multiplier", "reciprocal")[scale_kinds[index]],
+            None,
+            plans[index],
+            "any",
+        )
+
+
+def _run_shared_expert_up(
     source,
     weights,
     scales,
@@ -59,118 +169,15 @@ def _run_shared_expert(
     outputs,
     workspace,
     plans,
-    activation,
-    limit,
-    round_silu,
     auxiliary,
     encoded,
     encoding_offsets,
     quantizers,
     external_encoded=(),
-    streamk_offset: int = 0,
-    streamk_nbytes: int = 0,
 ):
-    from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
-
-    def project(value, index, output):
-        bases = encoded[encoding_offsets[index] : encoding_offsets[index + 1]]
-        if index == 0 and external_encoded and not quantizers[0]:
-            from b12x import gemm
-            from b12x.preparation.types import plan_from_handle
-
-            if len(external_encoded) < 3:
-                raise ValueError(
-                    "shared-expert external_encoded must provide (values, scale_rows, scale_mma) "
-                    f"tensors, got {len(external_encoded)}"
-                )
-            a_values = external_encoded[0]
-            if not a_values.is_contiguous() and not getattr(gemm, "MXFP8_MM_BASES_SUPPORTS_STRIDED_A", False):
-                if not bases:
-                    raise ValueError(
-                        "strided external MXFP8 activation requires a contiguous staging buffer in encoded"
-                    )
-                bases[0].view(torch.uint8).copy_(a_values.view(torch.uint8))
-                a_values = bases[0]
-            gemm.mxfp8_mm_bases(
-                a_values,
-                external_encoded[2],
-                weights[index],
-                scales[index],
-                output,
-                workspace,
-                plan=plan_from_handle(plans[index]),
-            )
-            return
-        if quantizers[index]:
-            from b12x import gemm
-            from b12x.preparation.types import plan_from_handle
-            from b12x.quantization import mxfp8
-
-            mxfp8.quantize_dense_rows(value, *bases, plan=plan_from_handle(quantizers[index]))
-            gemm.mxfp8_mm_bases(
-                bases[0],
-                bases[2],
-                weights[index],
-                scales[index],
-                output,
-                workspace,
-                plan=plan_from_handle(plans[index]),
-            )
-            return
-        if scales[index] is None:
-            from b12x.preparation.types import plan_from_handle
-            from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
-            from hyperflare_recipes.components.sm103_projection import DENSE_COMPONENT, _dense_out_workspace
-
-            if (
-                plan_from_handle(plans[index]).component_id == DENSE_COMPONENT
-                and workspace.numel() >= DEFAULT_WORKSPACE_SIZE
-            ):
-                _dense_out_workspace(value, weights[index], output, workspace, plans[index])
-            else:
-                bf16_out(value, weights[index], output, plans[index])
-        elif scale_kinds[index] == 3 and bases:
-            from hyperflare_recipes.components.block_fp8 import _project_out, _quantize_out
-
-            _quantize_out(value, bases[0], bases[1])
-            activation_scales_local = bases[1]
-            weight_scales = scales[index]
-            if len(bases) == 4:
-                bases[2].copy_(activation_scales_local.T)
-                bases[3].copy_(weight_scales.T)
-                activation_scales_local = bases[2]
-                weight_scales = bases[3]
-            _project_out(
-                bases[0], activation_scales_local, weights[index], weight_scales, output, workspace, plans[index]
-            )
-        elif scale_kinds[index] == 3:
-            from b12x.preparation.types import plan_from_handle
-            from hyperflare_recipes.components.block_fp8 import _project
-
-            output.copy_(_project(value, weights[index], scales[index], plan_from_handle(plans[index])))
-        else:
-            packed_out_workspace(
-                value,
-                weights[index],
-                scales[index],
-                gains[index],
-                activation_scales[index],
-                output,
-                workspace,
-                ("none", "multiplier", "reciprocal")[scale_kinds[index]],
-                None,
-                plans[index],
-                "any",
-            )
-
-    gate_up, intermediate, projected = outputs[:3]
-    fused_up_quant = is_fused_swiglu_up_quant_plan(plans[0])
-    fused_down = (not fused_up_quant) and is_fused_swiglu_down_plan(plans[1])
-    if not fused_up_quant and not fused_down and plans[-1] == 0:
-        raise ValueError("missing shared-expert activation plan")
+    gate_up = outputs[0]
     with torch.cuda.stream(auxiliary):
-        if fused_up_quant:
-            from b12x import gemm
+        if is_fused_swiglu_up_quant_plan(plans[0]):
             from b12x.preparation.types import plan_from_handle
             from b12x.quantization import mxfp8
 
@@ -194,6 +201,55 @@ def _run_shared_expert(
                 plans[0],
                 stream=auxiliary,
             )
+        else:
+            _project_shared_expert(
+                source,
+                0,
+                gate_up,
+                weights=weights,
+                scales=scales,
+                gains=gains,
+                activation_scales=activation_scales,
+                scale_kinds=scale_kinds,
+                workspace=workspace,
+                plans=plans,
+                encoded=encoded,
+                encoding_offsets=encoding_offsets,
+                quantizers=quantizers,
+                external_encoded=external_encoded,
+            )
+
+
+def _run_shared_expert_down(
+    source,
+    weights,
+    scales,
+    gains,
+    activation_scales,
+    scale_kinds,
+    outputs,
+    workspace,
+    plans,
+    activation,
+    limit,
+    round_silu,
+    auxiliary,
+    encoded,
+    encoding_offsets,
+    quantizers,
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
+    steering_direction=None,
+    steering_scale=None,
+    steering_alpha=None,
+):
+    gate_up, intermediate, projected = outputs[:3]
+    with torch.cuda.stream(auxiliary):
+        if is_fused_swiglu_up_quant_plan(plans[0]):
+            from b12x import gemm
+            from b12x.preparation.types import plan_from_handle
+
+            down_bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
             gemm.mxfp8_mm_bases(
                 down_bases[0],
                 down_bases[2],
@@ -203,31 +259,137 @@ def _run_shared_expert(
                 workspace,
                 plan=plan_from_handle(plans[1]),
             )
+        elif is_fused_swiglu_down_plan(plans[1]):
+            bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
+            sk_ws = _carve_streamk_workspace(workspace, streamk_offset, streamk_nbytes)
+            run_fused_swiglu_down(
+                gate_up,
+                bases[0],
+                bases[1],
+                bases[2],
+                weights[1],
+                scales[1],
+                projected,
+                plans[1],
+                stream=auxiliary,
+                streamk_workspace=sk_ws,
+            )
+        elif plans[-1] == 0:
+            raise ValueError("missing shared-expert activation plan")
         else:
-            project(source, 0, gate_up)
-            if fused_down:
-                bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
-                sk_ws = _carve_streamk_workspace(workspace, streamk_offset, streamk_nbytes)
-                run_fused_swiglu_down(
-                    gate_up,
-                    bases[0],
-                    bases[1],
-                    bases[2],
-                    weights[1],
-                    scales[1],
-                    projected,
-                    plans[1],
-                    stream=auxiliary,
-                    streamk_workspace=sk_ws,
-                )
+            if activation == "relu2":
+                torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])
             else:
-                if activation == "relu2":
-                    torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])
-                else:
-                    torch.ops.b12x.hyperconnection_swiglu(gate_up, intermediate, limit, round_silu, plans[-1])
-                project(intermediate, 1, projected)
+                torch.ops.b12x.hyperconnection_swiglu(gate_up, intermediate, limit, round_silu, plans[-1])
+            _project_shared_expert(
+                intermediate,
+                1,
+                projected,
+                weights=weights,
+                scales=scales,
+                gains=gains,
+                activation_scales=activation_scales,
+                scale_kinds=scale_kinds,
+                workspace=workspace,
+                plans=plans,
+                encoded=encoded,
+                encoding_offsets=encoding_offsets,
+                quantizers=quantizers,
+            )
+        if steering_direction is not None and steering_scale is not None:
+            from hyperflare_recipes.recipes.deepseek41.steering import _steer_rows_inplace_tensor
+
+            _steer_rows_inplace_tensor(projected, steering_direction, None, steering_scale, steering_alpha)
         if len(weights) == 3:
-            project(source, 2, outputs[3])
+            _project_shared_expert(
+                source,
+                2,
+                outputs[3],
+                weights=weights,
+                scales=scales,
+                gains=gains,
+                activation_scales=activation_scales,
+                scale_kinds=scale_kinds,
+                workspace=workspace,
+                plans=plans,
+                encoded=encoded,
+                encoding_offsets=encoding_offsets,
+                quantizers=quantizers,
+            )
+
+
+def _run_shared_expert(
+    source,
+    weights,
+    scales,
+    gains,
+    activation_scales,
+    scale_kinds,
+    outputs,
+    workspace,
+    plans,
+    activation,
+    limit,
+    round_silu,
+    auxiliary,
+    encoded,
+    encoding_offsets,
+    quantizers,
+    external_encoded=(),
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
+    steering_direction=None,
+    steering_scale=None,
+    steering_alpha=None,
+):
+    _run_shared_expert_up(
+        source,
+        weights,
+        scales,
+        gains,
+        activation_scales,
+        scale_kinds,
+        outputs,
+        workspace,
+        plans,
+        auxiliary,
+        encoded,
+        encoding_offsets,
+        quantizers,
+        external_encoded=external_encoded,
+    )
+    _run_shared_expert_down(
+        source,
+        weights,
+        scales,
+        gains,
+        activation_scales,
+        scale_kinds,
+        outputs,
+        workspace,
+        plans,
+        activation,
+        limit,
+        round_silu,
+        auxiliary,
+        encoded,
+        encoding_offsets,
+        quantizers,
+        streamk_offset=streamk_offset,
+        streamk_nbytes=streamk_nbytes,
+        steering_direction=steering_direction,
+        steering_scale=steering_scale,
+        steering_alpha=steering_alpha,
+    )
+
+
+def _resolve_shared_stream(device: torch.device, auxiliary_stream: int):
+    main = torch.cuda.current_stream(device)
+    if not auxiliary_stream:
+        return main
+    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=device)
+    auxiliary.wait_stream(main)
+    return auxiliary
 
 
 @torch.library.custom_op("flare::start_shared_expert", mutates_args=("outputs", "workspace", "encoded"))
@@ -254,9 +416,7 @@ def _start_shared_expert(
     streamk_nbytes: int = 0,
 ) -> None:
     del dependencies
-    main = torch.cuda.current_stream(source.device)
-    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
-    auxiliary.wait_stream(main)
+    auxiliary = _resolve_shared_stream(source.device, auxiliary_stream)
     if not launch_order:
         _run_shared_expert(
             source,
@@ -406,9 +566,7 @@ def _start_shared_expert_preencoded(
     streamk_nbytes: int = 0,
 ) -> None:
     del dependencies
-    main = torch.cuda.current_stream(source.device)
-    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
-    auxiliary.wait_stream(main)
+    auxiliary = _resolve_shared_stream(source.device, auxiliary_stream)
     if not launch_order:
         _run_shared_expert(
             source,
@@ -538,6 +696,391 @@ def _fake_join_shared_expert_preencoded(
     pass
 
 
+@torch.library.custom_op("flare::start_shared_expert_steered", mutates_args=("outputs", "workspace", "encoded"))
+def _start_shared_expert_steered(
+    source: torch.Tensor,
+    weights: list[torch.Tensor],
+    scales: list[torch.Tensor | None],
+    gains: list[torch.Tensor | None],
+    activation_scales: list[torch.Tensor | None],
+    scale_kinds: list[int],
+    outputs: list[torch.Tensor],
+    workspace: torch.Tensor,
+    plans: list[int],
+    activation: str,
+    limit: float,
+    round_silu: bool,
+    auxiliary_stream: int,
+    launch_order: int,
+    encoded: list[torch.Tensor],
+    encoding_offsets: list[int],
+    quantizers: list[int],
+    dependencies: list[torch.Tensor],
+    steering_direction: torch.Tensor,
+    steering_scale: torch.Tensor,
+    steering_alpha: torch.Tensor,
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
+) -> None:
+    del dependencies
+    auxiliary = _resolve_shared_stream(source.device, auxiliary_stream)
+    if not launch_order:
+        _run_shared_expert(
+            source,
+            weights,
+            scales,
+            gains,
+            activation_scales,
+            scale_kinds,
+            outputs,
+            workspace,
+            plans,
+            activation,
+            limit,
+            round_silu,
+            auxiliary,
+            encoded,
+            encoding_offsets,
+            quantizers,
+            streamk_offset=streamk_offset,
+            streamk_nbytes=streamk_nbytes,
+            steering_direction=steering_direction,
+            steering_scale=steering_scale,
+            steering_alpha=steering_alpha,
+        )
+
+
+@_start_shared_expert_steered.register_fake
+def _fake_start_shared_expert_steered(
+    source,
+    weights,
+    scales,
+    gains,
+    activation_scales,
+    scale_kinds,
+    outputs,
+    workspace,
+    plans,
+    activation,
+    limit,
+    round_silu,
+    auxiliary_stream,
+    launch_order,
+    encoded,
+    encoding_offsets,
+    quantizers,
+    dependencies,
+    steering_direction,
+    steering_scale,
+    steering_alpha,
+    streamk_offset=0,
+    streamk_nbytes=0,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::start_shared_expert_preencoded_steered",
+    mutates_args=("outputs", "workspace", "encoded"),
+)
+def _start_shared_expert_preencoded_steered(
+    source: torch.Tensor,
+    external_encoded: list[torch.Tensor],
+    weights: list[torch.Tensor],
+    scales: list[torch.Tensor | None],
+    gains: list[torch.Tensor | None],
+    activation_scales: list[torch.Tensor | None],
+    scale_kinds: list[int],
+    outputs: list[torch.Tensor],
+    workspace: torch.Tensor,
+    plans: list[int],
+    activation: str,
+    limit: float,
+    round_silu: bool,
+    auxiliary_stream: int,
+    launch_order: int,
+    encoded: list[torch.Tensor],
+    encoding_offsets: list[int],
+    quantizers: list[int],
+    dependencies: list[torch.Tensor],
+    steering_direction: torch.Tensor,
+    steering_scale: torch.Tensor,
+    steering_alpha: torch.Tensor,
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
+) -> None:
+    del dependencies
+    auxiliary = _resolve_shared_stream(source.device, auxiliary_stream)
+    if not launch_order:
+        _run_shared_expert(
+            source,
+            weights,
+            scales,
+            gains,
+            activation_scales,
+            scale_kinds,
+            outputs,
+            workspace,
+            plans,
+            activation,
+            limit,
+            round_silu,
+            auxiliary,
+            encoded,
+            encoding_offsets,
+            quantizers,
+            external_encoded=external_encoded,
+            streamk_offset=streamk_offset,
+            streamk_nbytes=streamk_nbytes,
+            steering_direction=steering_direction,
+            steering_scale=steering_scale,
+            steering_alpha=steering_alpha,
+        )
+
+
+@_start_shared_expert_preencoded_steered.register_fake
+def _fake_start_shared_expert_preencoded_steered(
+    source,
+    external_encoded,
+    weights,
+    scales,
+    gains,
+    activation_scales,
+    scale_kinds,
+    outputs,
+    workspace,
+    plans,
+    activation,
+    limit,
+    round_silu,
+    auxiliary_stream,
+    launch_order,
+    encoded,
+    encoding_offsets,
+    quantizers,
+    dependencies,
+    steering_direction,
+    steering_scale,
+    steering_alpha,
+    streamk_offset=0,
+    streamk_nbytes=0,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::start_shared_expert_up", mutates_args=("outputs", "workspace", "encoded")
+)
+def _start_shared_expert_up(
+    source: torch.Tensor,
+    weights: list[torch.Tensor],
+    scales: list[torch.Tensor | None],
+    gains: list[torch.Tensor | None],
+    activation_scales: list[torch.Tensor | None],
+    scale_kinds: list[int],
+    outputs: list[torch.Tensor],
+    workspace: torch.Tensor,
+    plans: list[int],
+    auxiliary_stream: int,
+    encoded: list[torch.Tensor],
+    encoding_offsets: list[int],
+    quantizers: list[int],
+    dependencies: list[torch.Tensor],
+) -> None:
+    del dependencies
+    auxiliary = _resolve_shared_stream(source.device, auxiliary_stream)
+    _run_shared_expert_up(
+        source,
+        weights,
+        scales,
+        gains,
+        activation_scales,
+        scale_kinds,
+        outputs,
+        workspace,
+        plans,
+        auxiliary,
+        encoded,
+        encoding_offsets,
+        quantizers,
+    )
+
+
+@_start_shared_expert_up.register_fake
+def _fake_start_shared_expert_up(
+    source,
+    weights,
+    scales,
+    gains,
+    activation_scales,
+    scale_kinds,
+    outputs,
+    workspace,
+    plans,
+    auxiliary_stream,
+    encoded,
+    encoding_offsets,
+    quantizers,
+    dependencies,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::start_shared_expert_up_preencoded", mutates_args=("outputs", "workspace", "encoded")
+)
+def _start_shared_expert_up_preencoded(
+    source: torch.Tensor,
+    external_encoded: list[torch.Tensor],
+    weights: list[torch.Tensor],
+    scales: list[torch.Tensor | None],
+    gains: list[torch.Tensor | None],
+    activation_scales: list[torch.Tensor | None],
+    scale_kinds: list[int],
+    outputs: list[torch.Tensor],
+    workspace: torch.Tensor,
+    plans: list[int],
+    auxiliary_stream: int,
+    encoded: list[torch.Tensor],
+    encoding_offsets: list[int],
+    quantizers: list[int],
+    dependencies: list[torch.Tensor],
+) -> None:
+    del dependencies
+    auxiliary = _resolve_shared_stream(source.device, auxiliary_stream)
+    _run_shared_expert_up(
+        source,
+        weights,
+        scales,
+        gains,
+        activation_scales,
+        scale_kinds,
+        outputs,
+        workspace,
+        plans,
+        auxiliary,
+        encoded,
+        encoding_offsets,
+        quantizers,
+        external_encoded=external_encoded,
+    )
+
+
+@_start_shared_expert_up_preencoded.register_fake
+def _fake_start_shared_expert_up_preencoded(
+    source,
+    external_encoded,
+    weights,
+    scales,
+    gains,
+    activation_scales,
+    scale_kinds,
+    outputs,
+    workspace,
+    plans,
+    auxiliary_stream,
+    encoded,
+    encoding_offsets,
+    quantizers,
+    dependencies,
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::start_shared_expert_down", mutates_args=("outputs", "workspace", "encoded")
+)
+def _start_shared_expert_down(
+    source: torch.Tensor,
+    anchor: torch.Tensor,
+    weights: list[torch.Tensor],
+    scales: list[torch.Tensor | None],
+    gains: list[torch.Tensor | None],
+    activation_scales: list[torch.Tensor | None],
+    scale_kinds: list[int],
+    outputs: list[torch.Tensor],
+    workspace: torch.Tensor,
+    plans: list[int],
+    activation: str,
+    limit: float,
+    round_silu: bool,
+    up_stream: int,
+    down_stream: int,
+    encoded: list[torch.Tensor],
+    encoding_offsets: list[int],
+    quantizers: list[int],
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
+    steering_direction: torch.Tensor | None = None,
+    steering_scale: torch.Tensor | None = None,
+    steering_alpha: torch.Tensor | None = None,
+) -> None:
+    del anchor
+    main = torch.cuda.current_stream(source.device)
+    down = (
+        torch.cuda.ExternalStream(down_stream, device=source.device)
+        if down_stream
+        else main
+    )
+    if up_stream and up_stream != down_stream:
+        up = torch.cuda.ExternalStream(up_stream, device=source.device)
+        down.wait_stream(up)
+    if down_stream:
+        down.wait_stream(main)
+    _run_shared_expert_down(
+        source,
+        weights,
+        scales,
+        gains,
+        activation_scales,
+        scale_kinds,
+        outputs,
+        workspace,
+        plans,
+        activation,
+        limit,
+        round_silu,
+        down,
+        encoded,
+        encoding_offsets,
+        quantizers,
+        streamk_offset=streamk_offset,
+        streamk_nbytes=streamk_nbytes,
+        steering_direction=steering_direction,
+        steering_scale=steering_scale,
+        steering_alpha=steering_alpha,
+    )
+
+
+@_start_shared_expert_down.register_fake
+def _fake_start_shared_expert_down(
+    source,
+    anchor,
+    weights,
+    scales,
+    gains,
+    activation_scales,
+    scale_kinds,
+    outputs,
+    workspace,
+    plans,
+    activation,
+    limit,
+    round_silu,
+    up_stream,
+    down_stream,
+    encoded,
+    encoding_offsets,
+    quantizers,
+    streamk_offset=0,
+    streamk_nbytes=0,
+    steering_direction=None,
+    steering_scale=None,
+    steering_alpha=None,
+):
+    pass
+
+
 @torch.library.custom_op(
     "flare::release_shared_expert_preinit",
     mutates_args=("routed", "scratch_outputs", "workspace", "encoded"),
@@ -589,6 +1132,7 @@ class ConcurrentSharedExpert:
         gate_projection=None,
         defer_launch=False,
         stream=None,
+        down_stream=None,
         accept_external_encoded: bool = False,
         stage_strided_external_a: bool = False,
     ):
@@ -656,6 +1200,8 @@ class ConcurrentSharedExpert:
         self.plans = [projection.plan.handle for projection in self.projections] + [activation_handle]
         self.stream = workspace.auxiliary_stream if stream is None else stream
         self.stream_handle = self.stream.cuda_stream
+        self.down_stream = self.stream if down_stream is None else down_stream
+        self.down_stream_handle = self.down_stream.cuda_stream
         self.quantizers = [0] * len(self.projections)
         self.fused_down_layout = None
         self.streamk_offset = 0
@@ -791,7 +1337,17 @@ class ConcurrentSharedExpert:
             if refreshed:
                 self.bound_encoded = refreshed
 
-    def start(self, source, *, encoded_bases=None, anchors=(), dependencies=(), out_projected=None):
+    def start(
+        self,
+        source,
+        *,
+        encoded_bases=None,
+        steering=None,
+        half_scale=None,
+        anchors=(),
+        dependencies=(),
+        out_projected=None,
+    ):
         seen: set[int] = set()
         dep_list = [
             tensor for tensor in (*dependencies, *anchors)
@@ -807,6 +1363,9 @@ class ConcurrentSharedExpert:
                     )
             else:
                 ext_enc = []
+            use_steering = steering is not None and half_scale is not None
+            if use_steering and self.defer_launch:
+                raise ValueError("ConcurrentSharedExpert steering is not supported when defer_launch=True")
             outputs = [
                 out_projected
                 if (idx == 2 and out_projected is not None)
@@ -821,10 +1380,65 @@ class ConcurrentSharedExpert:
                 encoded[offset : offset + 3] = list(
                     allocate_mxfp8_activation_bases(layout, int(source.shape[0]), source.device)
                 )
-            pending = PendingSharedExpert(source, outputs, workspace, encoded, ext_enc)
+            pin_ext = [*ext_enc, half_scale, steering.alpha_tensor] if use_steering else ext_enc
+            pending = PendingSharedExpert(source, outputs, workspace, encoded, pin_ext)
             sk_offset = int(getattr(self, "streamk_offset", 0))
             sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
-            if ext_enc:
+            if use_steering:
+                if ext_enc:
+                    _start_shared_expert_preencoded_steered(
+                        source,
+                        ext_enc,
+                        self.weights,
+                        self.scales,
+                        self.gains,
+                        self.activation_scales,
+                        self.scale_kinds,
+                        outputs,
+                        workspace,
+                        self.plans,
+                        self.activation,
+                        self.limit,
+                        self.round_silu,
+                        self.stream_handle,
+                        self.launch_order,
+                        encoded,
+                        self.encoding_offsets,
+                        self.quantizers,
+                        dep_list,
+                        steering.direction,
+                        half_scale,
+                        steering.alpha_tensor,
+                        sk_offset,
+                        sk_nbytes,
+                    )
+                else:
+                    _start_shared_expert_steered(
+                        source,
+                        self.weights,
+                        self.scales,
+                        self.gains,
+                        self.activation_scales,
+                        self.scale_kinds,
+                        outputs,
+                        workspace,
+                        self.plans,
+                        self.activation,
+                        self.limit,
+                        self.round_silu,
+                        self.stream_handle,
+                        self.launch_order,
+                        encoded,
+                        self.encoding_offsets,
+                        self.quantizers,
+                        dep_list,
+                        steering.direction,
+                        half_scale,
+                        steering.alpha_tensor,
+                        sk_offset,
+                        sk_nbytes,
+                    )
+            elif ext_enc:
                 _start_shared_expert_preencoded(
                     source,
                     ext_enc,
@@ -985,6 +1599,140 @@ class ConcurrentSharedExpert:
             sk_nbytes,
         )
         return self.mlp.down_projection.output
+
+    def start_up(
+        self,
+        source,
+        *,
+        encoded_bases=None,
+        steering=None,
+        half_scale=None,
+        anchors=(),
+        dependencies=(),
+        out_projected=None,
+    ) -> PendingSharedExpert:
+        """Launch only the shared-expert up/SwiGLU stage on ``self.stream`` (functional mode)."""
+        if self.outputs is not None:
+            raise ValueError("start_up requires functional ConcurrentSharedExpert")
+        if getattr(self, "defer_launch", False):
+            raise ValueError("start_up cannot be used with defer_launch=True")
+        seen: set[int] = set()
+        dep_list = [
+            tensor for tensor in (*dependencies, *anchors)
+            if id(tensor) not in seen and not seen.add(id(tensor))
+        ]
+        if encoded_bases is not None:
+            ext_enc = list(encoded_bases)
+            if len(ext_enc) < 3:
+                raise ValueError(
+                    "shared-expert encoded_bases must provide (values, scale_rows, scale_mma) "
+                    f"tensors, got {len(ext_enc)}"
+                )
+        else:
+            ext_enc = []
+        use_steering = steering is not None and half_scale is not None
+        outputs = [
+            out_projected
+            if (idx == 2 and out_projected is not None)
+            else torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+            for idx, (shape, stride, dtype) in enumerate(self.output_layouts)
+        ]
+        workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
+        encoded = [torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in self.encoded_layouts]
+        fused_down_layout = getattr(self, "fused_down_layout", None)
+        if fused_down_layout is not None:
+            offset, layout = fused_down_layout
+            encoded[offset : offset + 3] = list(
+                allocate_mxfp8_activation_bases(layout, int(source.shape[0]), source.device)
+            )
+        pin_ext = [*ext_enc, half_scale, steering.alpha_tensor] if use_steering else ext_enc
+        pending = PendingSharedExpert(source, outputs, workspace, encoded, pin_ext)
+        if ext_enc:
+            _start_shared_expert_up_preencoded(
+                source,
+                ext_enc,
+                self.weights,
+                self.scales,
+                self.gains,
+                self.activation_scales,
+                self.scale_kinds,
+                outputs,
+                workspace,
+                self.plans,
+                self.stream_handle,
+                encoded,
+                self.encoding_offsets,
+                self.quantizers,
+                dep_list,
+            )
+        else:
+            _start_shared_expert_up(
+                source,
+                self.weights,
+                self.scales,
+                self.gains,
+                self.activation_scales,
+                self.scale_kinds,
+                outputs,
+                workspace,
+                self.plans,
+                self.stream_handle,
+                encoded,
+                self.encoding_offsets,
+                self.quantizers,
+                dep_list,
+            )
+        order_barrier(source, [outputs[2]])
+        for anchor in anchors:
+            order_barrier(anchor, [outputs[2]])
+        return pending
+
+    def start_down(
+        self,
+        pending: PendingSharedExpert,
+        *,
+        anchor: torch.Tensor | None = None,
+        steering=None,
+        half_scale=None,
+        use_up_stream: bool = False,
+    ) -> torch.Tensor:
+        """Launch the shared-expert down projection on ``self.down_stream`` (or ``self.stream`` when ``use_up_stream``)."""
+        if self.outputs is not None:
+            raise ValueError("start_down requires functional ConcurrentSharedExpert")
+        use_steering = steering is not None and half_scale is not None
+        sk_offset = int(getattr(self, "streamk_offset", 0))
+        sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
+        down_handle = (
+            self.stream_handle
+            if use_up_stream
+            else int(getattr(self, "down_stream_handle", self.stream_handle))
+        )
+        _start_shared_expert_down(
+            pending.source,
+            pending.outputs[2] if anchor is None else anchor,
+            self.weights,
+            self.scales,
+            self.gains,
+            self.activation_scales,
+            self.scale_kinds,
+            pending.outputs,
+            pending.workspace,
+            self.plans,
+            self.activation,
+            self.limit,
+            self.round_silu,
+            self.stream_handle,
+            down_handle,
+            pending.encoded,
+            self.encoding_offsets,
+            self.quantizers,
+            sk_offset,
+            sk_nbytes,
+            steering.direction if use_steering else None,
+            half_scale if use_steering else None,
+            steering.alpha_tensor if use_steering else None,
+        )
+        return pending.outputs[2]
 
     def release_preinit(self, pending: PendingSharedExpert, routed: torch.Tensor) -> torch.Tensor:
         """Pin shared-expert scratch lifetimes after MoE pre-initialized scatter completes."""

@@ -679,12 +679,28 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         }
         if not draft and layer in text["kv_source_layer_ids"]:
             ratio = text["compress_ratios"][layer]
-            result["compressor"] = {
-                "values": self.load_tensor(attn + ".compressor.wkv.weight"),
-                "norm": self.load_tensor(attn + ".compressor.norm.weight", dtype=torch.float32),
-            }
-            if ratio == 2:
-                result["compressor"]["gates"] = self.load_tensor(attn + ".compressor.wgate.weight")
+            fuse_vg = bool(
+                ratio == 2
+                and self.policy is not None
+                and self.policy.prefill.strided_compressor_gemm
+            )
+            if fuse_vg:
+                wkv = self.load_tensor(attn + ".compressor.wkv.weight", temporary=True)
+                wgate = self.load_tensor(attn + ".compressor.wgate.weight", temporary=True)
+                vg = persistent_copy(torch.cat((wkv, wgate), dim=0).contiguous())
+                result["compressor"] = {
+                    "vg": vg,
+                    "values": vg[: wkv.shape[0]],
+                    "gates": vg[wkv.shape[0] :],
+                    "norm": self.load_tensor(attn + ".compressor.norm.weight", dtype=torch.float32),
+                }
+            else:
+                result["compressor"] = {
+                    "values": self.load_tensor(attn + ".compressor.wkv.weight"),
+                    "norm": self.load_tensor(attn + ".compressor.norm.weight", dtype=torch.float32),
+                }
+                if ratio == 2:
+                    result["compressor"]["gates"] = self.load_tensor(attn + ".compressor.wgate.weight")
             result["index_k"] = self.load_tensor(attn + ".indexer.wk.weight")
             result["index_norm"] = self.load_tensor(attn + ".indexer.k_norm.weight")
         if not draft and layer in text["index_source_layer_ids"]:
@@ -719,10 +735,15 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     logical_loader=lambda: self.load_logical_experts(expert_prefixes, interval),
                 )
         else:
+            # Single-slab (non-canonical) shared extents pack uncompressed 4-tensor slabs
+            # and therefore bypass CSF scale compression; canonical LCM resident sharing
+            # (lcm_shards > 1) packs 2-tensor FP4 atoms and keeps per-TP CSF scales.
+            is_canonical_lcm = self.lcm_shards is not None and self.lcm_shards > 1
+            bypass_scale_compression = not draft and self.share_expert_slabs and not is_canonical_lcm
             experts = self.load_experts(
                 [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
                 interval,
-                scale_compression=None if (not draft and self.share_expert_slabs) else ...,
+                scale_compression=None if bypass_scale_compression else ...,
                 layer=layer,
                 draft=draft,
             )

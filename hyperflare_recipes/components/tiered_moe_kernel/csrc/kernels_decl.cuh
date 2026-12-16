@@ -52,7 +52,8 @@ void tiered_moe_init(
     c10::optional<torch::Tensor> stg_w2 = c10::nullopt,
     int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
     int64_t b_w1 = 0, int64_t b_w2 = 0, int hidden_size = 0, int i_atom = 0, int n64_repack = 0,
-    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt,
+    int canonical_presplit = 0
 );
 
 void tiered_moe_init_varrate(
@@ -165,7 +166,7 @@ void tiered_moe_wait_and_gather(
     c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
     c10::optional<torch::Tensor> wait_n_cmds = c10::nullopt,
     int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
-    int hidden_size = 0, int i_atom = 0, int n64_repack = 0
+    int hidden_size = 0, int i_atom = 0, int n64_repack = 0, int canonical_presplit = 0
 );
 
 void tiered_moe_wait_only(
@@ -543,7 +544,8 @@ void tiered_moe_unpack_w4a8_from_atoms(
     int64_t atom_bytes,
     int hidden_size,
     int i_atom,
-    int n64_repack
+    int n64_repack,
+    int canonical_presplit = 0
 );
 
 void tiered_moe_repack_w4a8_resident(
@@ -554,7 +556,8 @@ void tiered_moe_repack_w4a8_resident(
     int hidden_size,
     int intermediate_size,
     int n64_repack,
-    c10::optional<torch::Tensor> repack_needed = c10::nullopt
+    c10::optional<torch::Tensor> repack_needed = c10::nullopt,
+    int canonical_presplit = 0
 );
 
 void tiered_moe_finish_w4a8_repack(

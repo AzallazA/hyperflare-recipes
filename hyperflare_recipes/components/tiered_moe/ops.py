@@ -285,6 +285,7 @@ def _op_tile_prepare(
     hidden_size: int = 0,
     i_atom: int = 0,
     n64_repack: int = 0,
+    canonical_presplit: int = 0,
 ) -> None:
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     wait_n_cmds = _wait_n_cmds_read(active_reads)
@@ -315,7 +316,7 @@ def _op_tile_prepare(
         layer_scales[0], layer_scales[1], layer_scales[2], layer_scales[3],
         layer, num_experts, slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
         v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, v_unpk, wait_n_cmds,
-        atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack,
+        atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack, canonical_presplit,
     )
 
 
@@ -326,6 +327,7 @@ def _fake_tile_prepare(
     layer, num_experts, s_active, tile_start, tile_end,
     slab_bytes, b_w1, b_w2, b_w1s, b_w2s, cache_dir,
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0, hidden_size=0, i_atom=0, n64_repack=0,
+    canonical_presplit=0,
 ) -> None:
     pass
 
@@ -729,6 +731,7 @@ def _op_wait_and_gather(
     hidden_size: int = 0,
     i_atom: int = 0,
     n64_repack: int = 0,
+    canonical_presplit: int = 0,
 ) -> None:
     del local_ids_dep, pred_order_dep
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _r_fmt, v_unpk, _comp_expected = _canonical_state_reads(state_reads)
@@ -743,7 +746,7 @@ def _op_wait_and_gather(
         layer_scales[0], layer_scales[1], layer_scales[2], layer_scales[3],
         layer, num_experts, slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
         v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, v_unpk, _wait_n_cmds_read(active_reads),
-        atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack,
+        atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack, canonical_presplit,
     )
 
 
@@ -752,6 +755,7 @@ def _fake_wait_and_gather(
     dir_meta, state_reads, device_pool, active_count, active_reads, staging, layer_scales, local_ids_dep, pred_order_dep,
     layer, num_experts, slab_bytes, b_w1, b_w2, b_w1s, b_w2s, cache_dir,
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0, hidden_size=0, i_atom=0, n64_repack=0,
+    canonical_presplit=0,
 ) -> None:
     pass
 

@@ -900,7 +900,8 @@ class PreparedMXFP4Indexer:
     ):
         if request_ids is not None and query_start_loc is not None:
             raise ValueError("specify at most one of request_ids or query_start_loc")
-        active_cache = cache if cache is not None else (self.cache if self.select_cache is None else self.select_cache)
+        select_cache = getattr(self, "select_cache", None)
+        active_cache = cache if cache is not None else (getattr(self, "cache", None) if select_cache is None else select_cache)
         if self.arguments is None:
             has_call_mapping = request_ids is not None or query_start_loc is not None
             has_prepared_mapping = getattr(self, "has_request_mapping", getattr(self, "has_request_ids", False))

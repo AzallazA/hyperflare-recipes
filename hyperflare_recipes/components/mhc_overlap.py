@@ -14,6 +14,7 @@ import torch
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.mhc import MHCWeights
+from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
@@ -188,6 +189,18 @@ def _allreduce_cluster_size_for_tokens(tokens: int) -> int:
     if selector is not None:
         return int(selector(tokens))
     return _cluster_size_for_tokens(tokens)
+
+
+def supports_readonly_fn_fused_m18() -> bool:
+    """Return True when the active b12x build exposes single-kernel ``ReadOnlyFnFusedM18``."""
+    try:
+        from b12x.norm import mhc as _split_lagged
+    except ImportError:
+        return False
+    return bool(
+        getattr(_split_lagged, "MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18", False)
+        or callable(getattr(_split_lagged, "readonly_fn_fused_m18_grid_ctas", None))
+    )
 
 
 def _fn_sinkhorn_bucket(tokens: int) -> int | None:
@@ -399,7 +412,7 @@ def _fake_mhc_cluster_post_y_norm_mxfp8_dense(
 
 @torch.library.custom_op(
     "flare::start_mhc_fn_sinkhorn",
-    mutates_args=("partials", "pre_out", "post_out", "comb_out"),
+    mutates_args=("partials", "pre_out", "post_out", "comb_out", "arrive_counter"),
 )
 def _start_mhc_fn_sinkhorn(
     residual_out: torch.Tensor,
@@ -416,6 +429,7 @@ def _start_mhc_fn_sinkhorn(
     hc_eps: float,
     sinkhorn_iters: int,
     stream: int,
+    arrive_counter: torch.Tensor | None = None,
 ) -> None:
     main = torch.cuda.current_stream(residual_out.device)
     auxiliary = torch.cuda.ExternalStream(stream, device=residual_out.device)
@@ -428,6 +442,14 @@ def _start_mhc_fn_sinkhorn(
         sinkhorn_iters,
         int(residual_out.shape[0]),
     )
+    run_kw: dict[str, object] = {"stream": auxiliary}
+    if arrive_counter is not None:
+        try:
+            params = inspect.signature(runner).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "arrive_counter" in params:
+            run_kw["arrive_counter"] = arrive_counter
     with torch.cuda.stream(auxiliary):
         runner(
             residual_out,
@@ -438,7 +460,7 @@ def _start_mhc_fn_sinkhorn(
             pre_out,
             post_out,
             comb_out,
-            stream=auxiliary,
+            **run_kw,
         )
 
 
@@ -458,6 +480,7 @@ def _fake_start_mhc_fn_sinkhorn(
     hc_eps,
     sinkhorn_iters,
     stream,
+    arrive_counter=None,
 ):
     pass
 
@@ -648,6 +671,16 @@ class SplitLaggedMHC:
         self.mxfp8_min_amax = 0.0
         self.dense_encoded_layout = None
         self.compile_post_y = bool(compile_post_y)
+        from b12x.norm import mhc as _split_lagged_mod
+
+        fused_m18_max = int(getattr(_split_lagged_mod, "SPLIT_LAGGED_FUSED_MAX_TOKENS", 8))
+        self._fused_m18_max_tokens = fused_m18_max
+        if self.tokens <= fused_m18_max and supports_readonly_fn_fused_m18():
+            counter = persistent_copy(torch.zeros((1,), dtype=torch.int32, device=self.device))
+            record_numeric_tensor(counter)
+            self.arrive_counter: torch.Tensor | None = counter
+        else:
+            self.arrive_counter = None
         register_finalizer(session, self._finalize)
 
     def functional(self):
@@ -814,6 +847,9 @@ class SplitLaggedMHC:
         pre_out = torch.empty((tokens, 4), dtype=torch.float32, device=device)
         post_out = torch.empty((tokens, 4), dtype=torch.float32, device=device)
         comb_out = torch.empty((tokens, 4, 4), dtype=torch.float32, device=device)
+        arrive_counter = getattr(self, "arrive_counter", None)
+        if arrive_counter is not None and tokens > getattr(self, "_fused_m18_max_tokens", 8):
+            arrive_counter = None
         _start_mhc_fn_sinkhorn(
             residual_out,
             trigger,
@@ -829,6 +865,7 @@ class SplitLaggedMHC:
             self.hc_eps,
             self.sinkhorn_iters,
             self.stream_handle,
+            arrive_counter,
         )
         order_barrier(trigger, [pre_out])
         if trigger2 is not None:

@@ -18,7 +18,8 @@ class Inputs:
     def __init__(self, query, window, indexed, binding, cache_format, window_page_size, indexed_page_size,
                  *, fused_mxfp8_wo=False, mxfp8_heads_per_group=None, positions_dtype=torch.int64,
                  cos_sin_dtype=torch.float32, cos_sin_stride=64,
-                 mxfp8_inv_rope_heads_per_group: int = 0):
+                 mxfp8_inv_rope_heads_per_group: int = 0,
+                 swa_history_present: bool = False):
         device = query.device
         generator = torch.Generator(device=device).manual_seed(410528)
         self.binding = {name: None if value is None else torch.empty_like(value) for name, value in binding.items()}
@@ -88,8 +89,15 @@ class Inputs:
         self.window = torch.empty_strided((1, window.shape[1]), window.stride(), dtype=torch.uint8, device=device)
         values = torch.randn((page_size, 512), dtype=torch.bfloat16, device=device, generator=generator) * .2
         self.window.copy_(pack(values, page_size, "swa"))
+        self.swa_history = None
+        self.swa_history_rows = None
+        if swa_history_present:
+            hist_values = torch.randn((128, 512), dtype=torch.bfloat16, device=device, generator=generator) * .2
+            self.swa_history = pack(hist_values, 128, "swa")
+            self.swa_history_rows = torch.zeros((1,), dtype=torch.int64, device=device)
+        logical_page = (128 + page_size) if swa_history_present else page_size
         width = binding["swa_indices"].shape[1]
-        self.binding["swa_indices"].copy_(torch.arange(width, dtype=torch.int32, device=device)[None] % page_size)
+        self.binding["swa_indices"].copy_(torch.arange(width, dtype=torch.int32, device=device)[None] % logical_page)
         self.binding["swa_lengths"].fill_(width)
         self.indexed = None
         if indexed is not None:
@@ -115,7 +123,8 @@ class Inputs:
         return sum(
             value.nbytes
             for value in (
-                *self.binding.values(), self.window, self.indexed, self.out,
+                *self.binding.values(), self.window, self.swa_history, self.swa_history_rows,
+                self.indexed, self.out,
                 self.out_mxfp8_values, self.out_mxfp8_scale_mma, self.sink,
                 self.query_seed, self.q_angles, *extras,
             )
@@ -132,6 +141,7 @@ def benchmark_call(state, *, inputs, workspace):
         _mla_forward_accepts_q_angles,
         state_uses_mxfp8_inv_rope_out,
         state_uses_q_rope,
+        state_uses_swa_history,
     )
 
     inputs = inputs()
@@ -144,6 +154,9 @@ def benchmark_call(state, *, inputs, workspace):
     binding = state.bind_for_preparation(scratch=scratch, **bind_args)
     q_angles = inputs.q_angles if uses_rope else None
     run_kw = {"q_angles": q_angles} if (uses_rope and _mla_forward_accepts_q_angles()) else {}
+    if state_uses_swa_history(state):
+        run_kw["swa_history"] = inputs.swa_history
+        run_kw["swa_history_rows"] = inputs.swa_history_rows
     if inputs.fused_mxfp8_wo:
         return PreparedCall(
             run=lambda: state.run(
@@ -161,6 +174,8 @@ def benchmark_call(state, *, inputs, workspace):
         run_kw["out_mxfp8_values"] = inputs.out_mxfp8_values
         run_kw["out_mxfp8_scale_mma"] = inputs.out_mxfp8_scale_mma
         run_kw["inv_rope_angles"] = inputs.q_angles
+    if getattr(state, "uses_kv_ready_before_pdl", False):
+        run_kw["kv_ready_before_pdl"] = True
     out_arg = None if uses_mxfp8 else inputs.out
     return PreparedCall(
         run=lambda: state.run(
