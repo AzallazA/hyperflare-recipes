@@ -508,16 +508,13 @@ def _engram_lookup_a2a_chunk_on_stream(
         return
     main = torch.cuda.current_stream(source.device)
     target = torch.cuda.ExternalStream(stream_handle, device=source.device)
+    target.wait_stream(main)
     if wait_rs_handle >= 0:
         owner = collectives._OWNERS.get(int(wait_rs_handle))
         rt = getattr(owner, "runtime", None)
         p2p_ev = getattr(rt, "p2p_done_event", None)
         if p2p_ev is not None:
             target.wait_event(p2p_ev)
-        else:
-            target.wait_stream(main)
-    else:
-        target.wait_stream(main)
     with torch.cuda.stream(target):
         _run_lookup_a2a_chunk(
             weight, scales, hashes, count, rank_tensor, out,
