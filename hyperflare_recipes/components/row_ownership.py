@@ -152,6 +152,23 @@ class PreparedOwnedRowBroadcast:
         self.reduction.functional(session=session)
         return self
 
+    def reduce_and_decode(self, send, output=None):
+        """All-reduce pre-encoded BF16 byte rows in ``send`` and decode bit-exact into ``output``."""
+        if output is None:
+            if self.output is not None:
+                output = self.output
+            else:
+                shape, dtype = self.output_layout
+                output = torch.empty(shape, dtype=dtype, device=send.device)
+        received = self.reduction(send)
+        if received.is_cuda:
+            grid = (self.rows, triton.cdiv(self.row_bytes, 1024))
+            torch.library.wrap_triton(_decode_owned_rows)[grid](
+                received, output.view(torch.uint8), ROW_BYTES=self.row_bytes, BLOCK=1024, num_warps=4)
+        else:
+            output.view(torch.uint8).reshape(self.rows, self.row_bytes).copy_(received.to(torch.uint8))
+        return output
+
     def __call__(self, source=None):
         if source is None:
             source, output, send = self.source, self.output, self.send
@@ -163,10 +180,7 @@ class PreparedOwnedRowBroadcast:
         torch.library.wrap_triton(_encode_owned_rows)[grid](
             source.view(torch.uint8), self.rank, send,
             ROWS=self.rows, OWNER_ROWS=self.owner_rows, ROW_BYTES=self.row_bytes, BLOCK=1024, num_warps=4)
-        received = self.reduction(send)
-        torch.library.wrap_triton(_decode_owned_rows)[grid](
-            received, output.view(torch.uint8), ROW_BYTES=self.row_bytes, BLOCK=1024, num_warps=4)
-        return output
+        return self.reduce_and_decode(send, output=output)
 
 
 class PreparedGatheredRows:
