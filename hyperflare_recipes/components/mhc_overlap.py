@@ -487,7 +487,7 @@ def _fake_start_mhc_fn_sinkhorn(
 
 @torch.library.custom_op(
     "flare::join_mhc_fn_sinkhorn",
-    mutates_args=("partials", "pre_out", "post_out", "comb_out"),
+    mutates_args=("dependency", "partials", "pre_out", "post_out", "comb_out"),
 )
 def _join_mhc_fn_sinkhorn(
     residual_out: torch.Tensor,
