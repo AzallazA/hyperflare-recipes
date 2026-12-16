@@ -1048,3 +1048,253 @@ def test_bootstrap_before_run_resets_dcp_next_slot_and_fallback_inf():
     assert "if newest >= Int32(0) and index == newest:" in hf_src
     assert 'value = Float32(float("inf"))' in hf_src
 
+
+def test_dcp_prefill_recon_constants_and_geometry_helpers():
+    from hyperflare_recipes.recipes.deepseek41.dcp import (
+        DCP_GATHER_MAX_ROWS,
+        DCP_PREFILL_TILE_ROWS,
+        DCP_RSA_TILE_ROWS,
+        dcp_global_record_counts,
+        dcp_recon_index_pages,
+        dcp_recon_latent_pages,
+    )
+
+    assert DCP_GATHER_MAX_ROWS == 64
+    assert DCP_PREFILL_TILE_ROWS == 64
+    assert DCP_RSA_TILE_ROWS == 16
+    assert dcp_recon_latent_pages(2730, ratio=2, world_size=3) == 8190
+    assert dcp_recon_latent_pages(683, ratio=1, world_size=3) == 4098
+    assert dcp_recon_index_pages(2730, world_size=3) == 8190
+    pos = torch.tensor([-1, 0, 1, 2, 3, 383, 384], dtype=torch.int32)
+    assert torch.equal(dcp_global_record_counts(pos, 2), torch.tensor([0, 0, 1, 1, 2, 192, 192], dtype=torch.int32))
+    assert torch.equal(dcp_global_record_counts(pos, 1), torch.tensor([0, 1, 2, 3, 4, 384, 385], dtype=torch.int32))
+
+
+@pytest.mark.parametrize(
+    ("ratio", "record_bytes", "max_superpages", "shard_capacity"),
+    [
+        (2, 288, 10, 3 * 64 * 288),  # multi-chunk + remainder for r=2 latent
+        (2, 68, 10, 4 * 64 * 68),    # multi-chunk + remainder for r=2 index
+        (1, 288, 7, 3 * 128 * 288),  # multi-chunk + remainder for r=1 latent
+        (1, 68, 7, 3 * 128 * 68),    # multi-chunk + remainder for r=1 index
+    ],
+)
+def test_dcp_kv_reconstruct_full_and_half_b_bit_exact_parity(ratio, record_bytes, max_superpages, shard_capacity):
+    from hyperflare_recipes.recipes.deepseek41.dcp import (
+        LOCAL_PAGE_TOKENS,
+        PreparedDCPKVReconstruct,
+        dcp_local_slots,
+        dcp_reconstruct_reference,
+        local_page_records_for_ratio,
+    )
+
+    world = 3
+    page_tokens = LOCAL_PAGE_TOKENS * world
+    local_recs = local_page_records_for_ratio(ratio)
+    num_phys_pages = max_superpages + 4
+    torch.manual_seed(100 + ratio * 10 + record_bytes)
+    # Permuted physical page table (proves pack respects indirect physical page mapping).
+    perm = torch.randperm(num_phys_pages, dtype=torch.int32)[:max_superpages]
+    page_table = perm.view(1, max_superpages)
+
+    # Populate each rank's physical cache using exact dcp_local_slots mapping from global tokens.
+    total_tokens = max_superpages * page_tokens
+    total_recs = total_tokens // ratio
+    global_records = torch.randint(0, 256, (total_recs, record_bytes), dtype=torch.uint8)
+    rank_caches = [
+        torch.zeros((num_phys_pages, local_recs * record_bytes), dtype=torch.uint8)
+        for _ in range(world)
+    ]
+
+    def _write_range(tok_start: int, tok_end: int) -> None:
+        pos = torch.arange(tok_start, tok_end, dtype=torch.int32)
+        sp = pos // page_tokens
+        pages = page_table[0, sp]
+        for r in range(world):
+            slots = dcp_local_slots(pos, pages, r, world, ratio)
+            for idx_t in range(pos.numel()):
+                s = int(slots[idx_t].item())
+                if s >= 0:
+                    grec = int(pos[idx_t].item()) // ratio
+                    phys = s // local_recs
+                    off = s % local_recs
+                    rank_caches[r][phys, off * record_bytes : (off + 1) * record_bytes].copy_(global_records[grec])
+
+    # Simulate Half A covering first ~60% of tokens (ending at an odd token right at a superpage boundary!).
+    half_a_end = min(total_tokens - 16, 4 * page_tokens - 1)  # ends at pos 383*4 + 2 = odd boundary!
+    _write_range(0, half_a_end)
+
+    class _MockAllGatherRuntime:
+        def __init__(self, caches_by_rank, my_rank, cap):
+            self.caches_by_rank = caches_by_rank
+            self.my_rank = my_rank
+            self.shard_capacity = cap
+            self.world_size = len(caches_by_rank)
+            self.calls = 0
+
+        def all_gather_to_dst(self, inp, *, out, plan=None):
+            del plan
+            self.calls += 1
+            # Gather every rank's packed shard synchronously using stored callback state.
+            for r in range(self.world_size):
+                out[r].copy_(self._peer_sends[r])
+            return out
+
+    # Build rank-0 reconstructor and simulate 3-rank synchronized pack -> all_gather -> uninterleave.
+    reconstructors = []
+    runtimes = []
+    for r in range(world):
+        rt = _MockAllGatherRuntime(rank_caches, r, shard_capacity)
+        runtimes.append(rt)
+        reconstructors.append(
+            PreparedDCPKVReconstruct(
+                max_superpages=max_superpages,
+                ratio=ratio,
+                record_bytes=record_bytes,
+                world_size=world,
+                runtime=rt,
+                session=None,
+                coordinator=None,
+                name=f"test_recon_r{r}",
+                device=torch.device("cpu"),
+                half_tokens=2 * page_tokens,
+            )
+        )
+
+    def _run_all_ranks_full(positions, dsts):
+        # Execute chunk-by-chunk across all 3 ranks so mock all_gather exchanges exact rank shards.
+        rec0 = reconstructors[0]
+        has_live = (positions >= 0).any()
+        max_pos = positions.clamp_min(0).to(torch.int64).amax()
+        end_sp = torch.where(
+            has_live,
+            (torch.div(max_pos, page_tokens, rounding_mode="trunc") + 1).clamp(0, max_superpages),
+            torch.zeros((), dtype=torch.int64),
+        ).to(torch.int32).view(1)
+        start_sp = torch.zeros((1,), dtype=torch.int32)
+        from hyperflare_recipes.recipes.deepseek41.dcp import _dcp_pack_pages_cpu
+
+        for base_sp, n_sp in rec0.full_chunks:
+            sends = []
+            for r in range(world):
+                s = torch.zeros((n_sp, rec0.local_page_bytes), dtype=torch.uint8)
+                _dcp_pack_pages_cpu(
+                    rank_caches[r], page_table, s, start_sp, end_sp,
+                    base_offset=base_sp, max_superpages=max_superpages,
+                )
+                sends.append(s.view(torch.bfloat16))
+            for r in range(world):
+                runtimes[r]._peer_sends = sends
+        # Now run full reconstruct_full on rank 0 (single-chunk mock exchange via per-call queue).
+        # To support multi-chunk cleanly, queue peer sends per chunk call!
+        chunk_sends = []
+        end_sp_i = int(end_sp.item())
+        for base_sp, n_sp in rec0.full_chunks:
+            active_n = max(0, min(n_sp, end_sp_i - base_sp))
+            sends = []
+            for r in range(world):
+                s = torch.zeros((n_sp, rec0.local_page_bytes), dtype=torch.uint8)
+                _dcp_pack_pages_cpu(
+                    rank_caches[r], page_table, s, start_sp, end_sp,
+                    base_offset=base_sp, max_superpages=max_superpages,
+                )
+                sends.append(s.view(torch.bfloat16))
+            chunk_sends.append((active_n, sends))
+
+        def _make_queued_ag(rt_obj, queue):
+            idx_box = [0]
+            def _ag(inp, *, out, plan=None):
+                del plan
+                active_n, sends = queue[idx_box[0]]
+                idx_box[0] += 1
+                if active_n > 0:
+                    assert torch.equal(
+                        inp.view(torch.uint8)[:active_n], sends[rt_obj.my_rank].view(torch.uint8)[:active_n]
+                    )
+                for rr in range(world):
+                    out[rr].copy_(sends[rr])
+                return out
+            return _ag
+
+        for r in range(world):
+            runtimes[r].all_gather_to_dst = _make_queued_ag(runtimes[r], chunk_sends)
+            reconstructors[r].reconstruct_full(rank_caches[r], page_table, positions, dsts[r])
+
+    dsts = [torch.zeros(reconstructors[0].dst_shape, dtype=torch.uint8) for _ in range(world)]
+    pos_a = torch.cat([torch.arange(0, half_a_end, dtype=torch.int32), torch.full((17,), -1, dtype=torch.int32)])
+    _run_all_ranks_full(pos_a, dsts)
+
+    active_sp_a = (half_a_end - 1) // page_tokens + 1
+    ref_a = dcp_reconstruct_reference(
+        rank_caches, page_table, ratio=ratio, record_bytes=record_bytes,
+        max_superpages=max_superpages, active_superpages=active_sp_a,
+    )
+    active_recs_a = half_a_end // ratio
+    for r in range(world):
+        assert torch.equal(dsts[r], ref_a)
+        assert torch.equal(dsts[r].view(-1, record_bytes)[:active_recs_a], global_records[:active_recs_a])
+
+    # Now simulate Half B writing new tokens crossing superpage boundary into the SAME dsts!
+    half_b_end = min(total_tokens, half_a_end + 2 * page_tokens)
+    _write_range(half_a_end, half_b_end)
+    pos_b = torch.cat([torch.arange(half_a_end, half_b_end, dtype=torch.int32), torch.full((11,), -1, dtype=torch.int32)])
+    # Compute exact Half B window sends for all 3 ranks.
+    from hyperflare_recipes.recipes.deepseek41.dcp import _dcp_pack_pages_cpu
+
+    rec0 = reconstructors[0]
+    live_b = pos_b >= 0
+    min_pos_b = torch.where(live_b, pos_b.to(torch.int64), torch.full_like(pos_b, 1 << 30, dtype=torch.int64)).amin()
+    max_pos_b = pos_b.clamp_min(0).to(torch.int64).amax()
+    start_sp_b = torch.div((min_pos_b - 1).clamp_min(0), page_tokens, rounding_mode="trunc").clamp(
+        0, max_superpages - rec0.half_b_sp
+    ).to(torch.int32).view(1)
+    end_sp_b = (torch.div(max_pos_b, page_tokens, rounding_mode="trunc") + 1).clamp(0, max_superpages).to(torch.int32).view(1)
+    sends_b = []
+    for r in range(world):
+        s = torch.zeros((rec0.half_b_sp, rec0.local_page_bytes), dtype=torch.uint8)
+        _dcp_pack_pages_cpu(
+            rank_caches[r], page_table, s, start_sp_b, end_sp_b,
+            base_offset=0, max_superpages=max_superpages,
+        )
+        sends_b.append(s.view(torch.bfloat16))
+    active_b_n = max(0, min(rec0.half_b_sp, int(end_sp_b.item()) - int(start_sp_b.item())))
+    for r in range(world):
+        def _ag_b(inp, *, out, plan=None, _r=r):
+            del plan
+            if active_b_n > 0:
+                assert torch.equal(inp.view(torch.uint8)[:active_b_n], sends_b[_r].view(torch.uint8)[:active_b_n])
+            for rr in range(world):
+                out[rr].copy_(sends_b[rr])
+            return out
+        runtimes[r].all_gather_to_dst = _ag_b
+        reconstructors[r].reconstruct_half_b(rank_caches[r], page_table, pos_b, dsts[r])
+
+    active_sp_b = (half_b_end - 1) // page_tokens + 1
+    ref_b = dcp_reconstruct_reference(
+        rank_caches, page_table, ratio=ratio, record_bytes=record_bytes,
+        max_superpages=max_superpages, active_superpages=active_sp_b,
+    )
+    active_recs_b = half_b_end // ratio
+    for r in range(world):
+        assert torch.equal(dsts[r], ref_b)
+        assert torch.equal(dsts[r].view(-1, record_bytes)[:active_recs_b], global_records[:active_recs_b])
+
+
+def test_staged_row_shard_sel_rows_reverts_to_shard_tokens_under_dcp_recon():
+    from hyperflare_recipes.recipes.deepseek41.staged import _RowShardCarryLayout, _rs_sel_rows
+
+    carry = _RowShardCarryLayout(
+        shard_tokens=3072,
+        half_tokens=9216,
+        world_size=3,
+        hidden=5120,
+        uses_non_zero_copy_paced=False,
+        device=torch.device("cpu"),
+    )
+    dec_recon = SimpleNamespace(
+        dcp_context=object(),
+        layers=(SimpleNamespace(attention=SimpleNamespace(dcp_enabled=True, dcp_prefill_recon=True)),),
+    )
+    assert _rs_sel_rows(dec_recon, carry) == 3072
+
+

@@ -594,6 +594,7 @@ class PreparedMXFP4Indexer:
         examples=None,
         example_role=None,
         persistent_merge_state_max_rows: int = 0,
+        select_cache=None,
     ):
         if isinstance(persistent_merge_state_max_rows, bool) or persistent_merge_state_max_rows < 0:
             raise ValueError(
@@ -647,6 +648,7 @@ class PreparedMXFP4Indexer:
             raise ValueError("token_pages must be int32 [rows, blocks] on the query device")
         self.token_pages = token_pages
         self.query, self.cache, self.output = query, cache, output
+        self.select_cache = cache if select_cache is None else select_cache
         if examples is not None and (not isinstance(example_role, str) or not example_role):
             raise ValueError("shared indexer declarations require an explicit operand role")
         packed, scales = (*query.shape[:-1], 64), (*query.shape[:-1], 4)
@@ -703,7 +705,7 @@ class PreparedMXFP4Indexer:
             q_mxfp4=self.packed,
             q_scales=self.scales,
             query_weights=weights,
-            index_k_cache=cache,
+            index_k_cache=self.select_cache,
             page_table=pages,
             cache_lengths=lengths,
             active_width=active,
@@ -859,6 +861,8 @@ class PreparedMXFP4Indexer:
         self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in specs)
         self.query = self.output = self.packed = self.scales = self.arguments = self.workspace = self.scratch = None
         self.token_pages = None
+        if self.select_cache is not self.cache:
+            self.select_cache = None
 
     def __call__(
         self,
@@ -879,9 +883,11 @@ class PreparedMXFP4Indexer:
         request_ids=None,
         query_start_loc=None,
         token_pages=None,
+        cache=None,
     ):
         if request_ids is not None and query_start_loc is not None:
             raise ValueError("specify at most one of request_ids or query_start_loc")
+        active_cache = cache if cache is not None else (self.cache if self.select_cache is None else self.select_cache)
         if self.arguments is None:
             has_call_mapping = request_ids is not None or query_start_loc is not None
             has_prepared_mapping = getattr(self, "has_request_mapping", getattr(self, "has_request_ids", False))
@@ -939,7 +945,7 @@ class PreparedMXFP4Indexer:
                     packed,
                     scales,
                     weights,
-                    self.cache,
+                    active_cache,
                     active_pages,
                     lengths,
                     active,
@@ -963,7 +969,7 @@ class PreparedMXFP4Indexer:
                     packed,
                     scales,
                     weights,
-                    self.cache,
+                    active_cache,
                     active_pages,
                     lengths,
                     active,
@@ -983,7 +989,7 @@ class PreparedMXFP4Indexer:
                     packed,
                     scales,
                     weights,
-                    self.cache,
+                    active_cache,
                     active_pages,
                     lengths,
                     active,
@@ -1041,7 +1047,7 @@ class PreparedMXFP4Indexer:
                 self.packed,
                 self.scales,
                 a["query_weights"],
-                self.cache,
+                active_cache,
                 eager_pages,
                 a["cache_lengths"],
                 a["active_width"],
@@ -1065,7 +1071,7 @@ class PreparedMXFP4Indexer:
                 self.packed,
                 self.scales,
                 a["query_weights"],
-                self.cache,
+                active_cache,
                 eager_pages,
                 a["cache_lengths"],
                 a["active_width"],
@@ -1085,7 +1091,7 @@ class PreparedMXFP4Indexer:
                 self.packed,
                 self.scales,
                 a["query_weights"],
-                self.cache,
+                active_cache,
                 eager_pages,
                 a["cache_lengths"],
                 a["active_width"],

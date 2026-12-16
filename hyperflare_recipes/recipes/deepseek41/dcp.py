@@ -58,10 +58,14 @@ DCP_BLOCK_TOPK = 2048
 DCP_BLOCK_SIZE = 8
 DCP_GROUP_BLOCKS = GROUP_TOKENS // DCP_BLOCK_SIZE  # 2 aligned 8-record blocks per chunk
 DCP_GATHER_INDEXED_PAGE_SIZE = 64
-DCP_PREFILL_TILE_ROWS = 256
-DCP_RSA_TILE_ROWS = 128  # 128 * 3 = 384 rows => 108 MiB ping-pong Memory::Peer scratch
-DCP_GATHER_MAX_ROWS = DCP_RSA_TILE_ROWS * 3
+DCP_PREFILL_TILE_ROWS = 64
+DCP_RSA_TILE_ROWS = 16  # 16 * 3 = 48 <= 64 rows (fallback only when dcp_prefill_recon is unavailable)
+DCP_GATHER_MAX_ROWS = 64  # 64 * 512 * 288 * 2 = 18 MiB ping-pong Memory::Peer (+90 MiB reclaimed vs 384)
 DCP_IQ_GATHER_MAX_SHARD_ROWS = 1024  # 1024 * 1152 * 2 B = 2.25 MiB/shard (~4.5 MiB AG-only DMA slab)
+INDEX_RECORD_BYTES = 68
+DCP_RECON_MIN_TOKENS = 512
+DCP_RECON_R1_MAX_SUPERPAGES = 683  # <= 262K ctx (72 MiB latent at r=1); r=2 covers full 1M ctx (144 MiB)
+DCP_RECON_MAX_CHUNK_BYTES = 8 << 20  # <= 8 MiB/rank staging per zero-SM all_gather_to_dst chunk
 
 
 def dcp_tile_rows(total_rows: int, max_tile: int) -> int:
@@ -77,6 +81,31 @@ def dcp_tile_rows(total_rows: int, max_tile: int) -> int:
 
 _KV_GATHER_OWNERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _KV_GATHER_HANDLES = itertools.count()
+_RECON_AG_OWNERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+_RECON_AG_HANDLES = itertools.count()
+
+
+def dcp_global_record_counts(positions: torch.Tensor, ratio: int) -> torch.Tensor:
+    """Return int32 global compressed record counts ``(pos + 1) // ratio`` (0 for inactive rows)."""
+    r = int(ratio)
+    if r not in (1, 2):
+        raise ValueError(f"DeepSeek V4.1 compression ratio must be 1 or 2, got {ratio!r}")
+    live = positions >= 0
+    safe = positions.clamp_min(0).to(torch.int64)
+    return torch.where(live, torch.div(safe + 1, r, rounding_mode="trunc"), 0).to(torch.int32)
+
+
+def dcp_recon_latent_pages(max_superpages: int, ratio: int, world_size: int = 3) -> int:
+    """Return number of 64-record linear NVFP4 pages needed to reconstruct ``max_superpages``."""
+    total_recs = int(max_superpages) * int(world_size) * local_page_records_for_ratio(ratio)
+    if total_recs % DCP_GATHER_INDEXED_PAGE_SIZE != 0:
+        raise ValueError(f"total reconstructed records ({total_recs}) must be a multiple of {DCP_GATHER_INDEXED_PAGE_SIZE}")
+    return total_recs // DCP_GATHER_INDEXED_PAGE_SIZE
+
+
+def dcp_recon_index_pages(max_superpages: int, world_size: int = 3) -> int:
+    """Return number of ``(128 // ratio)``-record linear MXFP4 index pages for ``max_superpages``."""
+    return int(max_superpages) * int(world_size)
 
 
 def page_tokens_for_dcp(dcp_degree: int) -> int:
@@ -561,6 +590,463 @@ class PreparedDCPTopK:
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
 
+@torch.library.custom_op("flare::dcp_recon_all_gather", mutates_args=("out",))
+def _dcp_recon_all_gather_op(
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    handle: int,
+) -> None:
+    del dependencies
+    op = _RECON_AG_OWNERS[handle]
+    if op.plan is not None:
+        op.runtime.all_gather_to_dst(inp, plan=op.plan, out=out)
+    else:
+        op.runtime.all_gather_to_dst(inp, out=out)
+
+
+@_dcp_recon_all_gather_op.register_fake
+def _dcp_recon_all_gather_fake(inp, out, dependencies, handle):
+    pass
+
+
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _dcp_pack_pages_kernel(
+        cache_ptr,
+        page_table_ptr,
+        send_ptr,
+        start_sp_ptr,
+        end_sp_ptr,
+        BASE_OFFSET: tl.constexpr,
+        PAGE_I32: tl.constexpr,
+        MAX_SUPERPAGES: tl.constexpr,
+        BLOCK_I32: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        start_sp = tl.load(start_sp_ptr).to(tl.int64) + BASE_OFFSET
+        end_sp = tl.load(end_sp_ptr).to(tl.int64)
+        sp = start_sp + pid
+        if sp >= end_sp or sp >= MAX_SUPERPAGES:
+            return
+        phys = tl.load(page_table_ptr + sp).to(tl.int64)
+        if phys < 0:
+            return
+        src_base = phys * PAGE_I32
+        dst_base = pid.to(tl.int64) * PAGE_I32
+        offs = tl.arange(0, BLOCK_I32)
+        for base in tl.static_range(0, PAGE_I32, BLOCK_I32):
+            o = base + offs
+            mask = o < PAGE_I32
+            vals = tl.load(cache_ptr + src_base + o, mask=mask)
+            tl.store(send_ptr + dst_base + o, vals, mask=mask)
+
+    @triton.jit
+    def _dcp_uninterleave_pages_kernel(
+        recv_ptr,
+        dst_ptr,
+        start_sp_ptr,
+        end_sp_ptr,
+        BASE_OFFSET: tl.constexpr,
+        CHUNK_SP: tl.constexpr,
+        WORLD_SIZE: tl.constexpr,
+        GROUP_I32: tl.constexpr,
+        MAX_SUPERPAGES: tl.constexpr,
+        BLOCK_I32: tl.constexpr,
+    ):
+        idx = tl.program_id(0)
+        r = idx % WORLD_SIZE
+        tmp = idx // WORLD_SIZE
+        cycle = tmp % 8
+        pid = tmp // 8
+        start_sp = tl.load(start_sp_ptr).to(tl.int64) + BASE_OFFSET
+        end_sp = tl.load(end_sp_ptr).to(tl.int64)
+        sp = start_sp + pid
+        if sp >= end_sp or sp >= MAX_SUPERPAGES:
+            return
+        src_base = (((r.to(tl.int64) * CHUNK_SP + pid.to(tl.int64)) * 8) + cycle.to(tl.int64)) * GROUP_I32
+        dst_base = (((sp * 8 + cycle.to(tl.int64)) * WORLD_SIZE) + r.to(tl.int64)) * GROUP_I32
+        offs = tl.arange(0, BLOCK_I32)
+        for base in tl.static_range(0, GROUP_I32, BLOCK_I32):
+            o = base + offs
+            mask = o < GROUP_I32
+            vals = tl.load(recv_ptr + src_base + o, mask=mask)
+            tl.store(dst_ptr + dst_base + o, vals, mask=mask)
+
+except ImportError:
+    _dcp_pack_pages_kernel = None
+    _dcp_uninterleave_pages_kernel = None
+
+
+class _ReconAllGatherOp:
+    """Single fixed-shape zero-SM ``DmaAllReduce.all_gather_to_dst`` plan for DCP KV reconstruct."""
+
+    def __init__(
+        self,
+        *,
+        chunk_sp: int,
+        local_page_bytes: int,
+        world_size: int,
+        runtime,
+        session,
+        coordinator,
+        name: str,
+        device,
+        examples=None,
+    ) -> None:
+        self.chunk_sp = int(chunk_sp)
+        self.local_page_bytes = int(local_page_bytes)
+        self.world_size = int(world_size)
+        self.runtime = runtime
+        self.plan = None
+        bf16_cols = self.local_page_bytes // 2
+        if session is not None and getattr(runtime, "group", None) is not None and torch.device(device).type == "cuda":
+            import torch.distributed as dist
+            from b12x.comm import pcie
+            from ignition.preparation.examples import declaration_tensor
+            from ignition.preparation.plan import CollectiveRequirement, PreparedCall
+            from ignition.preparation.tuning import declare
+
+            src_ex = declaration_tensor(
+                examples, "dcp_recon.src", (self.chunk_sp, bf16_cols), torch.bfloat16, device,
+            )
+            dst_ex = declaration_tensor(
+                examples, "dcp_recon.dst", (self.world_size, self.chunk_sp, bf16_cols), torch.bfloat16, device,
+            )
+            self.plan = pcie.plan(
+                pcie.dma_query_from_metadata(runtime, shape=tuple(dst_ex.shape), dtype=torch.bfloat16),
+                runtime=runtime,
+            )
+            ranks = tuple(dist.get_process_group_ranks(runtime.group))
+
+            def prepare(state):
+                return PreparedCall(
+                    run=lambda: state.run_all_gather(src_ex, out=dst_ex),
+                    output=dst_ex,
+                    owners=(runtime,),
+                )
+
+            declare(
+                session,
+                (
+                    self.plan.request(
+                        name=name,
+                        prepare_call=prepare,
+                        collective=CollectiveRequirement(key=name, ranks=ranks),
+                    ),
+                ),
+                coordinator=coordinator,
+            )
+        self.handle = next(_RECON_AG_HANDLES)
+        _RECON_AG_OWNERS[self.handle] = self
+
+
+def _dcp_pack_pages_cpu(
+    cache: torch.Tensor,
+    page_table: torch.Tensor,
+    send_u8: torch.Tensor,
+    start_sp: torch.Tensor,
+    end_sp: torch.Tensor,
+    *,
+    base_offset: int,
+    max_superpages: int,
+) -> None:
+    s0 = int(start_sp.item()) + int(base_offset)
+    e0 = min(int(end_sp.item()), int(max_superpages))
+    n_sp = int(send_u8.shape[0])
+    pt = page_table[0]
+    for pid in range(n_sp):
+        sp = s0 + pid
+        if sp >= e0:
+            break
+        phys = int(pt[sp].item())
+        if phys >= 0:
+            send_u8[pid].copy_(cache[phys])
+
+
+def _dcp_uninterleave_pages_cpu(
+    recv_u8: torch.Tensor,
+    dst_u8: torch.Tensor,
+    start_sp: torch.Tensor,
+    end_sp: torch.Tensor,
+    *,
+    base_offset: int,
+    world_size: int,
+    group_bytes: int,
+    max_superpages: int,
+) -> None:
+    s0 = int(start_sp.item()) + int(base_offset)
+    e0 = min(int(end_sp.item()), int(max_superpages))
+    n_sp = int(recv_u8.shape[1])
+    active_n = max(0, min(n_sp, e0 - s0))
+    if active_n == 0:
+        return
+    # recv_u8: [world, n_sp, 8, group_bytes] -> [active_n, 8, world, group_bytes]
+    src_view = recv_u8[:, :active_n].view(world_size, active_n, 8, group_bytes).permute(1, 2, 0, 3).contiguous()
+    dst_view = dst_u8.view(max_superpages, 8, world_size, group_bytes)
+    dst_view[s0 : s0 + active_n].copy_(src_view)
+
+
+class PreparedDCPKVReconstruct:
+    """Zero-SM Active-KV / index-page reconstructor for ``C=1`` DCP=3 prefill.
+
+    Packs rank-local physical pages for active superpages into a small contiguous staging
+    buffer, exchanges across ranks via ``DmaAllReduce.all_gather_to_dst`` (0 SMs, reuses
+    existing ``prefill_collective`` with 0 MiB new PeerStorage), and un-interleaves
+    ``GROUP_TOKENS=16`` chunks into a flat linear ``pool0`` buffer for untiled
+    ``PreparedCompressedMLA`` / local ``PreparedMXFP4Indexer``.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_superpages: int,
+        ratio: int,
+        record_bytes: int,
+        world_size: int,
+        runtime,
+        session,
+        coordinator,
+        name: str,
+        device,
+        half_tokens: int = 0,
+        examples=None,
+    ) -> None:
+        self.max_superpages = int(max_superpages)
+        self.ratio = int(ratio)
+        self.record_bytes = int(record_bytes)
+        self.world_size = int(world_size)
+        self.page_tokens = LOCAL_PAGE_TOKENS * self.world_size
+        self.local_page_records = local_page_records_for_ratio(self.ratio)
+        self.group_records = group_records_for_ratio(self.ratio)
+        self.local_page_bytes = self.local_page_records * self.record_bytes
+        self.group_bytes = self.group_records * self.record_bytes
+        if self.local_page_bytes % 16 != 0 or self.group_bytes % 4 != 0:
+            raise ValueError(
+                f"DCP reconstruct requires 16B-aligned local_page_bytes ({self.local_page_bytes}) "
+                f"and 4B-aligned group_bytes ({self.group_bytes})"
+            )
+        if self.record_bytes == NVFP4_LATENT_RECORD_BYTES:
+            self.dst_shape = (
+                dcp_recon_latent_pages(self.max_superpages, self.ratio, self.world_size),
+                DCP_GATHER_INDEXED_PAGE_SIZE * self.record_bytes,
+            )
+        else:
+            self.dst_shape = (
+                dcp_recon_index_pages(self.max_superpages, self.world_size),
+                self.local_page_records * self.record_bytes,
+            )
+        shard_cap = int(getattr(runtime, "shard_capacity", DCP_RECON_MAX_CHUNK_BYTES))
+        max_chunk_bytes = min(shard_cap, DCP_RECON_MAX_CHUNK_BYTES)
+        chunk_sp = min(self.max_superpages, max(1, max_chunk_bytes // self.local_page_bytes))
+        chunks: list[tuple[int, int]] = []
+        base = 0
+        while base < self.max_superpages:
+            n_sp = min(chunk_sp, self.max_superpages - base)
+            chunks.append((base, n_sp))
+            base += n_sp
+        self.full_chunks = tuple(chunks)
+        ht = int(half_tokens)
+        self.half_b_sp = (
+            min(self.max_superpages, (ht + self.page_tokens - 1) // self.page_tokens + 2)
+            if ht > 0
+            else 0
+        )
+        unique_sizes = sorted({n for _, n in self.full_chunks} | ({self.half_b_sp} if self.half_b_sp > 0 else set()))
+        self._ag_ops: dict[int, _ReconAllGatherOp] = {}
+        for sz in unique_sizes:
+            self._ag_ops[sz] = _ReconAllGatherOp(
+                chunk_sp=sz,
+                local_page_bytes=self.local_page_bytes,
+                world_size=self.world_size,
+                runtime=runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name}.ag_{sz}",
+                device=device,
+                examples=examples,
+            )
+
+    def _run_window(
+        self,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        dst: torch.Tensor,
+        *,
+        start_sp: torch.Tensor,
+        end_sp: torch.Tensor,
+        base_offset: int,
+        n_sp: int,
+        dependencies: tuple[torch.Tensor, ...] = (),
+    ) -> torch.Tensor:
+        dev = cache.device
+        send_u8 = torch.empty((n_sp, self.local_page_bytes), dtype=torch.uint8, device=dev)
+        recv_u8 = torch.empty((self.world_size, n_sp, self.local_page_bytes), dtype=torch.uint8, device=dev)
+        if dev.type == "cuda" and _dcp_pack_pages_kernel is not None:
+            torch.library.wrap_triton(_dcp_pack_pages_kernel)[(n_sp,)](
+                cache.view(torch.int32),
+                page_table[0],
+                send_u8.view(torch.int32),
+                start_sp,
+                end_sp,
+                BASE_OFFSET=int(base_offset),
+                PAGE_I32=self.local_page_bytes // 4,
+                MAX_SUPERPAGES=self.max_superpages,
+                BLOCK_I32=1024,
+                num_warps=8,
+            )
+        else:
+            _dcp_pack_pages_cpu(
+                cache,
+                page_table,
+                send_u8,
+                start_sp,
+                end_sp,
+                base_offset=base_offset,
+                max_superpages=self.max_superpages,
+            )
+        ag_op = self._ag_ops[n_sp]
+        send_bf16 = send_u8.view(torch.bfloat16)
+        recv_bf16 = recv_u8.view(torch.bfloat16)
+        _dcp_recon_all_gather_op(send_bf16, recv_bf16, [*dependencies, send_bf16], ag_op.handle)
+        if dev.type == "cuda" and _dcp_uninterleave_pages_kernel is not None:
+            group_i32 = self.group_bytes // 4
+            block_i32 = 256 if group_i32 <= 256 else 512
+            torch.library.wrap_triton(_dcp_uninterleave_pages_kernel)[(n_sp * 8 * self.world_size,)](
+                recv_u8.view(torch.int32),
+                dst.view(torch.int32),
+                start_sp,
+                end_sp,
+                BASE_OFFSET=int(base_offset),
+                CHUNK_SP=n_sp,
+                WORLD_SIZE=self.world_size,
+                GROUP_I32=group_i32,
+                MAX_SUPERPAGES=self.max_superpages,
+                BLOCK_I32=block_i32,
+                num_warps=4,
+            )
+        else:
+            _dcp_uninterleave_pages_cpu(
+                recv_u8,
+                dst,
+                start_sp,
+                end_sp,
+                base_offset=base_offset,
+                world_size=self.world_size,
+                group_bytes=self.group_bytes,
+                max_superpages=self.max_superpages,
+            )
+        return recv_bf16
+
+    def reconstruct_full(
+        self,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        positions: torch.Tensor,
+        dst: torch.Tensor,
+        *,
+        dependencies: tuple[torch.Tensor, ...] = (),
+    ) -> torch.Tensor:
+        """Reconstruct all active superpages ``[0, end_sp)`` into linear ``dst``."""
+        dev = cache.device
+        has_live = (positions >= 0).any()
+        max_pos = positions.clamp_min(0).to(torch.int64).amax()
+        end_sp = torch.where(
+            has_live,
+            (torch.div(max_pos, self.page_tokens, rounding_mode="trunc") + 1).clamp(0, self.max_superpages),
+            torch.zeros((), dtype=torch.int64, device=dev),
+        ).to(torch.int32).view(1)
+        start_sp = torch.zeros((1,), dtype=torch.int32, device=dev)
+        prev_deps = tuple(dependencies)
+        for base_sp, n_sp in self.full_chunks:
+            recv_dep = self._run_window(
+                cache,
+                page_table,
+                dst,
+                start_sp=start_sp,
+                end_sp=end_sp,
+                base_offset=base_sp,
+                n_sp=n_sp,
+                dependencies=prev_deps,
+            )
+            prev_deps = (dst, recv_dep)
+        return dst
+
+    def reconstruct_half_b(
+        self,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        positions_b: torch.Tensor,
+        dst: torch.Tensor,
+        *,
+        dependencies: tuple[torch.Tensor, ...] = (),
+    ) -> torch.Tensor:
+        """Incrementally reconstruct only Half B's superpage window into linear ``dst``."""
+        if self.half_b_sp <= 0:
+            return self.reconstruct_full(cache, page_table, positions_b, dst, dependencies=dependencies)
+        dev = cache.device
+        live_b = positions_b >= 0
+        has_live = live_b.any()
+        big_pos = torch.full_like(positions_b, 1 << 30, dtype=torch.int64)
+        min_pos_b = torch.where(live_b, positions_b.to(torch.int64), big_pos).amin()
+        max_pos_b = positions_b.clamp_min(0).to(torch.int64).amax()
+        raw_start = torch.div((min_pos_b - 1).clamp_min(0), self.page_tokens, rounding_mode="trunc")
+        max_start = self.max_superpages - self.half_b_sp
+        zero64 = torch.zeros((), dtype=torch.int64, device=dev)
+        start_sp = torch.where(has_live, raw_start.clamp(0, max_start), zero64).to(torch.int32).view(1)
+        end_sp = torch.where(
+            has_live,
+            (torch.div(max_pos_b, self.page_tokens, rounding_mode="trunc") + 1).clamp(0, self.max_superpages),
+            zero64,
+        ).to(torch.int32).view(1)
+        self._run_window(
+            cache,
+            page_table,
+            dst,
+            start_sp=start_sp,
+            end_sp=end_sp,
+            base_offset=0,
+            n_sp=self.half_b_sp,
+            dependencies=dependencies,
+        )
+        return dst
+
+
+def dcp_reconstruct_reference(
+    rank_caches: list[torch.Tensor],
+    page_table: torch.Tensor,
+    *,
+    ratio: int,
+    record_bytes: int,
+    max_superpages: int,
+    active_superpages: int | None = None,
+) -> torch.Tensor:
+    """Pure-CPU reference active-KV / index-page reconstruction matching ``dcp_local_slots``."""
+    world_size = len(rank_caches)
+    local_recs = local_page_records_for_ratio(ratio)
+    group_recs = group_records_for_ratio(ratio)
+    total_recs = max_superpages * world_size * local_recs
+    out = torch.zeros((total_recs, record_bytes), dtype=torch.uint8)
+    limit = max_superpages if active_superpages is None else min(max_superpages, int(active_superpages))
+    pt = page_table[0]
+    for sp in range(limit):
+        phys = int(pt[sp].item())
+        if phys < 0:
+            continue
+        for r in range(world_size):
+            page_recs = rank_caches[r][phys].view(local_recs, record_bytes)
+            for cycle in range(8):
+                src_slice = page_recs[cycle * group_recs : (cycle + 1) * group_recs]
+                dst_rec = sp * (world_size * local_recs) + (cycle * world_size + r) * group_recs
+                out[dst_rec : dst_rec + group_recs].copy_(src_slice)
+    if record_bytes == NVFP4_LATENT_RECORD_BYTES:
+        return out.view(dcp_recon_latent_pages(max_superpages, ratio, world_size), DCP_GATHER_INDEXED_PAGE_SIZE * record_bytes)
+    return out.view(dcp_recon_index_pages(max_superpages, world_size), local_recs * record_bytes)
+
+
 @dataclass(frozen=True)
 class DCPContext:
     """Shared Architecture B DCP=3 resources owned by bootstrap and passed into PreparedDecoder."""
@@ -574,6 +1060,8 @@ class DCPContext:
     local_flat_slots: torch.Tensor | None = None
     iq_gather_runtime: object = None  # Dedicated AG-only PCIe DMA runtime for RSA dcp_iq_gather
     owned_extra_runtimes: tuple[object, ...] = ()
+    recon_runtime: object = None  # Shared prefill_collective (DmaAllReduce) for zero-SM Active-KV reconstruct
+    identity_page_table: torch.Tensor | None = None  # [1, max_superpages * world] int32 for linear MXFP4 indexer
 
     @property
     def degree(self) -> int:
@@ -651,18 +1139,27 @@ __all__ = [
     "DCP_GROUP_BLOCKS",
     "DCP_IQ_GATHER_MAX_SHARD_ROWS",
     "DCP_PREFILL_TILE_ROWS",
+    "DCP_RECON_MAX_CHUNK_BYTES",
+    "DCP_RECON_MIN_TOKENS",
+    "DCP_RECON_R1_MAX_SUPERPAGES",
     "DCP_RSA_TILE_ROWS",
     "DCP_TOPK",
     "GROUP_TOKENS",
+    "INDEX_RECORD_BYTES",
     "LOCAL_PAGE_TOKENS",
     "NVFP4_LATENT_RECORD_BYTES",
     "PreparedDCPKVGather",
+    "PreparedDCPKVReconstruct",
     "PreparedDCPTopK",
     "align_dcp_context",
     "as_compressed_mla_kv_view",
     "dcp_force_newest_rows",
+    "dcp_global_record_counts",
     "dcp_local_record_counts",
     "dcp_local_slots",
+    "dcp_recon_index_pages",
+    "dcp_recon_latent_pages",
+    "dcp_reconstruct_reference",
     "dcp_tile_rows",
     "dcp_topk_merge_reference",
     "filter_expand_dcp_blocks",

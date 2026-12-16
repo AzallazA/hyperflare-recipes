@@ -1097,11 +1097,18 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
         total += _dcp_bytes(verification_samples, 64 * world)
         total += _dcp_bytes(verification_samples, 512 * world)
     if config.dcp:
-        dcp_rows = max(config.decode_tokens, 96)
+        dcp_rows = max(config.decode_tokens, 64)
         total += 2 * world * dcp_rows * (DCP_TOPK + DCP_BLOCK_TOPK) * 8 + (512 << 10)
-        # Dedicated AG-only DMA channel for RSA dcp_iq_gather (avoids colliding with aux on prefill_collective).
+        # Dedicated AG-only DMA channel for RSA dcp_iq_gather (only needed if prefill_collective
+        # lacks zero-SM all_gather_to_dst for Active-KV prefill reconstruction).
+        try:
+            from b12x.comm.pcie import DmaAllReduce as _DmaAR
+            _has_recon_ag = callable(getattr(_DmaAR, "all_gather_to_dst", None))
+        except ImportError:
+            _has_recon_ag = False
         if (
-            getattr(config, "row_shard_attention", False)
+            not _has_recon_ag
+            and getattr(config, "row_shard_attention", False)
             and getattr(config, "prefill_chunk_size", 0) >= 768
             and world > 1
             and _dma_all_reduce_capable_target()[0] is not None
@@ -2595,7 +2602,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             from b12x.comm.pcie.pcie_dcp_kv_gather import PCIeDCPKVGather
             from b12x.comm.pcie.pcie_dcp_topk import PCIeDCPTopKOwnerExchange
 
-            dcp_topk_max_rows = max(config.decode_tokens, 96)
+            dcp_topk_max_rows = max(config.decode_tokens, 64)
             dcp_gather_max_rows = max(config.decode_tokens, DCP_GATHER_MAX_ROWS)
             dcp_kv_gather = PCIeDCPKVGather.from_exchange_group(
                 exchange_group=group,
@@ -2639,9 +2646,26 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 dcp_owned_extra.append(dcp_reduction_runtime)
             else:
                 dcp_reduction_runtime = collective
+            dcp_recon_runtime = (
+                prefill_collective
+                if (
+                    prefill_collective is not None
+                    and callable(getattr(prefill_collective, "all_gather_to_dst", None))
+                    and coordinator is not None
+                    and not coordinator.spans_hosts
+                )
+                else None
+            )
+            dcp_identity_page_table = persistent_copy(
+                torch.arange(blocks * shard.world_size, dtype=torch.int32, device=device).view(
+                    1, blocks * shard.world_size
+                )
+            )
+            record_numeric_tensor(dcp_identity_page_table)
             dcp_iq_gather_runtime = None
             if (
-                coordinator is not None
+                dcp_recon_runtime is None
+                and coordinator is not None
                 and not coordinator.spans_hosts
                 and config.row_shard_attention
                 and config.prefill_chunk_size >= 768
@@ -2681,6 +2705,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 local_flat_slots=dcp_local_flat_slots,
                 iq_gather_runtime=dcp_iq_gather_runtime,
                 owned_extra_runtimes=tuple(dcp_owned_extra),
+                recon_runtime=dcp_recon_runtime,
+                identity_page_table=dcp_identity_page_table,
             )
         engram_readiness = (
             None if (policy is not None and policy.prefill.engram_no_readiness_barrier) else collective

@@ -82,16 +82,23 @@ from .dcp import (
     DCP_GATHER_INDEXED_PAGE_SIZE,
     DCP_GROUP_BLOCKS,
     DCP_PREFILL_TILE_ROWS,
+    DCP_RECON_MIN_TOKENS,
+    DCP_RECON_R1_MAX_SUPERPAGES,
     DCP_RSA_TILE_ROWS,
     GROUP_TOKENS,
+    INDEX_RECORD_BYTES,
     LOCAL_PAGE_TOKENS,
     NVFP4_LATENT_RECORD_BYTES,
     PreparedDCPKVGather,
+    PreparedDCPKVReconstruct,
     PreparedDCPTopK,
     as_compressed_mla_kv_view,
     dcp_force_newest_rows,
+    dcp_global_record_counts,
     dcp_local_record_counts,
     dcp_local_slots,
+    dcp_recon_index_pages,
+    dcp_recon_latent_pages,
     dcp_tile_rows,
     filter_expand_dcp_blocks_tensor,
     group_records_for_ratio,
@@ -2322,7 +2329,9 @@ class IndexSideChain:
         from hyperflare_recipes.components.side_streams import register
 
         self.attention = attention
-        self.emit_scores = bool(getattr(attention, "dcp_enabled", False))
+        self.emit_scores = bool(
+            getattr(attention, "dcp_enabled", False) and not getattr(attention, "dcp_prefill_recon", False)
+        )
         compressor = None if attention.global_kv is None else attention.global_kv.compressor
         self.compressor = compressor if compressor is not None and compressor.ratio == 2 else None
         self.gates_task = None if self.compressor is None else register(self._run_gates, self.PURPOSE, device)
@@ -2334,6 +2343,7 @@ class IndexSideChain:
             and attention.global_kv is None
             and attention.concurrent_query is None
             and not getattr(attention, "row_shard_attention", False)
+            and not getattr(attention, "dcp_prefill_recon", False)
             and getattr(attention, "shard_rows", None) is None
         )
         self.selector_query_task = (
@@ -2732,11 +2742,17 @@ class PreparedAttention:
     shard_rows = None
     dcp_context = None
     dcp_enabled = False
+    dcp_prefill_recon = False
     dcp_tiled_mla = False
     dcp_mla_tile_rows = 0
     dcp_gather_rows = 0
     dcp_gather_slot = 0
     dcp_latent_cache = None
+    dcp_latent_recon = None
+    dcp_index_recon = None
+    dcp_recon_latent_pages = 0
+    dcp_recon_index_pages = 0
+    _dcp_identity_page_table = None
     dcp_topk_512 = None
     dcp_topk_2048 = None
     dcp_kv_gather = None
@@ -2878,7 +2894,32 @@ class PreparedAttention:
             prefix_tokens = self.half_tokens if pipelined_mode == "full" else tokens
             mla_tokens = self.half_tokens if pipelined_mode in ("full", "mla_wo") else tokens
             window_tokens = prefix_tokens
-        if self.dcp_enabled:
+        max_superpages = int(metadata.page_table.shape[1]) if self.dcp_enabled else 0
+        self.dcp_prefill_recon = bool(
+            self.dcp_enabled
+            and mode == "prefill"
+            and int(metadata.page_table.shape[0]) == 1
+            and tokens >= DCP_RECON_MIN_TOKENS
+            and getattr(self.dcp_context, "recon_runtime", None) is not None
+            and (self.ratio == 2 or max_superpages <= DCP_RECON_R1_MAX_SUPERPAGES)
+        )
+        if self.dcp_prefill_recon:
+            self.dcp_tiled_mla = False
+            self.dcp_mla_tile_rows = mla_tokens
+            self.dcp_gather_rows = 0
+            self.dcp_recon_latent_pages = dcp_recon_latent_pages(max_superpages, self.ratio, self.dcp_degree)
+            self.dcp_recon_index_pages = dcp_recon_index_pages(max_superpages, self.dcp_degree)
+            id_pt = getattr(self.dcp_context, "identity_page_table", None)
+            if id_pt is not None and int(id_pt.shape[1]) >= self.dcp_recon_index_pages:
+                self._dcp_identity_page_table = id_pt[:, : self.dcp_recon_index_pages]
+            else:
+                self._dcp_identity_page_table = persistent_copy(
+                    torch.arange(self.dcp_recon_index_pages, dtype=torch.int32, device=device).view(
+                        1, self.dcp_recon_index_pages
+                    )
+                )
+                record_numeric_tensor(self._dcp_identity_page_table)
+        elif self.dcp_enabled:
             if self.row_shard_attention:
                 self.dcp_tiled_mla = True
                 self.dcp_mla_tile_rows = dcp_tile_rows(self.shard_tokens, DCP_RSA_TILE_ROWS)
@@ -3283,21 +3324,30 @@ class PreparedAttention:
             candidate_source = self.candidate_source
             if layer >= candidate_source and scratch.candidates.shape[0] < idx_tokens:
                 raise ValueError("hierarchical selection exceeds candidate row capacity")
-            rsa_dcp = bool(self.dcp_enabled and self.row_shard_attention)
+            rsa_dcp = bool(self.dcp_enabled and self.row_shard_attention and not self.dcp_prefill_recon)
+            dcp_local_merge = bool(self.dcp_enabled and not self.dcp_prefill_recon)
             selector_rows = self.half_tokens if rsa_dcp else idx_tokens
             index_page_size = 128 // self.ratio
-            width_cap = metadata.page_table.shape[1] * index_page_size
+            width_cap = (
+                self.dcp_recon_index_pages * index_page_size
+                if self.dcp_prefill_recon
+                else metadata.page_table.shape[1] * index_page_size
+            )
             num_requests = metadata.page_table.shape[0]
-            self.use_request_page_table = _should_use_request_page_table(
-                mode=mode,
-                row_shard_attention=self.row_shard_attention,
-                layer=layer,
-                candidate_source=candidate_source,
-                idx_tokens=selector_rows,
-                num_requests=num_requests,
-                width_cap=width_cap,
-                page_table_stride0=metadata.page_table.stride(0),
-                indexer_query_rows_limit=self.indexer_query_rows,
+            self.use_request_page_table = (
+                False
+                if self.dcp_prefill_recon
+                else _should_use_request_page_table(
+                    mode=mode,
+                    row_shard_attention=self.row_shard_attention,
+                    layer=layer,
+                    candidate_source=candidate_source,
+                    idx_tokens=selector_rows,
+                    num_requests=num_requests,
+                    width_cap=width_cap,
+                    page_table_stride0=metadata.page_table.stride(0),
+                    indexer_query_rows_limit=self.indexer_query_rows,
+                )
             )
             self.index_query_uses_norm_quant = bool(
                 use_b12x_mxfp8 and self.norm_quant is not None
@@ -3358,6 +3408,17 @@ class PreparedAttention:
                 if rsa_dcp
                 else scratch.selected
             )
+            recon_index_example = (
+                declaration_tensor(
+                    examples,
+                    "attention.dcp_recon_index",
+                    (self.dcp_recon_index_pages, index_page_size * INDEX_RECORD_BYTES),
+                    torch.uint8,
+                    device,
+                )
+                if self.dcp_prefill_recon
+                else None
+            )
             for first in range(0, selector_rows, self.indexer_query_rows):
                 last = min(selector_rows, first + self.indexer_query_rows)
                 chunk_rows = last - first
@@ -3373,7 +3434,7 @@ class PreparedAttention:
                         counts=scratch.candidate_counts[first:last],
                     )
                 dcp_sel_kwargs = {}
-                if self.dcp_enabled:
+                if dcp_local_merge:
                     dcp_sel_kwargs["output_scores"] = declaration_tensor(
                         examples, "attention.dcp_scores", (chunk_rows, 512), torch.float32, device,
                     )
@@ -3393,10 +3454,17 @@ class PreparedAttention:
                                 examples, "attention.dcp_fnr", (chunk_rows,), torch.int32, device,
                             )
                         )
+                elif self.dcp_prefill_recon:
+                    dcp_sel_kwargs["select_cache"] = recon_index_example
+                decl_pages = (
+                    self._dcp_identity_page_table.expand(chunk_rows, -1)
+                    if self.dcp_prefill_recon
+                    else (metadata.page_table if self.use_request_page_table else self.page_table[first:last])
+                )
                 selector = PreparedMXFP4Indexer(
                     sel_iq_buf[first:last], sel_iw_buf[first:last],
                     pool.pages[f"layer{self.source.layer}.index_page"],
-                    metadata.page_table if self.use_request_page_table else self.page_table[first:last],
+                    decl_pages,
                     self.lengths[first:last], self.active_width, sel_out_buf[first:last],
                     page_size=index_page_size, session=session, name=f"{name}.index{first}", workspace=workspace,
                     mode="prefill" if mode == "prefill" else "decode",
@@ -3407,7 +3475,7 @@ class PreparedAttention:
                     **dcp_sel_kwargs,
                 )
                 self.selectors.append(selector)
-            if self.dcp_enabled:
+            if dcp_local_merge:
                 self.dcp_topk_512 = PreparedDCPTopK(
                     selector_rows,
                     512,
@@ -3436,7 +3504,37 @@ class PreparedAttention:
                         examples=examples,
                     )
 
-        if self.dcp_enabled:
+        if self.dcp_prefill_recon:
+            if self.global_kv is not None:
+                recon_half = self.half_tokens if self.row_shard_attention else 0
+                self.dcp_latent_recon = PreparedDCPKVReconstruct(
+                    max_superpages=max_superpages,
+                    ratio=self.ratio,
+                    record_bytes=NVFP4_LATENT_RECORD_BYTES,
+                    world_size=self.dcp_degree,
+                    runtime=self.dcp_context.recon_runtime,
+                    session=session,
+                    coordinator=self.dcp_context.coordinator,
+                    name=f"{name}.dcp_latent_recon",
+                    device=device,
+                    half_tokens=recon_half,
+                    examples=examples,
+                )
+                if self.selectors:
+                    self.dcp_index_recon = PreparedDCPKVReconstruct(
+                        max_superpages=max_superpages,
+                        ratio=self.ratio,
+                        record_bytes=INDEX_RECORD_BYTES,
+                        world_size=self.dcp_degree,
+                        runtime=self.dcp_context.recon_runtime,
+                        session=session,
+                        coordinator=self.dcp_context.coordinator,
+                        name=f"{name}.dcp_index_recon",
+                        device=device,
+                        half_tokens=recon_half,
+                        examples=examples,
+                    )
+        elif self.dcp_enabled:
             if self.dcp_tiled_mla:
                 self.dcp_kv_gather_tiles = (
                     PreparedDCPKVGather(
@@ -3488,7 +3586,29 @@ class PreparedAttention:
             and "request_ids" in inspect.signature(PreparedCompressedMLA.__call__).parameters
         )
         dcp_mla_rows = self.dcp_mla_tile_rows
-        if self.dcp_enabled:
+        if self.dcp_prefill_recon:
+            dcp_kv_example = declaration_tensor(
+                examples,
+                "attention.dcp_recon_kv",
+                (self.dcp_recon_latent_pages, DCP_GATHER_INDEXED_PAGE_SIZE * NVFP4_LATENT_RECORD_BYTES),
+                torch.uint8,
+                device,
+            )
+            dcp_idx_example = declaration_tensor(
+                examples,
+                "attention.dcp_recon_idx",
+                (dcp_mla_rows, 512),
+                torch.int32,
+                device,
+            )
+            indexed = dict(
+                indexed=dcp_kv_example,
+                indexed_indices=dcp_idx_example,
+                indexed_lengths=self.index_lengths[:dcp_mla_rows],
+                page_table=None,
+                indexed_page_size=DCP_GATHER_INDEXED_PAGE_SIZE,
+            )
+        elif self.dcp_enabled:
             dcp_kv_example = declaration_tensor(
                 examples,
                 "attention.dcp_gathered_kv",
@@ -4158,7 +4278,7 @@ class PreparedAttention:
             win_idx = torch.index_select(indices.window_indices, 0, shard_rows)
             win_len = torch.index_select(indices.window_lengths, 0, shard_rows)
         if self.ratio:
-            if self.dcp_enabled:
+            if self.dcp_enabled and not self.dcp_prefill_recon:
                 if isinstance(selected, tuple):
                     idx_sel = selected[half_idx]
                 elif selected.shape[0] == self.half_tokens:
@@ -4200,7 +4320,8 @@ class PreparedAttention:
         return win_idx, win_len, idx_sel, idx_len, pt_sh, req_sh
 
     def _run_mla_block(self, query_block, win_idx, win_len, *, idx_sel, idx_len, pt_sh, req_sh,
-                       window_cache, layer_angles, positions=None):
+                       window_cache, layer_angles, positions=None, indexed=None):
+        idx_kw = {} if indexed is None else {"indexed": indexed}
         if getattr(self, "fused_mxfp8_wo", False):
             pos = self.token_offsets[: query_block.shape[0]] if positions is None else positions
             return self.attention(
@@ -4211,6 +4332,7 @@ class PreparedAttention:
                 window=window_cache,
                 positions=pos,
                 cos_sin_cache=layer_angles,
+                **idx_kw,
             )
         if getattr(self, "mla_fuses_mxfp8_wo", False):
             wo_scratch = self.output_projection.allocate_scratch(query_block.device)
@@ -4220,6 +4342,7 @@ class PreparedAttention:
                 indexed_lengths=idx_len,
                 page_table=pt_sh,
                 window=window_cache,
+                **idx_kw,
                 **({"request_ids": req_sh} if req_sh is not None else {}),
                 **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
                 wo_scratch=wo_scratch,
@@ -4232,6 +4355,7 @@ class PreparedAttention:
             indexed_lengths=idx_len,
             page_table=pt_sh,
             window=window_cache,
+            **idx_kw,
             **({"request_ids": req_sh} if req_sh is not None else {}),
             **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
         )
@@ -4419,7 +4543,7 @@ class PreparedAttention:
 
     def run_shard_mla_only(self, query_shard, window_values_full, metadata, selection, *,
                            indices, window_cache, half_idx, shard_rows, layer_angles, shard_inputs=None,
-                           extra_deps=()):
+                           extra_deps=(), dcp_recon_kv=None):
         """Write full half-chunk SWA KV cache [h, 512], then run rank-local [st, 64, 512] MLA without Wo."""
         if not getattr(self, "row_shard_attention", False):
             raise ValueError("run_shard_mla_only requires row-sharded attention")
@@ -4429,6 +4553,14 @@ class PreparedAttention:
         win_idx, win_len, idx_sel, idx_len, pt_sh, req_sh = self._resolve_shard_mla_inputs(
             metadata, selection, indices=indices, half_idx=half_idx, shard_rows=shard_rows, shard_inputs=shard_inputs,
         )
+        if self.dcp_prefill_recon:
+            return self._run_mla_block(
+                query_shard, win_idx, win_len,
+                idx_sel=idx_sel, idx_len=idx_len, pt_sh=None, req_sh=None,
+                window_cache=window_cache, layer_angles=layer_angles,
+                positions=self.token_offsets[: self.shard_tokens],
+                indexed=dcp_recon_kv,
+            )
         if self.dcp_enabled:
             return self._dcp_run_tiled_mla(
                 query_shard,
@@ -4492,7 +4624,7 @@ class PreparedAttention:
     def run_shard_mla_wo(self, query_shard, window_values_full, metadata, selection, *,
                          indices, window_cache, half_idx, shard_rows, layer_angles, shard_inputs=None,
                          output_weight=None, output_weight_fn=None, split_output_weight_fns=None,
-                         extra_deps=()):
+                         extra_deps=(), dcp_recon_kv=None):
         """Write full half-chunk SWA KV cache [h, 512], then run rank-local [st, 64, 512] MLA + Wo."""
         if not getattr(self, "row_shard_attention", False):
             raise ValueError("run_shard_mla_wo requires row-sharded attention")
@@ -4500,7 +4632,7 @@ class PreparedAttention:
             query_shard, window_values_full, metadata, selection,
             indices=indices, window_cache=window_cache, half_idx=half_idx,
             shard_rows=shard_rows, layer_angles=layer_angles, shard_inputs=shard_inputs,
-            extra_deps=extra_deps,
+            extra_deps=extra_deps, dcp_recon_kv=dcp_recon_kv,
         )
         if output_weight is None and split_output_weight_fns is not None and self.supports_split_wo_wait():
             finish_wo_a_fn, finish_wo_b_fn = split_output_weight_fns[:2]
@@ -4519,10 +4651,12 @@ class PreparedAttention:
     def run_shard_mla_wo_source(self, query_shard, kv_pack_full, iq_sh, iw_sh, metadata, selection, *,
                                 indices, window_cache, half_idx, shard_rows, layer_angles,
                                 pending_compress=None, shard_inputs=None, iq_quant=None,
-                                output_weight=None, output_weight_fn=None, split_output_weight_fns=None):
+                                output_weight=None, output_weight_fn=None, split_output_weight_fns=None,
+                                dcp_recon_kv=None, dcp_recon_index=None, after_recon_fn=None, recon_deps=()):
         """Compress half-chunk global KV, run rank-local MXFP4 selection, then run MLA + Wo."""
         if not getattr(self, "row_shard_attention", False):
             raise ValueError("run_shard_mla_wo_source requires row-sharded attention")
+        kv_commit_dep = None
         if self.global_kv is not None:
             geometry = indices.compressed(self.ratio)
             if isinstance(kv_pack_full, tuple):
@@ -4539,15 +4673,93 @@ class PreparedAttention:
                 window_values_full = kv_pack_full[:, :512].contiguous()
                 values_half = kv_pack_full[:, 512:1024].contiguous()
                 gates_half = None
-            self.global_kv.run_half(
+            kv_commit_dep = self.global_kv.run_half(
                 values_half, gates_half, self.selectors[0], metadata, geometry,
                 half_idx=half_idx, pending=pending_compress, angles=indices.angles[(True, self.ratio)],
             )
         else:
             window_values_full = kv_pack_full[0] if isinstance(kv_pack_full, tuple) else kv_pack_full
+        if self.dcp_prefill_recon and self.dcp_latent_recon is not None:
+            h = self.half_tokens
+            sl = slice(0, h) if half_idx == 0 else slice(h, 2 * h)
+            base_deps = tuple(d for d in (kv_commit_dep, window_values_full, self.dcp_latent_cache, *recon_deps) if d is not None)
+            if half_idx == 0:
+                recon_dep = self.dcp_latent_recon.reconstruct_full(
+                    self.dcp_latent_cache,
+                    metadata.page_table,
+                    metadata.positions[:h],
+                    dcp_recon_kv,
+                    dependencies=base_deps,
+                )
+                if self.dcp_index_recon is not None:
+                    recon_dep = self.dcp_index_recon.reconstruct_full(
+                        self.selectors[0].cache,
+                        metadata.page_table,
+                        metadata.positions[:h],
+                        dcp_recon_index,
+                        dependencies=(recon_dep, self.selectors[0].cache),
+                    )
+            else:
+                recon_dep = self.dcp_latent_recon.reconstruct_half_b(
+                    self.dcp_latent_cache,
+                    metadata.page_table,
+                    metadata.positions[sl],
+                    dcp_recon_kv,
+                    dependencies=(*base_deps, dcp_recon_kv),
+                )
+                if self.dcp_index_recon is not None:
+                    recon_dep = self.dcp_index_recon.reconstruct_half_b(
+                        self.selectors[0].cache,
+                        metadata.page_table,
+                        metadata.positions[sl],
+                        dcp_recon_index,
+                        dependencies=(recon_dep, self.selectors[0].cache, dcp_recon_index),
+                    )
+            if after_recon_fn is not None:
+                after_recon_fn(recon_dep)
+        elif after_recon_fn is not None:
+            after_recon_fn(window_values_full)
         if self.selectors:
             geometry = indices.compressed(self.ratio)
-            if self.dcp_enabled:
+            if self.dcp_prefill_recon:
+                h = self.half_tokens
+                pos_sh = torch.index_select(metadata.positions, 0, shard_rows)
+                len_sh = dcp_global_record_counts(pos_sh, self.ratio)
+                active_pos = metadata.positions[:h] if half_idx == 0 else metadata.positions
+                active = dcp_global_record_counts(active_pos, self.ratio).amax().view(1)
+                step = self.indexer_query_rows
+                quantized_list = iq_quant
+                if quantized_list is None and len(self.selectors) > 1 and iq_sh is not None and iq_sh.is_cuda:
+                    iq_rows = iq_sh.shape[0]
+                    q_mxfp4_all = torch.empty((iq_rows, 32, 64), dtype=torch.uint8, device=iq_sh.device)
+                    q_scales_all = torch.empty((iq_rows, 32, 4), dtype=torch.uint8, device=iq_sh.device)
+                    _index_quantize(iq_sh, q_mxfp4_all, q_scales_all, self.selectors[0].plan.handle)
+                    quantized_list = tuple(
+                        (
+                            q_mxfp4_all[i * step : min(iq_rows, (i + 1) * step)],
+                            q_scales_all[i * step : min(iq_rows, (i + 1) * step)],
+                        )
+                        for i in range(len(self.selectors))
+                    )
+                sel_dev = iw_sh.device if iq_sh is None else iq_sh.device
+                sel_rows = self.shard_tokens if iq_sh is None else iq_sh.shape[0]
+                sel_sh = torch.empty((sel_rows, 512), dtype=torch.int32, device=sel_dev)
+                for ordinal, selector in enumerate(self.selectors):
+                    first = ordinal * step
+                    last = min(self.shard_tokens, first + step)
+                    selector_pages = self._dcp_identity_page_table.expand(last - first, -1)
+                    selector(
+                        None if iq_sh is None else iq_sh[first:last],
+                        iw_sh[first:last],
+                        selector_pages,
+                        len_sh[first:last],
+                        active,
+                        quantized=None if quantized_list is None else quantized_list[ordinal],
+                        output=sel_sh[first:last],
+                        cache=dcp_recon_index,
+                    )
+                half_selection = (sel_sh, selection[1], selection[2])
+            elif self.dcp_enabled:
                 h = self.half_tokens
                 sl = slice(0, h) if half_idx == 0 else slice(h, 2 * h)
                 quantized_list, iw_full = self._dcp_gather_rsa_index_queries(
@@ -4675,6 +4887,7 @@ class PreparedAttention:
             query_shard, window_values_full, metadata, half_selection,
             indices=indices, window_cache=window_cache, half_idx=half_idx,
             shard_rows=shard_rows, layer_angles=layer_angles, shard_inputs=shard_inputs,
+            dcp_recon_kv=dcp_recon_kv,
             **({} if output_weight is None else {"output_weight": output_weight}),
             **({} if output_weight_fn is None else {"output_weight_fn": output_weight_fn}),
             **({} if split_output_weight_fns is None else {"split_output_weight_fns": split_output_weight_fns}),
@@ -4682,7 +4895,7 @@ class PreparedAttention:
         return att_sh, sel_sh
 
     def run_half(self, source_half, metadata, selection, *, indices, window_cache, half_idx,
-                 pad_rows=None, qkv_encoded_bases=None, extra_deps=()):
+                 pad_rows=None, qkv_encoded_bases=None, extra_deps=(), dcp_recon_kv=None):
         """Run one half-chunk [h, 5120] through QKV, SWA cache write, MLA, and Wo."""
         m = metadata
         h = self.half_tokens
@@ -4727,41 +4940,32 @@ class PreparedAttention:
         self.window_writer(window_values, indices.window_slots[sl], cache=window_cache)
         selected, sel_cands, sel_counts = selection
         geometry = indices.compressed(self.ratio) if self.ratio else None
-        if self.dcp_enabled:
-            if self.dcp_tiled_mla:
-                tiled_deps = (sel_cands, sel_counts) if (sel_cands is not None and sel_counts is not None) else ()
-                attended = self._dcp_run_tiled_mla(
-                    query,
-                    indices.window_indices[sl],
-                    indices.window_lengths[sl],
-                    global_selected=selected[sl],
-                    idx_len=geometry.index_lengths[sl],
-                    metadata=m,
-                    window_cache=window_cache,
-                    layer_angles=layer_angles,
-                    row_slice=sl,
-                    extra_deps=(*tiled_deps, *extra_deps),
-                )
-            else:
-                attended = self.attention(
-                    query, indices.window_indices[sl], indices.window_lengths[sl],
-                    indexed=self.dcp_consumer_kv_view,
-                    indexed_indices=selected[sl],
-                    indexed_lengths=geometry.index_lengths[sl],
-                    page_table=None,
-                    window=window_cache,
-                    **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
-                )
+        if self.dcp_enabled and self.dcp_tiled_mla:
+            tiled_deps = (sel_cands, sel_counts) if (sel_cands is not None and sel_counts is not None) else ()
+            attended = self._dcp_run_tiled_mla(
+                query,
+                indices.window_indices[sl],
+                indices.window_lengths[sl],
+                global_selected=selected[sl],
+                idx_len=geometry.index_lengths[sl],
+                metadata=m,
+                window_cache=window_cache,
+                layer_angles=layer_angles,
+                row_slice=sl,
+                extra_deps=(*tiled_deps, *extra_deps),
+            )
             return self.output_projection(
                 attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles,
                 **({} if pad_rows is None else {"pad_rows": pad_rows}),
             )
+        dcp_kv = (dcp_recon_kv if self.dcp_prefill_recon else self.dcp_consumer_kv_view) if self.dcp_enabled else None
         if getattr(self, "fused_mxfp8_wo", False):
             _, output = self._attend_and_project(
                 query, indices.window_indices[sl], indices.window_lengths[sl],
+                indexed=dcp_kv,
                 indexed_indices=selected[sl] if self.ratio else None,
                 indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
-                page_table=m.token_page_table[sl] if self.ratio else None,
+                page_table=None if self.dcp_enabled else (m.token_page_table[sl] if self.ratio else None),
                 window=window_cache,
                 positions=self.token_offsets[:h],
                 layer_angles=layer_angles,
@@ -4775,11 +4979,12 @@ class PreparedAttention:
             wo_scratch = self.output_projection.allocate_scratch(query.device)
             self.attention(
                 query, indices.window_indices[sl], indices.window_lengths[sl],
+                indexed=dcp_kv,
                 indexed_indices=selected[sl] if self.ratio else None,
                 indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
-                page_table=None if already_mapped else ((m.page_table if use_req_pt else m.token_page_table[sl]) if self.ratio else None),
+                page_table=None if (self.dcp_enabled or already_mapped) else ((m.page_table if use_req_pt else m.token_page_table[sl]) if self.ratio else None),
                 window=window_cache,
-                **({"request_ids": m.requests[sl].to(torch.int32).contiguous()} if (self.ratio and use_req_pt and not already_mapped) else {}),
+                **({"request_ids": m.requests[sl].to(torch.int32).contiguous()} if (not self.dcp_enabled and self.ratio and use_req_pt and not already_mapped) else {}),
                 **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
                 wo_scratch=wo_scratch,
                 wo_handle=self.output_projection.plan.handle,
@@ -4788,11 +4993,12 @@ class PreparedAttention:
             return self.output_projection.run_prequantized(wo_scratch, pad_rows=pad_rows)
         attended = self.attention(
             query, indices.window_indices[sl], indices.window_lengths[sl],
+            indexed=dcp_kv,
             indexed_indices=selected[sl] if self.ratio else None,
             indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
-            page_table=None if already_mapped else ((m.page_table if use_req_pt else m.token_page_table[sl]) if self.ratio else None),
+            page_table=None if (self.dcp_enabled or already_mapped) else ((m.page_table if use_req_pt else m.token_page_table[sl]) if self.ratio else None),
             window=window_cache,
-            **({"request_ids": m.requests[sl].to(torch.int32).contiguous()} if (self.ratio and use_req_pt and not already_mapped) else {}),
+            **({"request_ids": m.requests[sl].to(torch.int32).contiguous()} if (not self.dcp_enabled and self.ratio and use_req_pt and not already_mapped) else {}),
             **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
         )
         return self.output_projection(
@@ -4800,7 +5006,8 @@ class PreparedAttention:
             **({} if pad_rows is None else {"pad_rows": pad_rows}),
         )
 
-    def run_prefix(self, source, metadata, selection, *, indices, window_cache=None):
+    def run_prefix(self, source, metadata, selection, *, indices, window_cache=None,
+                   dcp_recon_kv=None, dcp_recon_index=None):
         """Run full-chunk QKV, window write, global KV compression, and indexer before half-MLA."""
         m = metadata
         if window_cache is None:
@@ -4855,6 +5062,30 @@ class PreparedAttention:
                     **({} if kv_gates is None else {"gates": kv_gates}),
                     angles=indices.angles[(True, self.ratio)],
                 )
+            if self.dcp_prefill_recon and self.dcp_latent_recon is not None:
+                base_deps = tuple(
+                    d for d in (self.dcp_latent_cache, self.selectors[0].cache if self.selectors else None, query)
+                    if d is not None
+                )
+                recon_dep = self.dcp_latent_recon.reconstruct_full(
+                    self.dcp_latent_cache,
+                    m.page_table,
+                    m.positions,
+                    dcp_recon_kv,
+                    dependencies=base_deps,
+                )
+                if self.dcp_index_recon is not None:
+                    if dcp_recon_index is None:
+                        dcp_recon_index = torch.empty(
+                            self.dcp_index_recon.dst_shape, dtype=torch.uint8, device=source.device,
+                        )
+                    self.dcp_index_recon.reconstruct_full(
+                        self.selectors[0].cache,
+                        m.page_table,
+                        m.positions,
+                        dcp_recon_index,
+                        dependencies=(recon_dep, self.selectors[0].cache),
+                    )
             if self.selectors:
                 quantized_list = None
                 if side is None:
@@ -4867,7 +5098,13 @@ class PreparedAttention:
                     index_dep = query if records is None else (records[1] if records[1] is not None else records[0])
                     index_query, index_weights, quantized_list = self.index_side.finish(side, index_dep)
                 candidate_outputs, count_outputs = [], []
-                pages, lengths = m.token_page_table, geometry.lengths
+                if self.dcp_prefill_recon:
+                    pages = self._dcp_identity_page_table
+                    lengths = dcp_global_record_counts(m.positions, self.ratio)
+                    active_w = lengths.amax().view(1)
+                else:
+                    pages, lengths = m.token_page_table, geometry.lengths
+                    active_w = geometry.active_width
                 step = self.indexer_query_rows
                 if quantized_list is None and len(self.selectors) > 1 and index_query.is_cuda:
                     iq_rows = index_query.shape[0]
@@ -4882,9 +5119,10 @@ class PreparedAttention:
                         for i in range(len(self.selectors))
                     )
                 selected = torch.empty((index_query.shape[0], 512), dtype=torch.int32, device=source.device)
+                dcp_local_merge = bool(self.dcp_enabled and not self.dcp_prefill_recon)
                 selected_scores = (
                     torch.empty((index_query.shape[0], 512), dtype=torch.float32, device=source.device)
-                    if self.dcp_enabled
+                    if dcp_local_merge
                     else None
                 )
                 use_request_pt = getattr(self, "use_request_page_table", False)
@@ -4903,22 +5141,28 @@ class PreparedAttention:
                     first = ordinal * step
                     last = min(index_query.shape[0], first + step)
                     use_req = use_request_pt and getattr(selector, "uses_multiquery", False)
-                    selector_pages = m.page_table if use_req else pages[first:last]
-                    request_mapping = {"query_start_loc": m.query_start_loc} if use_req else {}
+                    if self.dcp_prefill_recon:
+                        selector_pages = pages.expand(last - first, -1)
+                        request_mapping = {}
+                    else:
+                        selector_pages = m.page_table if use_req else pages[first:last]
+                        request_mapping = {"query_start_loc": m.query_start_loc} if use_req else {}
                     dcp_call_kw = {}
-                    if self.dcp_enabled:
+                    if dcp_local_merge:
                         dcp_call_kw["output_scores"] = selected_scores[first:last]
                         if is_producer:
                             dcp_call_kw["force_newest_rows"] = indices.force_newest_rows[first:last]
+                    elif self.dcp_prefill_recon:
+                        dcp_call_kw["cache"] = dcp_recon_index
                     result = selector(
                         index_query[first:last], index_weights[first:last],
-                        selector_pages, lengths[first:last], geometry.active_width,
+                        selector_pages, lengths[first:last], active_w,
                         candidates=candidates[first:last] if uses_cands else None,
                         counts=candidate_counts[first:last] if uses_cands else None,
                         quantized=None if quantized_list is None else quantized_list[ordinal],
                         output=selected[first:last], **request_mapping, **dcp_call_kw,
                     )
-                    if self.dcp_enabled and is_producer:
+                    if dcp_local_merge and is_producer:
                         _, _, next_candidates, next_counts, blk_idx, blk_sc = result
                         candidate_outputs.append(next_candidates)
                         count_outputs.append(next_counts)
@@ -4928,7 +5172,7 @@ class PreparedAttention:
                         result, next_candidates, next_counts = result
                         candidate_outputs.append(next_candidates)
                         count_outputs.append(next_counts)
-                if self.dcp_enabled:
+                if dcp_local_merge:
                     local_blk_idx = (
                         (blk_idx_outputs[0] if len(blk_idx_outputs) == 1 else torch.cat(blk_idx_outputs, dim=0))
                         if is_producer else None
@@ -4962,47 +5206,39 @@ class PreparedAttention:
             self.window_writer(window_values, indices.window_slots, cache=window_cache)
         return (query, window_cache, records, (selected, candidates, candidate_counts), geometry, layer_angles)
 
-    def run_mla_wo_half(self, prefix_state, metadata, *, indices, half_idx, pad_rows=None, extra_deps=()):
+    def run_mla_wo_half(self, prefix_state, metadata, *, indices, half_idx, pad_rows=None, extra_deps=(),
+                        dcp_recon_kv=None):
         """Run one half-chunk [h, ...] of MLA + Wo using state produced by ``run_prefix``."""
         query, window_cache, _, selection, geometry, layer_angles = prefix_state
         selected, sel_cands, sel_counts = selection
         h = self.half_tokens
         sl = slice(0, h) if half_idx == 0 else slice(h, 2 * h)
-        if self.dcp_enabled:
-            if self.dcp_tiled_mla:
-                tiled_deps = (sel_cands, sel_counts) if (sel_cands is not None and sel_counts is not None) else ()
-                attended = self._dcp_run_tiled_mla(
-                    query[sl],
-                    indices.window_indices[sl],
-                    indices.window_lengths[sl],
-                    global_selected=selected[sl],
-                    idx_len=geometry.index_lengths[sl],
-                    metadata=metadata,
-                    window_cache=window_cache,
-                    layer_angles=layer_angles[sl],
-                    row_slice=sl,
-                    extra_deps=(*tiled_deps, *extra_deps),
-                )
-            else:
-                attended = self.attention(
-                    query[sl], indices.window_indices[sl], indices.window_lengths[sl],
-                    indexed=self.dcp_consumer_kv_view,
-                    indexed_indices=selected[sl],
-                    indexed_lengths=geometry.index_lengths[sl],
-                    page_table=None,
-                    window=window_cache,
-                    **({"q_angles": layer_angles[sl]} if self.mla_fused_q_rope else {}),
-                )
+        if self.dcp_enabled and self.dcp_tiled_mla:
+            tiled_deps = (sel_cands, sel_counts) if (sel_cands is not None and sel_counts is not None) else ()
+            attended = self._dcp_run_tiled_mla(
+                query[sl],
+                indices.window_indices[sl],
+                indices.window_lengths[sl],
+                global_selected=selected[sl],
+                idx_len=geometry.index_lengths[sl],
+                metadata=metadata,
+                window_cache=window_cache,
+                layer_angles=layer_angles[sl],
+                row_slice=sl,
+                extra_deps=(*tiled_deps, *extra_deps),
+            )
             return self.output_projection(
                 attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles[sl],
                 **({} if pad_rows is None else {"pad_rows": pad_rows}),
             )
+        dcp_kv = (dcp_recon_kv if self.dcp_prefill_recon else self.dcp_consumer_kv_view) if self.dcp_enabled else None
         if getattr(self, "fused_mxfp8_wo", False):
             _, output = self._attend_and_project(
                 query[sl], indices.window_indices[sl], indices.window_lengths[sl],
+                indexed=dcp_kv,
                 indexed_indices=selected[sl] if self.ratio else None,
                 indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
-                page_table=metadata.token_page_table[sl] if self.ratio else None,
+                page_table=None if self.dcp_enabled else (metadata.token_page_table[sl] if self.ratio else None),
                 window=window_cache,
                 positions=self.token_offsets[:h],
                 layer_angles=layer_angles[sl],
@@ -5016,11 +5252,12 @@ class PreparedAttention:
             wo_scratch = self.output_projection.allocate_scratch(query.device)
             self.attention(
                 query[sl], indices.window_indices[sl], indices.window_lengths[sl],
+                indexed=dcp_kv,
                 indexed_indices=selected[sl] if self.ratio else None,
                 indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
-                page_table=None if already_mapped else ((metadata.page_table if use_req_pt else metadata.token_page_table[sl]) if self.ratio else None),
+                page_table=None if (self.dcp_enabled or already_mapped) else ((metadata.page_table if use_req_pt else metadata.token_page_table[sl]) if self.ratio else None),
                 window=window_cache,
-                **({"request_ids": metadata.requests[sl].to(torch.int32).contiguous()} if (self.ratio and use_req_pt and not already_mapped) else {}),
+                **({"request_ids": metadata.requests[sl].to(torch.int32).contiguous()} if (not self.dcp_enabled and self.ratio and use_req_pt and not already_mapped) else {}),
                 **({"q_angles": layer_angles[sl]} if self.mla_fused_q_rope else {}),
                 wo_scratch=wo_scratch,
                 wo_handle=self.output_projection.plan.handle,
@@ -5029,11 +5266,12 @@ class PreparedAttention:
             return self.output_projection.run_prequantized(wo_scratch, pad_rows=pad_rows)
         attended = self.attention(
             query[sl], indices.window_indices[sl], indices.window_lengths[sl],
+            indexed=dcp_kv,
             indexed_indices=selected[sl] if self.ratio else None,
             indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
-            page_table=None if already_mapped else ((metadata.page_table if use_req_pt else metadata.token_page_table[sl]) if self.ratio else None),
+            page_table=None if (self.dcp_enabled or already_mapped) else ((metadata.page_table if use_req_pt else metadata.token_page_table[sl]) if self.ratio else None),
             window=window_cache,
-            **({"request_ids": metadata.requests[sl].to(torch.int32).contiguous()} if (self.ratio and use_req_pt and not already_mapped) else {}),
+            **({"request_ids": metadata.requests[sl].to(torch.int32).contiguous()} if (not self.dcp_enabled and self.ratio and use_req_pt and not already_mapped) else {}),
             **({"q_angles": layer_angles[sl]} if self.mla_fused_q_rope else {}),
         )
         return self.output_projection(
@@ -5043,18 +5281,19 @@ class PreparedAttention:
 
     def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
                  mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-                 prequant_qkv_bases=None, shard_inputs=None):
+                 prequant_qkv_bases=None, shard_inputs=None, dcp_recon_kv=None, dcp_recon_index=None):
         enc_bases = qkv_encoded_bases if qkv_encoded_bases is not None else prequant_qkv_bases
         output, records, selection, _ = self._run(
             source, metadata, selection, indices=indices, replay_start=replay_start,
             window_cache=window_cache, mma_pads=mma_pads, pad_rows=pad_rows,
             after_q_b=after_q_b, qkv_encoded_bases=enc_bases, shard_inputs=shard_inputs,
+            dcp_recon_kv=dcp_recon_kv, dcp_recon_index=dcp_recon_index,
         )
         return output, records, selection
 
     def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
              mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-             prequant_qkv_bases=None, shard_inputs=None):
+             prequant_qkv_bases=None, shard_inputs=None, dcp_recon_kv=None, dcp_recon_index=None):
         if prequant_qkv_bases is None:
             prequant_qkv_bases = qkv_encoded_bases
         m = metadata
@@ -5262,7 +5501,11 @@ class PreparedAttention:
 
         dependency = query if (swa_written and side_runs_selector) else window_cache
         selected, candidates, candidate_counts = selection
-        dcp_gathered_kv = self.dcp_consumer_kv_view if (self.dcp_enabled and not self.dcp_tiled_mla) else None
+        dcp_gathered_kv = (
+            dcp_recon_kv
+            if self.dcp_prefill_recon
+            else (self.dcp_consumer_kv_view if (self.dcp_enabled and not self.dcp_tiled_mla) else None)
+        )
         obs_selected = selected
         records = None
         joined_query = False
@@ -5294,6 +5537,28 @@ class PreparedAttention:
                     angles=indices.angles[(True, self.ratio)],
                 )
                 global_dep = self.selectors[0].cache
+            if self.dcp_prefill_recon and self.dcp_latent_recon is not None:
+                base_deps = tuple(d for d in (self.dcp_latent_cache, global_dep, dependency) if d is not None)
+                recon_dep = self.dcp_latent_recon.reconstruct_full(
+                    self.dcp_latent_cache,
+                    m.page_table,
+                    m.positions,
+                    dcp_recon_kv,
+                    dependencies=base_deps,
+                )
+                if self.dcp_index_recon is not None:
+                    if dcp_recon_index is None:
+                        dcp_recon_index = torch.empty(
+                            self.dcp_index_recon.dst_shape, dtype=torch.uint8, device=source.device,
+                        )
+                    recon_dep = self.dcp_index_recon.reconstruct_full(
+                        self.selectors[0].cache,
+                        m.page_table,
+                        m.positions,
+                        dcp_recon_index,
+                        dependencies=(recon_dep, self.selectors[0].cache),
+                    )
+                global_dep = recon_dep
             if self.selectors:
                 is_producer = (
                     self.is_candidate_producer
@@ -5366,7 +5631,13 @@ class PreparedAttention:
                         )[: source.shape[0]].clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous()
                         if use_req_any else None
                     )
-                    pages_sel, lengths_sel = page_table, lengths
+                    if self.dcp_prefill_recon:
+                        pages_sel = self._dcp_identity_page_table
+                        lengths_sel = dcp_global_record_counts(rank_rows(m.positions), self.ratio)
+                        active_sel = dcp_global_record_counts(m.positions, self.ratio).amax().view(1)
+                    else:
+                        pages_sel, lengths_sel = page_table, lengths
+                        active_sel = geometry.active_width
                     step = self.indexer_query_rows
                     if quantized_list is None and len(self.selectors) > 1 and index_query.is_cuda:
                         iq_rows = index_query.shape[0]
@@ -5395,6 +5666,7 @@ class PreparedAttention:
                         if self.uses_candidates is not None
                         else (self.layer > self.candidate_source)
                     )
+                    dcp_local_merge = bool(self.dcp_enabled and not self.dcp_prefill_recon)
                     outputs, score_outputs, candidate_outputs, count_outputs = [], [], [], []
                     blk_idx_outputs, blk_sc_outputs = [], []
                     for ordinal, selector in enumerate(self.selectors):
@@ -5402,19 +5674,26 @@ class PreparedAttention:
                         last = min(index_query.shape[0], first + step)
                         use_req = use_req_table and getattr(selector, "uses_multiquery", False)
                         dcp_call_kw = {}
-                        if self.dcp_enabled and is_producer:
+                        if dcp_local_merge and is_producer:
                             dcp_call_kw["force_newest_rows"] = rank_rows(indices.force_newest_rows)[first:last]
+                        elif self.dcp_prefill_recon:
+                            dcp_call_kw["cache"] = dcp_recon_index
+                        sel_pages_chunk = (
+                            pages_sel.expand(last - first, -1)
+                            if self.dcp_prefill_recon
+                            else (m.page_table if use_req else pages_sel[first:last])
+                        )
                         result = selector(
                             index_query[first:last], index_weights[first:last],
-                            m.page_table if use_req else pages_sel[first:last],
-                            lengths_sel[first:last], geometry.active_width,
+                            sel_pages_chunk,
+                            lengths_sel[first:last], active_sel,
                             candidates=candidates[first:last] if uses_cands else None,
                             counts=candidate_counts[first:last] if uses_cands else None,
                             quantized=None if quantized_list is None else quantized_list[ordinal],
-                            request_ids=None if not use_req else selector_req_ids[first:last],
+                            request_ids=None if (not use_req or self.dcp_prefill_recon) else selector_req_ids[first:last],
                             **dcp_call_kw,
                         )
-                        if self.dcp_enabled and is_producer:
+                        if dcp_local_merge and is_producer:
                             out_idx, out_sc, next_candidates, next_counts, blk_idx, blk_sc = result
                             outputs.append(out_idx)
                             score_outputs.append(out_sc)
@@ -5422,7 +5701,7 @@ class PreparedAttention:
                             count_outputs.append(next_counts)
                             blk_idx_outputs.append(blk_idx)
                             blk_sc_outputs.append(blk_sc)
-                        elif self.dcp_enabled:
+                        elif dcp_local_merge:
                             out_idx, out_sc = result
                             outputs.append(out_idx)
                             score_outputs.append(out_sc)
@@ -5434,7 +5713,7 @@ class PreparedAttention:
                         else:
                             outputs.append(result)
                     selected = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
-                    if self.dcp_enabled:
+                    if dcp_local_merge:
                         local_scores = score_outputs[0] if len(score_outputs) == 1 else torch.cat(score_outputs, dim=0)
                         local_blk_idx = (
                             (blk_idx_outputs[0] if len(blk_idx_outputs) == 1 else torch.cat(blk_idx_outputs, dim=0))
