@@ -4236,7 +4236,7 @@ class PreparedAttention:
             **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
         )
 
-    def _dcp_gather_rsa_index_queries(self, iq_sh, iw_sh, iq_quant):
+    def _dcp_gather_rsa_index_queries(self, iq_sh, iw_sh, iq_quant, *, dependencies=()):
         """Pack rank-local quantized index queries + weights, AllGather across ranks, and unpack."""
         st = self.shard_tokens
         dev = iw_sh.device
@@ -4251,7 +4251,7 @@ class PreparedAttention:
         pack_u8[:, :2048].copy_(q_mxfp4.reshape(st, 2048))
         pack_u8[:, 2048:2176].copy_(q_scales.reshape(st, 128))
         pack_u8[:, 2176:2240].copy_(iw_sh.contiguous().view(torch.uint8).reshape(st, 64))
-        gathered_u8 = self.dcp_iq_gather(pack_u8.view(torch.bfloat16)).view(torch.uint8)
+        gathered_u8 = self.dcp_iq_gather(pack_u8.view(torch.bfloat16), dependencies=dependencies).view(torch.uint8)
         ht = self.half_tokens
         q_mxfp4_full = gathered_u8[:, :2048].contiguous().view(ht, 32, 64)
         q_scales_full = gathered_u8[:, 2048:2176].contiguous().view(ht, 32, 4)
@@ -4283,6 +4283,7 @@ class PreparedAttention:
         global_selected = self.dcp_topk_512(
             local_selected, local_scores, active_rows, dependencies=dependencies,
         )
+        global_blocks = None
         if is_producer:
             global_blocks = self.dcp_topk_2048(
                 local_block_indices, local_block_scores, active_rows, dependencies=(global_selected,),
@@ -4303,12 +4304,19 @@ class PreparedAttention:
             if (gather_request_ids is not None and metadata.page_table.shape[0] > 1)
             else None
         )
+        # Anchor L20 dcp_topk_2048 before dcp_kv_gather so Inductor cannot reorder
+        # topk_2048.broadcast past L20's MLA/Megakernel Push-v2 AllReduce differently across ranks.
+        gather_deps = (
+            (global_selected, global_blocks, candidates, candidate_counts)
+            if is_producer
+            else (global_selected,)
+        )
         gathered_kv_view, scratch_indices = self.dcp_kv_gather(
             global_selected,
             self.dcp_latent_cache,
             metadata.page_table,
             request_ids=req_ids,
-            dependencies=(global_selected,),
+            dependencies=gather_deps,
         )
         return scratch_indices, candidates, candidate_counts, gathered_kv_view
 
@@ -4325,6 +4333,7 @@ class PreparedAttention:
         layer_angles,
         half_idx=None,
         row_slice=None,
+        extra_deps=(),
     ):
         """Run tiled Sender-Push NVFP4 KV gather + PreparedCompressedMLA for large prefill chunks."""
         rows = int(query_block.shape[0])
@@ -4355,7 +4364,7 @@ class PreparedAttention:
                     self.dcp_latent_cache,
                     metadata.page_table,
                     request_ids=tile_req,
-                    dependencies=() if prev_dep is None else (prev_dep,),
+                    dependencies=extra_deps if prev_dep is None else (prev_dep,),
                 )
                 rank_slot_offset = rank_idx.to(torch.int32) * (tile * 512)
                 my_gidx = torch.index_select(tile_gidx.view(world, tile, 512), 0, rank_idx).squeeze(0)
@@ -4391,7 +4400,7 @@ class PreparedAttention:
                 self.dcp_latent_cache,
                 metadata.page_table,
                 request_ids=tile_req,
-                dependencies=() if prev_dep is None else (prev_dep,),
+                dependencies=extra_deps if prev_dep is None else (prev_dep,),
             )
             tile_out = self.attention(
                 query_block[t : t + tile],
@@ -4537,7 +4546,9 @@ class PreparedAttention:
             if self.dcp_enabled:
                 h = self.half_tokens
                 sl = slice(0, h) if half_idx == 0 else slice(h, 2 * h)
-                quantized_list, iw_full = self._dcp_gather_rsa_index_queries(iq_sh, iw_sh, iq_quant)
+                quantized_list, iw_full = self._dcp_gather_rsa_index_queries(
+                    iq_sh, iw_sh, iq_quant, dependencies=(window_values_full,),
+                )
                 len_half = geometry.lengths[sl]
                 active = (
                     geometry.lengths[: self.half_tokens].amax().view(1)
@@ -4710,10 +4721,11 @@ class PreparedAttention:
                 self.angles.apply(window_values, layer_angles)
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
         self.window_writer(window_values, indices.window_slots[sl], cache=window_cache)
-        selected, _, _ = selection
+        selected, sel_cands, sel_counts = selection
         geometry = indices.compressed(self.ratio) if self.ratio else None
         if self.dcp_enabled:
             if self.dcp_tiled_mla:
+                tiled_deps = (sel_cands, sel_counts) if (sel_cands is not None and sel_counts is not None) else ()
                 attended = self._dcp_run_tiled_mla(
                     query,
                     indices.window_indices[sl],
@@ -4724,6 +4736,7 @@ class PreparedAttention:
                     window_cache=window_cache,
                     layer_angles=layer_angles,
                     row_slice=sl,
+                    extra_deps=tiled_deps,
                 )
             else:
                 attended = self.attention(
@@ -4948,11 +4961,12 @@ class PreparedAttention:
     def run_mla_wo_half(self, prefix_state, metadata, *, indices, half_idx, pad_rows=None):
         """Run one half-chunk [h, ...] of MLA + Wo using state produced by ``run_prefix``."""
         query, window_cache, _, selection, geometry, layer_angles = prefix_state
-        selected, _, _ = selection
+        selected, sel_cands, sel_counts = selection
         h = self.half_tokens
         sl = slice(0, h) if half_idx == 0 else slice(h, 2 * h)
         if self.dcp_enabled:
             if self.dcp_tiled_mla:
+                tiled_deps = (sel_cands, sel_counts) if (sel_cands is not None and sel_counts is not None) else ()
                 attended = self._dcp_run_tiled_mla(
                     query[sl],
                     indices.window_indices[sl],
@@ -4963,6 +4977,7 @@ class PreparedAttention:
                     window_cache=window_cache,
                     layer_angles=layer_angles[sl],
                     row_slice=sl,
+                    extra_deps=tiled_deps,
                 )
             else:
                 attended = self.attention(
@@ -5515,6 +5530,7 @@ class PreparedAttention:
             output = self.output_projection.run_prequantized(wo_scratch, pad_rows=pad_rows)
         else:
             if self.dcp_enabled and self.dcp_tiled_mla:
+                tiled_deps = (candidates, candidate_counts) if (candidates is not None and candidate_counts is not None) else ()
                 attended = self._dcp_run_tiled_mla(
                     query,
                     window_indices,
@@ -5524,6 +5540,7 @@ class PreparedAttention:
                     metadata=m,
                     window_cache=window_cache,
                     layer_angles=layer_angles,
+                    extra_deps=tiled_deps,
                 )
             elif self.dcp_enabled:
                 attended = self.attention(
