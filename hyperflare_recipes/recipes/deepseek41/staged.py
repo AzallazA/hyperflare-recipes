@@ -1068,6 +1068,9 @@ def _attention_sig(attn, *, exclude_head_dependent: bool = False) -> tuple:
         else (getattr(getattr(attn, "output_projection", None), "scratch", None) is None),
         bool(getattr(attn, "dcp_prefill_recon", False)),
         int(getattr(attn, "dcp_recon_latent_pages", 0)) if getattr(attn, "dcp_prefill_recon", False) else 0,
+        bool(getattr(attn, "dcp_tiled_follower_reuse", False)),
+        getattr(attn, "_dcp_blk_task", None) is not None,
+        getattr(attn, "_dcp_blk_join_task", None) is not None,
         bool(getattr(attn, "dcp_enabled", False)),
         int(getattr(attn, "dcp_gather_slot", 0)) if getattr(attn, "dcp_enabled", False) else 0,
     )

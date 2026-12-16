@@ -574,6 +574,39 @@ class PreparedOwnerTopK:
             setattr(self, name, None)
         return self
 
+    def run_into(
+        self,
+        local_indices: torch.Tensor,
+        local_scores: torch.Tensor,
+        active: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        send_buf: torch.Tensor,
+        recv_buf: torch.Tensor,
+        dependencies=(),
+    ) -> torch.Tensor:
+        """Zero-allocation execution into caller-owned buffers (safe inside side-stream tasks)."""
+        if not self.use_fused or self.transport.counts is not None:
+            res = self(local_indices, local_scores, active, dependencies=dependencies)
+            output.copy_(res)
+            return output
+        indices, scores = self.transport(local_indices, local_scores, dependencies=dependencies)
+        owner_topk_fused(
+            indices,
+            scores,
+            None,
+            active,
+            self.rank,
+            send_buf,
+            rows=self.rows,
+            owner_rows=self.owner_rows,
+            world=self.world,
+            local_topk=self.local_topk,
+            topk=self.topk,
+            encode_bf16=True,
+        )
+        return self.broadcast.reduce_and_decode(send_buf, output=output, received=recv_buf)
+
     def __call__(self, local_indices=None, local_scores=None, active=None, *, dependencies=()):
         local_indices = self.transport.local_indices if local_indices is None else local_indices
         local_scores = self.transport.local_scores if local_scores is None else local_scores

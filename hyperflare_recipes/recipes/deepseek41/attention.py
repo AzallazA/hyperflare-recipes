@@ -2877,6 +2877,12 @@ class PreparedAttention:
     dcp_tiled_mla = False
     dcp_tiled_follower_reuse = False
     dcp_mla_tile_rows = 0
+    _dcp_blk_hoist_ready = False
+    _dcp_blk_task = None
+    _dcp_blk_inputs = None
+    _dcp_blk_ws = None
+    _dcp_blk_join_task = None
+    _dcp_blk_join_inputs = None
     dcp_gather_rows = 0
     dcp_gather_slot = 0
     dcp_latent_cache = None
@@ -3677,6 +3683,15 @@ class PreparedAttention:
                         name=f"{name}.dcp_topk2048",
                         device=device,
                         examples=examples,
+                    )
+                    self._dcp_blk_rows = int(selector_rows)
+                    self._dcp_blk_device = device
+                    self._dcp_blk_hoist_ready = bool(
+                        not self.row_shard_attention
+                        and pipelined_mode == "none"
+                        and self.dcp_context.reduction_runtime is not None
+                        and self.dcp_context.reduction_runtime is not self.runtime
+                        and torch.device(device).type == "cuda"
                     )
 
         if self.dcp_prefill_recon:
@@ -4679,6 +4694,55 @@ class PreparedAttention:
         )
         return quant_full, iw_full
 
+    def enable_dcp_blk_hoist(self, *, consumer_attention, register_fn=None) -> None:
+        """Hoist ``L20 dcp_topk_2048`` + ``_dcp_filter_expand_compact_kernel`` onto ``ds41-dcp-blk``.
+
+        Forks on main stream right after ``L20 dcp_topk_512`` completes and joins on main stream
+        at ``consumer_attention`` (``L24``) entry before ``L24`` selectors and ``L24 dcp_topk_512``.
+        Uses preallocated persistent buffers on ``dcp_context`` so zero transient allocations occur
+        inside the side-stream task and staged ``pool0`` lifetimes remain race-free across L20..L23.
+        """
+        from hyperflare_recipes.components import side_streams
+
+        if self.dcp_topk_2048 is None or self.dcp_context is None:
+            raise RuntimeError("enable_dcp_blk_hoist requires L20 dcp_topk_2048 and dcp_context")
+        ws = self.dcp_context.get_or_alloc_blk_ws(
+            self._dcp_blk_rows, self.dcp_topk_2048.tile_rows, self._dcp_blk_device
+        )
+        dcp_topk_2048 = self.dcp_topk_2048
+        shards = self.dcp_shards
+        global_blocks_buf = ws["global_blocks"]
+
+        def _run_dcp_blk(inputs, outputs):
+            in_idx, in_sc, in_active, in_lengths = inputs
+            cands_out, counts_out = outputs
+            dcp_topk_2048.run_into(
+                in_idx,
+                in_sc,
+                in_active,
+                global_blocks_buf,
+                ws=ws,
+            )
+            filter_expand_dcp_blocks_tensor(
+                global_blocks_buf,
+                shards.index,
+                shards.world,
+                group_blocks=DCP_GROUP_BLOCKS,
+                block_size=DCP_BLOCK_SIZE,
+                local_lengths=in_lengths,
+                out=cands_out,
+                counts_out=counts_out,
+            )
+
+        reg = side_streams.register if register_fn is None else register_fn
+        task = reg(_run_dcp_blk, "ds41-dcp-blk", self._dcp_blk_device)
+        blk_inputs = [ws["in_idx"], ws["in_sc"], ws["in_active"], ws["in_lengths"]]
+        self._dcp_blk_ws = ws
+        self._dcp_blk_inputs = blk_inputs
+        self._dcp_blk_task = task
+        consumer_attention._dcp_blk_join_task = task
+        consumer_attention._dcp_blk_join_inputs = blk_inputs
+
     def _dcp_merge_and_gather(
         self,
         local_selected,
@@ -4701,18 +4765,48 @@ class PreparedAttention:
         )
         global_blocks = None
         if is_producer:
-            global_blocks = self.dcp_topk_2048(
-                local_block_indices, local_block_scores, active_rows, dependencies=(global_selected,),
-            )
-            shards = self.dcp_shards
-            candidates, candidate_counts = filter_expand_dcp_blocks_tensor(
-                global_blocks,
-                shards.index,
-                shards.world,
-                group_blocks=DCP_GROUP_BLOCKS,
-                block_size=DCP_BLOCK_SIZE,
-                local_lengths=local_lengths,
-            )
+            blk_task = getattr(self, "_dcp_blk_task", None)
+            if blk_task is not None:
+                in_idx, in_sc, in_active, in_lengths = self._dcp_blk_inputs
+                in_idx.copy_(local_block_indices)
+                in_sc.copy_(local_block_scores)
+                in_active.copy_(active_rows)
+                in_lengths.copy_(local_lengths)
+                rows_blk = int(local_block_indices.shape[0])
+                cand_width = int(local_block_indices.shape[1]) * DCP_BLOCK_SIZE
+                if (
+                    candidates is not None
+                    and candidate_counts is not None
+                    and tuple(candidates.shape) == (rows_blk, cand_width)
+                    and tuple(candidate_counts.shape) == (rows_blk,)
+                ):
+                    cands_out, cand_counts_out = candidates, candidate_counts
+                else:
+                    cands_out = torch.empty(
+                        (rows_blk, cand_width), dtype=torch.int32, device=local_block_indices.device
+                    )
+                    cand_counts_out = torch.empty(
+                        (rows_blk,), dtype=torch.int32, device=local_block_indices.device
+                    )
+                blk_task.launch(
+                    global_selected,
+                    self._dcp_blk_inputs,
+                    [cands_out, cand_counts_out],
+                )
+                candidates, candidate_counts = cands_out, cand_counts_out
+            else:
+                global_blocks = self.dcp_topk_2048(
+                    local_block_indices, local_block_scores, active_rows, dependencies=(global_selected,),
+                )
+                shards = self.dcp_shards
+                candidates, candidate_counts = filter_expand_dcp_blocks_tensor(
+                    global_blocks,
+                    shards.index,
+                    shards.world,
+                    group_blocks=DCP_GROUP_BLOCKS,
+                    block_size=DCP_BLOCK_SIZE,
+                    local_lengths=local_lengths,
+                )
         if self.dcp_tiled_mla:
             return global_selected, candidates, candidate_counts, None
         req_ids = (
@@ -4720,10 +4814,10 @@ class PreparedAttention:
             if (gather_request_ids is not None and metadata.page_table.shape[0] > 1)
             else None
         )
-        # Anchor L20 dcp_topk_2048 before dcp_kv_gather so Inductor cannot reorder
-        # topk_2048.broadcast past L20's MLA/Megakernel Push-v2 AllReduce differently across ranks.
+        # Anchor L20 dcp_topk_2048 (or its ds41-dcp-blk launch) before dcp_kv_gather so Inductor
+        # cannot reorder it past L20's MLA/Megakernel Push-v2 AllReduce differently across ranks.
         gather_deps = (
-            (global_selected, global_blocks, candidates, candidate_counts)
+            tuple(t for t in (global_selected, global_blocks, candidates, candidate_counts) if t is not None)
             if is_producer
             else (global_selected,)
         )
@@ -5622,6 +5716,13 @@ class PreparedAttention:
              prequant_qkv_bases=None, shard_inputs=None, dcp_recon_kv=None, dcp_recon_index=None):
         if prequant_qkv_bases is None:
             prequant_qkv_bases = qkv_encoded_bases
+        join_task = getattr(self, "_dcp_blk_join_task", None)
+        if join_task is not None and selection[1] is not None and selection[2] is not None:
+            join_task.join(
+                source,
+                self._dcp_blk_join_inputs,
+                [selection[1], selection[2]],
+            )
         m = metadata
         indices = (
             self.window_metadata(m, replay_start=replay_start)
