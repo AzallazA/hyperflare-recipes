@@ -1219,16 +1219,18 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
             dcp_rows = max(config.decode_tokens, 64)
             dcp_owner_rows = (dcp_rows + dcp_deg - 1) // dcp_deg
             # Two PCIeDCPTopKOwnerExchange instances (dcp_topk_512 + dcp_topk_2048): each owns
-            # signal_bytes(128) = 532,480 B + 2 ping-pong slots of (dcp_deg * dcp_owner_rows * topk * 8 B)
-            # + counted=True counts buffers (2 * dcp_owner_rows * dcp_deg * 4 B per exchange).
-            dcp_topk_signals = 2 * 532_480
-            dcp_topk_slots = 2 * dcp_deg * dcp_owner_rows * (DCP_TOPK + DCP_BLOCK_TOPK) * 8
-            dcp_topk_counts = 2 * 2 * dcp_owner_rows * dcp_deg * 4
-            total += _align256(dcp_topk_slots + dcp_topk_counts + dcp_topk_signals)
+            # signal_bytes(128) = 532,480 B + 2 ping-pong slots aligned to 256 B individually
+            # (dcp_deg * dcp_owner_rows * topk * 8 B + counted=True counts 4 B/row/rank).
+            dcp_topk_signals = 2 * _align256(532_480)
+            dcp_counts_per_slot = dcp_owner_rows * dcp_deg * 4
+            dcp_slot_512 = _align256(dcp_deg * dcp_owner_rows * DCP_TOPK * 8 + dcp_counts_per_slot)
+            dcp_slot_2048 = _align256(dcp_deg * dcp_owner_rows * DCP_BLOCK_TOPK * 8 + dcp_counts_per_slot)
+            total += dcp_topk_signals + 2 * (dcp_slot_512 + dcp_slot_2048)
         # Dedicated AG-only DMA channel for RSA dcp_iq_gather: isolates >262K r=1 rsa_dcp fallback
         # (or layers without recon) from concurrent `_start_ffn_gather` on `prefill_collective`.
         if (
-            getattr(config, "row_shard_attention", False)
+            not config.tiered_moe_offload.enabled
+            and getattr(config, "row_shard_attention", False)
             and getattr(config, "prefill_chunk_size", 0) >= 768
             and world > 1
             and _dma_all_reduce_capable_target()[0] is not None
@@ -1305,6 +1307,7 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
     ipc = core_storage.peer_storage
     world = len(config.devices)
     policy = getattr(config, "policy", None)
+    skip_unused_twoshot = bool(policy is not None and policy.memory.skip_unused_bf16_twoshot)
     if config.tiered_moe_offload.enabled:
         # Helios rejects combining peer DMA copy nodes with AsyncTransfer channels.
         collective = create_all_reduce_runtime(
@@ -1313,6 +1316,7 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             max_tokens=max(config.pcie_all_reduce_tokens, config.prefill_chunk_size),
             hidden_size=5120,
             ipc=ipc,
+            **({"enable_bf16_twoshot": False} if skip_unused_twoshot else {}),
         )
         prefill = None
     else:
@@ -1340,7 +1344,6 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             collective_tokens = max(collective_tokens, ENGRAM_SINGLE_CHUNK_DECODE_TOKENS)
         if config.dcp:
             collective_tokens = max(collective_tokens, 128)
-        skip_unused_twoshot = bool(policy is not None and policy.memory.skip_unused_bf16_twoshot)
         collective = create_all_reduce_runtime(
             group,
             device,
@@ -2893,12 +2896,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             dcp_owned_extra: list[object] = []
             if coordinator is not None and not coordinator.spans_hosts:
                 # Dedicated AllReduce isolates DCP main-stream broadcasts from engram_side / cr_engram on `collective`.
+                skip_unused_twoshot = bool(policy is not None and policy.memory.skip_unused_bf16_twoshot)
                 dcp_reduction_runtime = create_all_reduce_runtime(
                     dcp_group,
                     device,
                     max_tokens=dcp_topk_max_rows,
                     hidden_size=DCP_BLOCK_TOPK * 4,
                     ipc=dcp_ipc,
+                    **({"enable_bf16_twoshot": False} if skip_unused_twoshot else {}),
                 )
                 dcp_owned_extra.append(dcp_reduction_runtime)
             else:
