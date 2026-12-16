@@ -2831,9 +2831,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 dcp_reduction_runtime = collective
             dcp_recon_runtime = None
             if coordinator is not None and not coordinator.spans_hosts:
-                if dcp_subgroup:
-                    # Dedicated subgroup AG-only DMA channel keeps Active-KV prefill recon strictly
-                    # inside each DCP pair (e.g. {0,1} and {2,3} on TP=4 DCP=2).
+                if (
+                    not dcp_subgroup
+                    and prefill_collective is not None
+                    and callable(getattr(prefill_collective, "all_gather_to_dst", None))
+                ):
+                    dcp_recon_runtime = prefill_collective
+                else:
+                    # Dedicated AG-only DMA channel for subgroup DCP (e.g. TP=4 DCP=2 pairs) OR
+                    # non-prefill-DMA configs (e.g. TP=2 MXFP4 tiered_offload) so 4-source Active-KV
+                    # prefill reconstruction stays fast instead of falling back to tiled PCIeDCPKVGather.
+                    # Use dcp_ipc directly (PeerStorage / subgroup PeerStorage) so 8 MiB/rank recon
+                    # buffers never overflow small_peer_slab or depend on peer_slab=True.
                     dma_ar_mode, dma_ar_target = _dma_all_reduce_capable_target()
                     recon_bytes = dcp_deg * DCP_RECON_MAX_CHUNK_BYTES
                     if dma_ar_mode == "wrapper":
@@ -2842,7 +2851,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                             device,
                             max_tokens=max(1, recon_bytes // (2 * 4096)),
                             hidden_size=4096,
-                            ipc=dcp_small_ipc,
+                            ipc=dcp_ipc,
                             all_reduce_capable=False,
                         )
                     elif dma_ar_mode == "direct":
@@ -2850,7 +2859,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                             exchange_group=dcp_group,
                             device=device,
                             max_bytes=recon_bytes,
-                            ipc=dcp_small_ipc,
+                            ipc=dcp_ipc,
                             all_reduce_capable=False,
                         )
                     if dcp_recon_runtime is not None and callable(
@@ -2859,11 +2868,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         dcp_owned_extra.append(dcp_recon_runtime)
                     else:
                         dcp_recon_runtime = None
-                elif (
-                    prefill_collective is not None
-                    and callable(getattr(prefill_collective, "all_gather_to_dst", None))
-                ):
-                    dcp_recon_runtime = prefill_collective
             dcp_identity_page_table = persistent_copy(
                 torch.arange(blocks * dcp_deg, dtype=torch.int32, device=device).view(
                     1, blocks * dcp_deg

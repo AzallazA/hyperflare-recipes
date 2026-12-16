@@ -1798,6 +1798,68 @@ def test_tp4_dcp2_and_dcp4_subgroup_contracts():
         assert torch.equal(my_gidx, expected), f"TP=4 DCP=2 RSA slice mismatch on global rank {gr}"
 
 
+def test_tp2_dcp2_all_modes_policy_and_geometry():
+    """Verify TP=2 DCP=2 across MXFP4 tiered_offload, TrellisMX (resident/offload), and EXL3."""
+    from hyperflare_recipes.recipes.deepseek41.dcp import (
+        DCPShards,
+        dcp_local_record_counts,
+        dcp_local_slots,
+        dcp_recon_r1_max_superpages,
+        group_records_for_ratio,
+        page_tokens_for_dcp,
+    )
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy
+
+    assert page_tokens_for_dcp(2) == 256
+    assert dcp_recon_r1_max_superpages(2) == 1024
+
+    for mode_kw in (
+        dict(tiered_offload=True),
+        dict(trellismx=True),
+        dict(trellismx=True, tiered_offload=True),
+        dict(is_exl3=True),
+    ):
+        pol = DeepSeek41TP3Policy.resolve(
+            world_size=2,
+            prefill_chunk_size=16384,
+            row_shard_prefill=True,
+            row_shard_attention=True,
+            packed_prefill=True,
+            vocabulary_parallel_sampling=True,
+            dcp=True,
+            dcp_degree=2,
+            **mode_kw,
+        )
+        assert pol.dcp_degree == 2, f"Expected dcp_degree=2 for {mode_kw}"
+        assert pol.prefill.staged_row_shard_max_tokens == 0, (
+            f"Expected staged_row_shard_max_tokens=0 under DCP=2 for {mode_kw}, "
+            f"got {pol.prefill.staged_row_shard_max_tokens}"
+        )
+
+    # Verify 2-rank bijection for both ratio=1 and ratio=2
+    dev = torch.device("cpu")
+    num_sp = 4
+    total_toks = num_sp * 256
+    pos = torch.arange(total_toks, dtype=torch.int32)
+    pages = pos // 256
+    for ratio in (1, 2):
+        g_rec = group_records_for_ratio(ratio)
+        seen = {}
+        for r in range(2):
+            shards = DCPShards.on(r, 2, dev, global_rank=r, tp_world=2)
+            assert int(shards.index.item()) == r
+            assert shards.group_ranks is None
+            slots = dcp_local_slots(pos, pages, r, 2, ratio)
+            valid = slots >= 0
+            assert int(valid.sum().item()) == total_toks // 2
+            for p_i in pos[valid].tolist():
+                seen[p_i // ratio] = r
+        assert len(seen) == total_toks // ratio
+        g_len = torch.tensor([total_toks // ratio], dtype=torch.int32)
+        assert sum(int(dcp_local_record_counts(g_len, r, 2, g_rec).item()) for r in range(2)) == total_toks // ratio
+
+
+
 
 
 

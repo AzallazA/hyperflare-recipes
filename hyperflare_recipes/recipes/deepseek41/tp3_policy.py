@@ -1380,7 +1380,7 @@ class DeepSeek41TP3Policy:
                 engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
-                staged_row_shard_max_tokens=rs_stage_max,
+                staged_row_shard_max_tokens=0 if dcp_degree > 1 else rs_stage_max,
                 row_shard_weights=parsed_row_shard_weights if use_rsa else None,
             )
             decode = DecodeFusionPolicy(
@@ -1464,6 +1464,7 @@ class DeepSeek41TP3Policy:
                 engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
+                staged_row_shard_max_tokens=0 if dcp_degree > 1 else 6144,
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
@@ -1524,6 +1525,7 @@ class DeepSeek41TP3Policy:
         )
         prefill = PrefillSchedulePolicy(
             staged_compile=bool(staged_compile) and not is_sm103,
+            staged_row_shard_max_tokens=0 if dcp_degree > 1 else 6144,
         )
         decode = DecodeFusionPolicy(
             spec_graph_budget=int(speculative_graph_budget),
