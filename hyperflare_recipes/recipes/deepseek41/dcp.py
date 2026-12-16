@@ -291,6 +291,51 @@ def local_to_global_dcp_index_tensor(
     return torch.where(valid, global_idx.to(local_indices.dtype), torch.full_like(local_indices, -1))
 
 
+def _filter_expand_dcp_blocks_prefix_sum_ref(
+    global_block_indices: torch.Tensor,
+    rank: int | torch.Tensor,
+    world_size: int,
+    group_blocks: int = DCP_GROUP_BLOCKS,
+    *,
+    block_size: int = DCP_BLOCK_SIZE,
+    local_lengths: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact prefix-sum compact reference mirroring ``_dcp_filter_expand_compact_kernel``."""
+    w = int(world_size)
+    gb = int(group_blocks)
+    bs = int(block_size)
+    rows, num_blocks = int(global_block_indices.shape[0]), int(global_block_indices.shape[1])
+    width = num_blocks * bs
+    device = global_block_indices.device
+    out = torch.full((rows, width), -1, dtype=torch.int32, device=device)
+    counts = torch.zeros((rows,), dtype=torch.int32, device=device)
+    if rows == 0 or num_blocks == 0:
+        return out, counts
+    r_val = int(rank.item()) if isinstance(rank, torch.Tensor) else int(rank)
+    gbi = global_block_indices.to(torch.int64)
+    for row in range(rows):
+        local_len = int(local_lengths[row].item()) if local_lengths is not None else None
+        row_count = 0
+        for b_idx in range(num_blocks):
+            b_val = int(gbi[row, b_idx].item())
+            if b_val < 0:
+                continue
+            global_group = b_val // gb
+            if (global_group % w) != r_val:
+                continue
+            local_block = (global_group // w) * gb + (b_val - global_group * gb)
+            base_rec = local_block * bs
+            if local_len is not None:
+                n_valid = max(0, min(bs, local_len - base_rec))
+            else:
+                n_valid = bs
+            for j in range(n_valid):
+                out[row, row_count + j] = base_rec + j
+            row_count += n_valid
+        counts[row] = row_count
+    return out, counts
+
+
 def filter_expand_dcp_blocks_tensor(
     global_block_indices: torch.Tensor,
     rank: int | torch.Tensor,
@@ -300,22 +345,68 @@ def filter_expand_dcp_blocks_tensor(
     block_size: int = DCP_BLOCK_SIZE,
     local_lengths: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Rank-tensor-compatible version of ``b12x.attention.dsa_indexer.filter_expand_dcp_blocks``."""
+    """Rank-tensor-compatible version of ``b12x.attention.dsa_indexer.filter_expand_dcp_blocks``.
+
+    On CUDA with power-of-2 ``block_size <= 32`` (e.g. L20 ``block_size=8``), runs a single
+    fused Triton prefix-sum compact kernel (1 CTA/row, zero CUB argsort / 11-kernel overhead)
+    with 100% bit-exact ordering parity against ``torch.argsort(..., stable=True)``.
+    """
+    w = int(world_size)
+    gb = int(group_blocks)
+    bs = int(block_size)
+    rows, num_blocks = int(global_block_indices.shape[0]), int(global_block_indices.shape[1])
+    width = num_blocks * bs
+    device = global_block_indices.device
+    if rows == 0 or num_blocks == 0:
+        return (
+            torch.full((rows, width), -1, dtype=torch.int32, device=device),
+            torch.zeros((rows,), dtype=torch.int32, device=device),
+        )
+    if (
+        device.type == "cuda"
+        and _dcp_filter_expand_compact_kernel is not None
+        and bs > 0
+        and (bs & (bs - 1)) == 0
+        and bs <= 32
+    ):
+        gbi_c = global_block_indices.contiguous()
+        rank_t = (
+            rank.to(dtype=torch.int64, device=device)
+            if isinstance(rank, torch.Tensor)
+            else torch.tensor([int(rank)], dtype=torch.int64, device=device)
+        )
+        out = torch.empty((rows, width), dtype=torch.int32, device=device)
+        counts = torch.empty((rows,), dtype=torch.int32, device=device)
+        has_len = local_lengths is not None
+        len_t = local_lengths.contiguous() if has_len else counts
+        torch.library.wrap_triton(_dcp_filter_expand_compact_kernel)[(rows,)](
+            gbi_c,
+            rank_t,
+            len_t,
+            out,
+            counts,
+            num_blocks,
+            gbi_c.stride(0),
+            out.stride(0),
+            WORLD=w,
+            GB=gb,
+            BS=bs,
+            HAS_LOCAL_LEN=has_len,
+            BLOCK_B=256,
+            FILL_BLK=1024,
+            num_warps=8,
+        )
+        return out, counts
     if not isinstance(rank, torch.Tensor):
         return filter_expand_dcp_blocks(
             global_block_indices,
             int(rank),
-            int(world_size),
-            int(group_blocks),
-            block_size=int(block_size),
+            w,
+            gb,
+            block_size=bs,
             local_lengths=local_lengths,
             compact=True,
         )
-    w = int(world_size)
-    gb = int(group_blocks)
-    bs = int(block_size)
-    rows, num_blocks = global_block_indices.shape
-    device = global_block_indices.device
     valid = global_block_indices >= 0
     safe_b = torch.where(valid, global_block_indices.to(torch.int64), torch.zeros_like(global_block_indices, dtype=torch.int64))
     global_group = torch.div(safe_b, gb, rounding_mode="trunc")
@@ -329,10 +420,9 @@ def filter_expand_dcp_blocks_tensor(
     exp_valid = owned_block.unsqueeze(-1).expand(rows, num_blocks, bs)
     if local_lengths is not None:
         exp_valid = exp_valid & (expanded < local_lengths.to(torch.int64).view(rows, 1, 1))
-    flat_vals = torch.where(exp_valid, expanded.to(torch.int32), -1).reshape(rows, num_blocks * bs)
-    flat_mask = exp_valid.reshape(rows, num_blocks * bs)
+    flat_vals = torch.where(exp_valid, expanded.to(torch.int32), -1).reshape(rows, width)
+    flat_mask = exp_valid.reshape(rows, width)
     # Compact valid entries densely to the front with -1 trailing padding (static-shape, graph-safe).
-    width = num_blocks * bs
     counts = flat_mask.sum(dim=1, dtype=torch.int32)
     # Sort descending by validity using stable argsort on int8 mask (1 before 0).
     order = torch.argsort(flat_mask.to(torch.int8), dim=1, descending=True, stable=True)
@@ -676,9 +766,68 @@ try:
             vals = tl.load(recv_ptr + src_base + o, mask=mask)
             tl.store(dst_ptr + dst_base + o, vals, mask=mask)
 
+    @triton.jit
+    def _dcp_filter_expand_compact_kernel(
+        gbi_ptr,
+        rank_ptr,
+        local_lengths_ptr,
+        out_ptr,
+        counts_ptr,
+        num_blocks,
+        gbi_stride,
+        out_stride,
+        WORLD: tl.constexpr,
+        GB: tl.constexpr,
+        BS: tl.constexpr,
+        HAS_LOCAL_LEN: tl.constexpr,
+        BLOCK_B: tl.constexpr,
+        FILL_BLK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        my_rank = tl.load(rank_ptr).to(tl.int64)
+        local_len = tl.load(local_lengths_ptr + row).to(tl.int64) if HAS_LOCAL_LEN else 0
+        row_count = tl.zeros((), dtype=tl.int32)
+        b_offs = tl.arange(0, BLOCK_B)
+        j_offs = tl.arange(0, BS)
+        gbi_row = row * gbi_stride
+        out_row = row * out_stride
+        for b_base in range(0, num_blocks, BLOCK_B):
+            col_b = b_base + b_offs
+            in_bounds = col_b < num_blocks
+            b_val = tl.load(gbi_ptr + gbi_row + col_b, mask=in_bounds, other=-1).to(tl.int64)
+            valid_b = in_bounds & (b_val >= 0)
+            safe_b = tl.where(valid_b, b_val, 0)
+            global_group = safe_b // GB
+            owned = valid_b & ((global_group % WORLD) == my_rank)
+            local_block = (global_group // WORLD) * GB + (safe_b - global_group * GB)
+            base_rec = local_block * BS
+            if HAS_LOCAL_LEN:
+                rem = tl.minimum(tl.maximum(local_len - base_rec, 0), BS).to(tl.int32)
+                n_valid = tl.where(owned, rem, 0)
+            else:
+                n_valid = tl.where(owned, BS, 0).to(tl.int32)
+            incl = tl.cumsum(n_valid, axis=0)
+            excl = incl - n_valid
+            chunk_total = tl.sum(n_valid, axis=0)
+            dst_col = (row_count + excl[:, None] + j_offs[None, :]).to(tl.int64)
+            emit_mask = j_offs[None, :] < n_valid[:, None]
+            emit_val = (base_rec[:, None] + j_offs[None, :]).to(tl.int32)
+            tl.store(out_ptr + out_row + dst_col, emit_val, mask=emit_mask)
+            row_count = row_count + chunk_total
+        tl.store(counts_ptr + row, row_count)
+        width = num_blocks * BS
+        f_offs = tl.arange(0, FILL_BLK)
+        neg_ones = tl.full((FILL_BLK,), -1, dtype=tl.int32)
+        f_base = row_count
+        while f_base < width:
+            c = f_base + f_offs
+            tl.store(out_ptr + out_row + c.to(tl.int64), neg_ones, mask=c < width)
+            f_base = f_base + FILL_BLK
+
 except ImportError:
     _dcp_pack_pages_kernel = None
     _dcp_uninterleave_pages_kernel = None
+    _dcp_filter_expand_compact_kernel = None
 
 
 class _ReconAllGatherOp:

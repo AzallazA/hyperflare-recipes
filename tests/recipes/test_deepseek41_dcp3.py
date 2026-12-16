@@ -1298,3 +1298,49 @@ def test_staged_row_shard_sel_rows_reverts_to_shard_tokens_under_dcp_recon():
     assert _rs_sel_rows(dec_recon, carry) == 3072
 
 
+def test_filter_expand_dcp_blocks_prefix_sum_and_triton_parity():
+    from hyperflare_recipes.recipes.deepseek41.dcp import (
+        DCP_BLOCK_SIZE,
+        DCP_GROUP_BLOCKS,
+        _dcp_filter_expand_compact_kernel,
+        _filter_expand_dcp_blocks_prefix_sum_ref,
+        filter_expand_dcp_blocks,
+        filter_expand_dcp_blocks_tensor,
+    )
+
+    torch.manual_seed(777)
+    rows, num_blocks, world = 7, 300, 3
+    gbi = torch.randint(-6, 150, (rows, num_blocks), dtype=torch.int32)
+    gbi[0, :] = -1  # all invalid
+    gbi[1, :40] = torch.arange(40, dtype=torch.int32)  # dense ascending
+    gbi[2, :20] = torch.tensor([0, 0, 1, 2, 2, -1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, -1, 13, 14, 15], dtype=torch.int32)  # ties/dups
+    local_lens = torch.tensor([0, 37, 13, 1, 10000, 8 * 15 + 5, 8 * 2], dtype=torch.int32)
+
+    assert _dcp_filter_expand_compact_kernel is not None
+    for r in range(world):
+        rank_t = torch.tensor([r], dtype=torch.int64)
+        for ll in (None, local_lens):
+            out_b12x, cnt_b12x = filter_expand_dcp_blocks(
+                gbi, r, world, DCP_GROUP_BLOCKS, block_size=DCP_BLOCK_SIZE, local_lengths=ll, compact=True
+            )
+            out_t, cnt_t = filter_expand_dcp_blocks_tensor(
+                gbi, rank_t, world, DCP_GROUP_BLOCKS, block_size=DCP_BLOCK_SIZE, local_lengths=ll
+            )
+            out_ps, cnt_ps = _filter_expand_dcp_blocks_prefix_sum_ref(
+                gbi, rank_t, world, DCP_GROUP_BLOCKS, block_size=DCP_BLOCK_SIZE, local_lengths=ll
+            )
+            assert torch.equal(out_t, out_b12x)
+            assert torch.equal(cnt_t, cnt_b12x)
+            assert torch.equal(out_ps, out_b12x)
+            assert torch.equal(cnt_ps, cnt_b12x)
+            if torch.cuda.is_available():
+                gbi_c = gbi.cuda()
+                ll_c = None if ll is None else ll.cuda()
+                out_g, cnt_g = filter_expand_dcp_blocks_tensor(
+                    gbi_c, rank_t.cuda(), world, DCP_GROUP_BLOCKS, block_size=DCP_BLOCK_SIZE, local_lengths=ll_c
+                )
+                assert torch.equal(out_g.cpu(), out_b12x)
+                assert torch.equal(cnt_g.cpu(), cnt_b12x)
+
+
+
