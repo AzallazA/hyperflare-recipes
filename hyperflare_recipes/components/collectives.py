@@ -165,11 +165,15 @@ def create_all_reduce_runtime(
     algorithm_override=None,
     hierarchical_deferred_consumption=None,
     hierarchical_threads=None,
+    enable_bf16_twoshot: bool = True,
 ):
     """Allocate one b12x IPC channel for the largest hidden activation.
 
     Every rank supplies identical capacities before preparing graph variants.
     The bootstrap retains the runtime until every native rank worker drains.
+    When ``enable_bf16_twoshot=False`` on direct oneshot world sizes (``<= 8``),
+    constructs the underlying ``OneshotAllReducePool`` directly so the unused
+    ``PCIeTwoShotBF16`` peer slab (4 MiB on TP=3) is never allocated.
     """
     from b12x.comm.pcie import AllReduce
 
@@ -180,6 +184,44 @@ def create_all_reduce_runtime(
     nbytes = max_tokens * hidden_size * element_bytes
     if nbytes % 16:
         raise ValueError("all-reduce capacity must occupy complete 16-byte packs")
+    if not enable_bf16_twoshot:
+        import inspect
+        import torch.distributed as dist
+
+        factory_params = inspect.signature(AllReduce.from_exchange_group).parameters
+        if "enable_bf16_twoshot" in factory_params:
+            return AllReduce.from_exchange_group(
+                exchange_group=group,
+                device=device,
+                single_channel=True,
+                max_size=nbytes,
+                eager_buffer_bytes=nbytes,
+                ipc=ipc,
+                algorithm_override=algorithm_override,
+                hierarchical_deferred_consumption=hierarchical_deferred_consumption,
+                hierarchical_threads=hierarchical_threads,
+                enable_bf16_twoshot=False,
+            )
+        override_norm = "auto" if algorithm_override is None else str(algorithm_override).strip().lower()
+        world_size = dist.get_world_size(group)
+        if world_size <= 8 and override_norm == "auto":
+            from b12x.comm.pcie import OneshotAllReducePool
+
+            oneshot_runtime = OneshotAllReducePool.from_exchange_group(
+                exchange_group=group,
+                device=device,
+                single_channel=True,
+                max_size=nbytes,
+                eager_buffer_bytes=nbytes,
+                ipc=ipc,
+            )
+            return AllReduce(
+                oneshot_runtime,
+                "oneshot",
+                None,
+                algorithm_override=algorithm_override,
+                bf16_twoshot=None,
+            )
     return AllReduce.from_exchange_group(
         exchange_group=group,
         device=device,

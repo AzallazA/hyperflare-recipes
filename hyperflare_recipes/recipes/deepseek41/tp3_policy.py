@@ -415,6 +415,8 @@ class MemoryPlacementPolicy:
     # Peer storage & VMM scratch-pool lifecycle.
     peer_slab: bool = False
     compact_oneshot: bool = False
+    skip_unused_bf16_twoshot: bool = False
+    share_bf16_gemv_flags: bool = False
     engram_single_chunk_decode: bool = False
     scratch_pool_split: int = 0
     examples_pool_flush_bytes: int = 0
@@ -1004,6 +1006,8 @@ class DeepSeek41TP3Policy:
                 engram_full_projection=True,
                 peer_slab=True,
                 compact_oneshot=True,
+                skip_unused_bf16_twoshot=True,
+                share_bf16_gemv_flags=True,
                 engram_single_chunk_decode=not tight_tp3,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
