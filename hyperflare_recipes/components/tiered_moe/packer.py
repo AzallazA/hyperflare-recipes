@@ -1600,6 +1600,7 @@ class TieredExpertExtentPacker:
             or meta.get("b_w2s") != layout.b_w2s
             or bool(meta.get("csf_resident_scales", False)) != bool(layout.csf_resident_scales)
             or bool(meta.get("w13_normalized", False)) != bool(layout.template_w13_normalized)
+            or _normalize_w4a8_weight_pack(meta.get("weight_pack", "standard")) != layout.weight_pack
         ):
             return False
         segs = [self.extents_dir / name for name in meta.get("segments", ())]
@@ -2378,6 +2379,9 @@ class TieredExpertExtentPacker:
 
         layer_a4_prefill_scales = bool(getattr(impl, "a4_prefill_scales", False))
         layer_w13_normalized = bool(getattr(impl, "w13_normalized", False))
+        layer_weight_pack = _normalize_w4a8_weight_pack(
+            getattr(getattr(getattr(impl, "representation", None), "value", None), "weight_pack", "standard")
+        )
         want_canonical = (
             not csf_resident
             and self.lcm_shards is not None
@@ -2407,6 +2411,7 @@ class TieredExpertExtentPacker:
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                     template_w13_normalized=layer_w13_normalized,
                     csf_resident_scales=csf_resident,
+                    weight_pack=layer_weight_pack,
                 )
                 self._reuse_existing = self._check_existing(self.layout)
         elif want_canonical != self._canonical_mode:
@@ -2431,6 +2436,11 @@ class TieredExpertExtentPacker:
             raise ValueError(
                 f"tiered MoE layer {layer_idx} w13_normalized={layer_w13_normalized} "
                 f"differs from layer 0 ({self.layout.template_w13_normalized})"
+            )
+        elif layer_weight_pack != self.layout.weight_pack:
+            raise ValueError(
+                f"tiered MoE layer {layer_idx} weight_pack={layer_weight_pack!r} "
+                f"differs from layer 0 ({self.layout.weight_pack!r})"
             )
 
         # Persist tiny FP32 per-expert scales (and optional resident NVFP4 CSF planes) in VRAM,
@@ -3259,6 +3269,9 @@ class TieredExpertExtentPacker:
 
         layer_a4_prefill_scales = bool(getattr(impl, "a4_prefill_scales", False))
         layer_w13_normalized = bool(getattr(impl, "w13_normalized", False))
+        layer_weight_pack = _normalize_w4a8_weight_pack(
+            getattr(getattr(getattr(impl, "representation", None), "value", None), "weight_pack", "standard")
+        )
         if self.layout is None:
             if want_canonical:
                 self.layout = self._init_canonical_layout(
@@ -3282,6 +3295,7 @@ class TieredExpertExtentPacker:
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                     template_w13_normalized=layer_w13_normalized,
                     csf_resident_scales=csf_resident,
+                    weight_pack=layer_weight_pack,
                 )
                 self._reuse_existing = self._check_existing(self.layout)
         elif want_canonical != self._canonical_mode:
@@ -3306,6 +3320,11 @@ class TieredExpertExtentPacker:
             raise ValueError(
                 f"tiered MoE layer {layer_idx} w13_normalized={layer_w13_normalized} "
                 f"differs from layer 0 ({self.layout.template_w13_normalized})"
+            )
+        elif layer_weight_pack != self.layout.weight_pack:
+            raise ValueError(
+                f"tiered MoE layer {layer_idx} weight_pack={layer_weight_pack!r} "
+                f"differs from layer 0 ({self.layout.weight_pack!r})"
             )
 
         if not (self._canonical_mode and csf_resident):
@@ -4222,6 +4241,7 @@ class TieredExpertExtentPacker:
             "a4_prefill_scales": self.layout.template_a4_prefill_scales,
             "csf_resident_scales": bool(self.layout.csf_resident_scales),
             "w13_normalized": bool(self.layout.template_w13_normalized),
+            "weight_pack": self.layout.weight_pack,
             "segments": [p.name for p in self._seg_paths],
         }
         if not self._reuse_existing:

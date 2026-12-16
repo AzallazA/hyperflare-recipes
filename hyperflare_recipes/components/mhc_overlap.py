@@ -1016,6 +1016,7 @@ class PreparedFusedMhcAllReducePostYNorm:
         self.has_addend = bool(has_addend)
         self.emit_mxfp8 = bool(emit_mxfp8)
         self.release_dependents = bool(release_dependents)
+        self.early_release_dependents = bool(early_release_dependents)
         self.experts = experts
         self.dense_projection = None
         self._runners: dict[tuple[bool, int], object] = {}
@@ -1053,6 +1054,8 @@ class PreparedFusedMhcAllReducePostYNorm:
             params = ()
         if "transport" in params:
             extra_kwargs["transport"] = self._transport()
+        if "early_release_dependents" in params:
+            extra_kwargs["early_release_dependents"] = self.early_release_dependents
         return compile_cluster_allreduce_post_y_norm(
             ordinal,
             self.hidden,
@@ -1110,6 +1113,7 @@ class PreparedFusedMhcAllReducePostYNorm:
                     dev_sel,
                     bias,
                     self.release_dependents,
+                    self.early_release_dependents,
                     transport,
                 )
             ] = runner

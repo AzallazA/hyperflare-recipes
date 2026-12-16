@@ -3119,7 +3119,7 @@ class PreparedAttention:
         )
         self.split_swa_h24 = (
             False
-            if shared_compact_disabled
+            if (shared_compact_disabled or self.dcp_tiled_mla)
             else should_use_split_swa_h24(
                 tokens,
                 mode=mode,

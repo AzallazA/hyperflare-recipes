@@ -1201,12 +1201,19 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
         total += _dcp_bytes(verification_samples, 512 * world)
     if config.dcp:
         dcp_rows = max(config.decode_tokens, 64)
-        total += _align256(2 * world * dcp_rows * (DCP_TOPK + DCP_BLOCK_TOPK) * 8 + (512 << 10))
-        # Dedicated AG-only DMA channel for RSA dcp_iq_gather (only needed if prefill_collective
-        # lacks zero-SM all_gather_to_dst for Active-KV prefill reconstruction).
+        dcp_owner_rows = (dcp_rows + world - 1) // world
+        # Two PCIeDCPTopKOwnerExchange instances (dcp_topk_512 + dcp_topk_2048): each owns
+        # signal_bytes(128) = 532,480 B + 2 ping-pong slots of (world * dcp_owner_rows * topk * 8 B).
+        dcp_topk_signals = 2 * 532_480
+        dcp_topk_slots = 2 * world * dcp_owner_rows * (DCP_TOPK + DCP_BLOCK_TOPK) * 8
+        total += _align256(dcp_topk_slots + dcp_topk_signals)
+        # Dedicated AG-only DMA channel for RSA dcp_iq_gather (needed if prefill_collective is
+        # absent or lacks zero-SM all_gather_to_dst for Active-KV prefill reconstruction).
         try:
             from b12x.comm.pcie import DmaAllReduce as _DmaAR
-            _has_recon_ag = callable(getattr(_DmaAR, "all_gather_to_dst", None))
+            _has_recon_ag = callable(getattr(_DmaAR, "all_gather_to_dst", None)) and bool(
+                getattr(config, "stream_overlap", True)
+            )
         except ImportError:
             _has_recon_ag = False
         if (
@@ -3540,6 +3547,24 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         res.close()
                     except Exception:
                         pass
+            for _coll in (
+                vocabulary_collective,
+                sampling_collective,
+                logprob_collective,
+                kv_collective,
+                context_collective,
+                result_collective,
+            ):
+                if _coll is not None and hasattr(_coll, "close"):
+                    try:
+                        _coll.close()
+                    except Exception:
+                        pass
+            if small_peer_slab is not None:
+                try:
+                    small_peer_slab.close()
+                except Exception:
+                    pass
             raise
         finally:
             if unbacked_dynamic:

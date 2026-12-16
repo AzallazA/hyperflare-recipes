@@ -3385,8 +3385,6 @@ class _VerifyTailStage:
         if early is None and t.context is not None:
             if getattr(t, "overlap_context", False):
                 pending_context = t.context.start_prepare(auxiliary, metadata)
-            elif getattr(t, "overlap_context_main", False):
-                pending_context_main = t.context.start_prepare_main(auxiliary)
         raw_lse = None
         use_compact = bool(getattr(t, "use_compact_target_logits", False))
         if t.vocabulary_parallel:
@@ -3487,6 +3485,17 @@ class _VerifyTailStage:
                 disjoint=True,
                 drafts=drafts,
                 draft_valid=valid,
+            )
+
+        if (
+            early is None
+            and t.context is not None
+            and not getattr(t, "overlap_context", False)
+            and getattr(t, "overlap_context_main", False)
+        ):
+            pending_context_main = t.context.start_prepare_main(
+                auxiliary,
+                anchors=(acceptance.counts, hidden),
             )
 
         logprobs_obj = getattr(commit_op, "logprobs", None)

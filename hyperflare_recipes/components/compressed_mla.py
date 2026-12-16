@@ -455,6 +455,8 @@ class PreparedCompressedMLA:
             if state_uses_swa_history(state):
                 run_kw["swa_history"] = inputs.swa_history
                 run_kw["swa_history_rows"] = inputs.swa_history_rows
+            if getattr(state, "uses_kv_ready_before_pdl", False):
+                run_kw["kv_ready_before_pdl"] = True
             if self.fused_mxfp8_wo:
                 return PreparedCall(
                     run=lambda: state.run(
