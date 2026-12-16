@@ -1146,28 +1146,7 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
                          load_engram_full=False, small_ipc=None):
     """Share one RoCE channel across ordered graph collectives on separate hosts."""
     if len(config.devices) == 1:
-        return None, None
-
-
-def _dma_runtime_kwargs(target, *, use_memop_sync: bool, sym_ag_fast_mode: int = 1) -> dict[str, object]:
-    """Return ``use_memop_sync`` / ``sym_ag_fast_mode`` kwargs accepted by ``target``."""
-    try:
-        params = inspect.signature(target.__init__ if isinstance(target, type) else target).parameters
-        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-        kwargs: dict[str, object] = {}
-        if "use_memop_sync" in params or has_var_kw:
-            kwargs["use_memop_sync"] = bool(use_memop_sync)
-        if "sym_ag_fast_mode" in params or has_var_kw:
-            kwargs["sym_ag_fast_mode"] = int(sym_ag_fast_mode)
-        return kwargs
-    except (TypeError, ValueError):
-        return {}
-
-
-def _dma_memop_sync_kwargs(target, use_memop_sync: bool) -> dict[str, bool]:
-    """Return ``{"use_memop_sync": bool}`` when accepted by ``target``."""
-    kw = _dma_runtime_kwargs(target, use_memop_sync=use_memop_sync)
-    return {"use_memop_sync": bool(kw["use_memop_sync"])} if "use_memop_sync" in kw else {}, None, None, None
+        return None, None, None, None, None
     tokens = max(config.prefill_chunk_size, config.decode_tokens, config.request_capacity * config.draft_block_size)
     sample_rows = max(verification_samples, config.request_capacity * config.draft_block_size)
     layouts = ()

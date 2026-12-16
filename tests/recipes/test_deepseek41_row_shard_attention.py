@@ -1184,7 +1184,7 @@ def test_dcp_kv_gather_overlap_schedule_and_transpose_parity(st, pipelined_attn_
             torch.full((st, 64), val, dtype=torch.float32),
         )
 
-    def fake_mla_wo(q_sh, wv_full, metadata, selection, *, indices, window_cache, half_idx, shard_rows, layer_angles):
+    def fake_mla_wo(q_sh, wv_full, metadata, selection, *, indices, window_cache, half_idx, shard_rows, layer_angles, **_kw):
         tag = "A" if half_idx == 0 else "B"
         events.append(f"mla_wo_{tag}")
         assert wv_full.shape == (half, 512)
