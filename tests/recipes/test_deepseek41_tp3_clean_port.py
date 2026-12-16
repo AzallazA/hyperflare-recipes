@@ -1510,26 +1510,34 @@ def test_manifest_parameters_omits_legacy_default_weight_fingerprints():
 
     sm120 = SimpleNamespace(capability=(12, 0), total_bytes=96 << 30, integrated=False)
 
-    # Legacy TP4 resident (no steering_sidecar): omits both fingerprints.
-    tp4_params = DeepSeek41Parameters(
+    # Legacy default (e.g. TP8 / shared-extents baseline, no steering_sidecar): omits both fingerprints.
+    tp8_params = DeepSeek41Parameters(
         prefill_chunk=4096,
         row_shard_prefill=True,
         row_shard_attention=True,
         speculation=SpeculationParameters(method="dspark", draft_tokens=7),
     )
+    tp8_ctx = ParameterContext(world_size=8, gpus=(sm120,) * 8)
+    tp8_keys = {k for k, _, _ in tp8_params.manifest_parameters(tp8_ctx)}
+    assert "deepseek41.target_weight_layout_fingerprint" not in tp8_keys
+    assert "deepseek41.draft_weight_layout_fingerprint" not in tp8_keys
+
+    # TP4 resident emits target fingerprint iff strided_compressor_gemm (fused vg) diverges from legacy,
+    # and always omits draft fingerprint.
     tp4_ctx = ParameterContext(world_size=4, gpus=(sm120,) * 4)
-    tp4_keys = {k for k, _, _ in tp4_params.manifest_parameters(tp4_ctx)}
-    assert "deepseek41.target_weight_layout_fingerprint" not in tp4_keys
+    tp4_pol = tp8_params.resolve_policy(tp4_ctx)
+    tp4_keys = {k for k, _, _ in tp8_params.manifest_parameters(tp4_ctx)}
+    assert ("deepseek41.target_weight_layout_fingerprint" in tp4_keys) is tp4_pol.prefill.strided_compressor_gemm
     assert "deepseek41.draft_weight_layout_fingerprint" not in tp4_keys
 
     # SM120 TP3 all-resident: emits BOTH target and draft fingerprints.
     tp3_ctx = ParameterContext(world_size=3, gpus=(sm120,) * 3)
-    tp3_entries = {k: (s, v) for k, s, v in tp4_params.manifest_parameters(tp3_ctx)}
+    tp3_entries = {k: (s, v) for k, s, v in tp8_params.manifest_parameters(tp3_ctx)}
     assert tp3_entries["deepseek41.target_weight_layout_fingerprint"][0] == ParameterScope.TARGET_WEIGHT
     assert tp3_entries["deepseek41.draft_weight_layout_fingerprint"][0] == ParameterScope.DRAFT_WEIGHT
 
     # Policy rep_wob=True diverges from legacy default target layout.
-    legacy_pol = DeepSeek41TP3Policy.resolve(world_size=4, prefill_chunk_size=4096)
+    legacy_pol = DeepSeek41TP3Policy.resolve(world_size=8, prefill_chunk_size=4096)
     assert legacy_pol.has_non_legacy_target_weight_layout() is False
     assert legacy_pol.has_non_legacy_draft_weight_layout() is False
     rep_wob_pol = replace(legacy_pol, memory=replace(legacy_pol.memory, rep_wob=True))

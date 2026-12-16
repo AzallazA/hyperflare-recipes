@@ -2771,7 +2771,8 @@ class PreparedAttention:
                  index_side_stream=None, index_side_prefill=None, row_shard_index_overlap=None,
                  glue_pass2=None, pin_small_qproj=None, pin_mid_qkv_norm=None, a16_qkv=None,
                  external_tail=False, staged_rebase_window=None,
-                 dcp_context=None, dcp_gather_slot: int = 0):
+                 dcp_context=None, dcp_gather_slot: int = 0,
+                 index_split=None, dsa_max_kv_len: int = 0):
         self.layer, self.weights, self.scratch, self.metadata = layer, weights, scratch, metadata
         self.pool, self.rotary, self.mode = pool, rotary, mode
         self.replay_start = replay_start
@@ -2779,6 +2780,8 @@ class PreparedAttention:
         self.runtime_weights = bool(runtime_weights)
         self.external_tail = bool(external_tail)
         self.policy = policy
+        self.index_split = index_split if dcp_context is None else None
+        self.dsa_max_kv_len = max(0, int(dsa_max_kv_len)) if (mode == "prefill" and dcp_context is None) else 0
 
         dec = None if policy is None else policy.decode
         pf = None if policy is None else policy.prefill
@@ -3471,6 +3474,7 @@ class PreparedAttention:
                     request_ids=None if decl_request_ids is None else decl_request_ids[first:last],
                     token_pages=self.page_table[first:last] if self.use_request_page_table else None,
                     examples=examples, example_role="attention.mxfp4_indexer",
+                    max_kv_len=self.dsa_max_kv_len,
                     **candidates,
                     **dcp_sel_kwargs,
                 )
