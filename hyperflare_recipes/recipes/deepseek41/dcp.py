@@ -108,11 +108,14 @@ def dcp_recon_index_pages(max_superpages: int, world_size: int = 3) -> int:
     return int(max_superpages) * int(world_size)
 
 
+SUPPORTED_DCP_DEGREES = (2, 3, 4)
+
+
 def page_tokens_for_dcp(dcp_degree: int) -> int:
-    """Return logical superpage token span: 128 when DCP=1, 384 when DCP=3."""
+    """Return logical superpage token span: 128 when DCP=1, or 128 * dcp_degree for DCP in (2, 3, 4)."""
     degree = int(dcp_degree)
-    if degree not in (1, 3):
-        raise ValueError(f"DeepSeek V4.1 DCP degree must be 1 or 3, got {dcp_degree!r}")
+    if degree != 1 and degree not in SUPPORTED_DCP_DEGREES:
+        raise ValueError(f"DeepSeek V4.1 DCP degree must be 1, 2, 3, or 4, got {dcp_degree!r}")
     return LOCAL_PAGE_TOKENS * degree
 
 
@@ -149,8 +152,8 @@ def tokens_per_record_for_dcp(ratio: int, dcp_degree: int) -> int:
     d = int(dcp_degree)
     if r not in (1, 2):
         raise ValueError(f"DeepSeek V4.1 compression ratio must be 1 or 2, got {ratio!r}")
-    if d not in (1, 3):
-        raise ValueError(f"DeepSeek V4.1 DCP degree must be 1 or 3, got {dcp_degree!r}")
+    if d != 1 and d not in SUPPORTED_DCP_DEGREES:
+        raise ValueError(f"DeepSeek V4.1 DCP degree must be 1, 2, 3, or 4, got {dcp_degree!r}")
     return r * d
 
 
@@ -163,9 +166,9 @@ class DCPShards:
     index: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
-        if self.world not in (1, 3) or not 0 <= self.rank < self.world:
+        if (self.world != 1 and self.world not in SUPPORTED_DCP_DEGREES) or not 0 <= self.rank < self.world:
             raise ValueError(
-                f"DeepSeek V4.1 DCP requires world in (1, 3) and 0 <= rank < world, "
+                f"DeepSeek V4.1 DCP requires world in (1, 2, 3, 4) and 0 <= rank < world, "
                 f"got rank={self.rank}, world={self.world}"
             )
         if self.world > 1 and (

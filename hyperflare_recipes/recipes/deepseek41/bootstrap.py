@@ -808,16 +808,16 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("DeepSeek V4.1 DFly2 requires tensor parallelism with at least two GPUs")
         spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
         if self.dcp:
-            if len(self.devices) != 3:
-                raise ValueError("DeepSeek V4.1 Architecture B DCP=3 requires exactly 3 GPUs (TP=3)")
+            if len(self.devices) not in (2, 3, 4):
+                raise ValueError("DeepSeek V4.1 Architecture B DCP requires 2, 3, or 4 GPUs (TP=2/3/4)")
             if self.is_dfly2:
                 raise ValueError(
-                    "DeepSeek V4.1 Architecture B DCP=3 Phase 1 supports Target + DSpark only; DFly2 is deferred to Phase 2"
+                    "DeepSeek V4.1 Architecture B DCP Phase 1 supports Target + DSpark only; DFly2 is deferred to Phase 2"
                 )
             if self.sm103 is not None:
-                raise ValueError("DeepSeek V4.1 Architecture B DCP=3 is not supported on SM103")
+                raise ValueError("DeepSeek V4.1 Architecture B DCP is not supported on SM103")
             if spans_hosts:
-                raise ValueError("DeepSeek V4.1 Architecture B DCP=3 requires single-host PCIe TP=3")
+                raise ValueError("DeepSeek V4.1 Architecture B DCP requires single-host PCIe TP=2/3/4")
         if len(self.devices) == 3 and not spans_hosts and (
             self.vocabulary_parallel_sampling or self.row_shard_prefill
         ):

@@ -233,9 +233,9 @@ class DeepSeek41Parameters(RecipeParameters):
         group="advanced options",
         scope=ParameterScope.DEPLOYMENT,
         default_label="off",
-        help="enable Architecture B decode context parallelism (DCP=3, page_tokens=384) on TP=3"
+        help="enable Architecture B decode context parallelism (DCP=TP, page_tokens=128*TP) on single-host PCIe TP=2/3/4"
              " for Target + DSpark",
-        status_label=lambda v: "DCP=3 (page_tokens=384)" if v else None,
+        status_label=lambda v: "DCP (Arch B)" if v else None,
     )
     resident_max_concurrency: int | None = param(
         None,
@@ -569,7 +569,7 @@ class DeepSeek41Parameters(RecipeParameters):
             allowed_row_shard = self._allowed_row_shard_prefill_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_row_shard)
         if self.dcp:
-            sizes = tuple(size for size in sizes if size == 3)
+            sizes = tuple(size for size in sizes if size in (2, 3, 4))
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
@@ -602,14 +602,14 @@ class DeepSeek41Parameters(RecipeParameters):
                     "DeepSeek V4.1 --dcp Phase 1 supports Target + DSpark only; DFly2 is deferred to Phase 2"
                 )
             dcp_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
-            if dcp_world is not None and dcp_world != 3:
+            if dcp_world is not None and dcp_world not in (2, 3, 4):
                 raise UsageError(
-                    f"DeepSeek V4.1 --dcp requires TP=3 (world_size == dcp_degree == 3), got TP={dcp_world}"
+                    f"DeepSeek V4.1 --dcp requires TP in (2, 3, 4) (world_size == dcp_degree), got TP={dcp_world}"
                 )
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("DeepSeek V4.1 --dcp is not supported on SM103; select SM120 GPUs")
             if self.multi_host or (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)):
-                raise UsageError("DeepSeek V4.1 --dcp Phase 1 requires single-host PCIe TP=3")
+                raise UsageError("DeepSeek V4.1 --dcp requires single-host PCIe TP=2/3/4")
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")

@@ -177,22 +177,28 @@ def test_contract_prepare_dcp3_vs_non_dcp():
 def test_parameters_dcp_alignment_and_fail_closed():
     sm120_3 = tuple(SimpleNamespace(capability=(12, 0)) for _ in range(3))
     sm120_4 = tuple(SimpleNamespace(capability=(12, 0)) for _ in range(4))
+    sm120_6 = tuple(SimpleNamespace(capability=(12, 0)) for _ in range(6))
     ctx3 = ParameterContext(world_size=3, gpus=sm120_3)
     ctx4 = ParameterContext(world_size=4, gpus=sm120_4)
+    ctx6 = ParameterContext(world_size=6, gpus=sm120_6)
     params = DeepSeek41Parameters(dcp=True)
     assert params.effective_dcp_degree(3) == 3
+    assert params.effective_dcp_degree(4) == 4
     assert params.adjust_page_tokens(128, ctx3) == 384
+    assert params.adjust_page_tokens(128, ctx4) == 512
     assert params.adjust_context(1048576, ctx3) == 1048320
+    assert params.adjust_context(1048576, ctx4) == 1048576
     assert params.adjust_context(262144, ctx3) == 261888
     assert params.adjust_context(131072, ctx3) == 130944
-    assert params.filter_world_sizes((1, 2, 3, 4, 6), ctx3) == (3,)
+    assert params.filter_world_sizes((1, 2, 3, 4, 6), ctx3) == (3, 4)
 
-    # Valid TP=3 Target + DSpark passes validate().
+    # Valid TP=3 and TP=4 Target + DSpark pass validate().
     params.validate(ctx3)
+    params.validate(ctx4)
 
-    # Reject world_size != 3.
-    with pytest.raises((UsageError, ValueError), match="TP=3"):
-        params.validate(ctx4)
+    # Reject world_size not in (2, 3, 4).
+    with pytest.raises((UsageError, ValueError), match="TP in \\(2, 3, 4\\)"):
+        params.validate(ctx6)
 
     # Reject DFly2 in Phase 1 (Carbon Bug #8).
     dfly_params = DeepSeek41Parameters(
@@ -248,19 +254,35 @@ def test_preparation_config_dcp_alignment_and_guards():
             context=261888,
         )
 
-    # Reject TP=4 with DCP=3.
-    with pytest.raises(ValueError, match="3 GPUs"):
+    # TP=4 DCP=4 (512-aligned context, staged_row_shard_max_tokens=0) succeeds.
+    cfg4 = PreparationConfig(
+        parameters=DeepSeek41Parameters(dcp=True, prefill_chunk=4096),
+        devices=(0, 1, 2, 3),
+        context=1048576,
+    )
+    assert cfg4.dcp is True
+    assert cfg4.dcp_degree == 4
+    assert cfg4.page_tokens == 512
+    assert cfg4.policy is not None
+    assert cfg4.policy.dcp_degree == 4
+    assert cfg4.policy.prefill.staged_row_shard_max_tokens == 0
+
+    # Reject TP=6 with DCP.
+    with pytest.raises(ValueError, match="2, 3, or 4 GPUs"):
         PreparationConfig(
             parameters=DeepSeek41Parameters(dcp=True, prefill_chunk=4096),
-            devices=(0, 1, 2, 3),
-            context=261888,
+            devices=(0, 1, 2, 3, 4, 5),
+            context=1048576,
         )
 
     # Policy fail-closed checks.
     with pytest.raises(ValueError, match="DFly2"):
         DeepSeek41TP3Policy.resolve(world_size=3, is_dfly2=True, dcp=True)
-    with pytest.raises(ValueError, match="dcp_degree == 3"):
-        DeepSeek41TP3Policy.resolve(world_size=4, dcp=True)
+    with pytest.raises(ValueError, match="\\(2, 3, 4\\)"):
+        DeepSeek41TP3Policy.resolve(world_size=6, dcp=True)
+    tp4_dcp = DeepSeek41TP3Policy.resolve(world_size=4, dcp=True, row_shard_prefill=True, row_shard_attention=True)
+    assert tp4_dcp.dcp_degree == 4
+    assert tp4_dcp.prefill.staged_row_shard_max_tokens == 0
 
     # Non-DCP PreparationConfig remains 100% unchanged.
     cfg_std = PreparationConfig(

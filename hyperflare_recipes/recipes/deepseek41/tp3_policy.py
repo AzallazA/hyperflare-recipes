@@ -824,9 +824,9 @@ class DeepSeek41TP3Policy:
                 raise ValueError(
                     "DeepSeek V4.1 DCP Phase 1 supports Target + DSpark only; DFly2 is deferred to Phase 2"
                 )
-            if world != 3:
+            if world not in (2, 3, 4):
                 raise ValueError(
-                    f"DeepSeek V4.1 DCP Phase 1 requires world_size == dcp_degree == 3, got world_size={world}"
+                    f"DeepSeek V4.1 DCP requires world_size == dcp_degree in (2, 3, 4), got world_size={world}"
                 )
             dcp_degree = world
         if (exl3_parked or is_exl3) and not is_sm103 and not is_roce:
@@ -1244,7 +1244,7 @@ class DeepSeek41TP3Policy:
                 engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
-                staged_row_shard_max_tokens=tp4_rs_stage_max,
+                staged_row_shard_max_tokens=0 if dcp_degree > 1 else tp4_rs_stage_max,
                 row_shard_weights=parsed_row_shard_weights if use_rsa else None,
             )
             decode = DecodeFusionPolicy(
