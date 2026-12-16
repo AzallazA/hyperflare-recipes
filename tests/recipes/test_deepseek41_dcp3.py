@@ -175,8 +175,8 @@ def test_contract_prepare_dcp3_vs_non_dcp():
 
 
 def test_parameters_dcp_alignment_and_fail_closed():
-    sm120_3 = tuple(SimpleNamespace(capability=(12, 0)) for _ in range(3))
-    sm120_4 = tuple(SimpleNamespace(capability=(12, 0)) for _ in range(4))
+    sm120_3 = tuple(SimpleNamespace(capability=(12, 0), total_bytes=96 << 30) for _ in range(3))
+    sm120_4 = tuple(SimpleNamespace(capability=(12, 0), total_bytes=96 << 30) for _ in range(4))
     sm120_6 = tuple(SimpleNamespace(capability=(12, 0)) for _ in range(6))
     ctx3 = ParameterContext(world_size=3, gpus=sm120_3)
     ctx4 = ParameterContext(world_size=4, gpus=sm120_4)
@@ -1640,6 +1640,164 @@ def test_staged_dcp_recon_kv_and_idx_plumbing():
     rs_stage(*rs_args)
     assert captured["kw"]["dcp_recon_kv"].shape == (8, 64 * 288)
     assert captured["kw"]["dcp_recon_index"] is idx_buf
+
+
+def test_tp4_dcp2_and_dcp4_subgroup_contracts():
+    from hyperflare_recipes.recipes.deepseek41.dcp import (
+        DCPShards,
+        dcp_recon_latent_pages,
+        dcp_recon_r1_max_superpages,
+    )
+    from hyperflare_recipes.recipes.deepseek41.attention import AttentionIndices
+
+    sm120_3 = tuple(SimpleNamespace(capability=(12, 0), total_bytes=96 << 30) for _ in range(3))
+    sm120_4 = tuple(SimpleNamespace(capability=(12, 0), total_bytes=96 << 30) for _ in range(4))
+    ctx3 = ParameterContext(world_size=3, gpus=sm120_3)
+    ctx4 = ParameterContext(world_size=4, gpus=sm120_4)
+
+    # TP=4 with --dcp-degree 2 (paired {0,1} and {2,3} subgroups)
+    p_dcp2 = DeepSeek41Parameters(dcp_degree=2)
+    assert p_dcp2.dcp_enabled is True
+    assert p_dcp2.effective_dcp_degree(4) == 2
+    assert p_dcp2.adjust_page_tokens(128, ctx4) == 256
+    assert p_dcp2.adjust_context(1048576, ctx4) == 1048576
+    assert p_dcp2.filter_world_sizes((1, 2, 3, 4, 6), ctx4) == (4,)
+    p_dcp2.validate(ctx4)
+
+    # Reject --dcp-degree 2 on TP=3 (2 does not divide 3).
+    with pytest.raises((UsageError, ValueError), match="divide TP world size"):
+        p_dcp2.validate(ctx3)
+
+    # PreparationConfig + Policy for TP=4 DCP=2 and TP=4 DCP=4
+    cfg4_d2 = PreparationConfig(
+        parameters=DeepSeek41Parameters(dcp_degree=2, prefill_chunk=4096),
+        devices=(0, 1, 2, 3),
+        context=1048576,
+    )
+    assert cfg4_d2.dcp is True
+    assert cfg4_d2.dcp_degree == 2
+    assert cfg4_d2.page_tokens == 256
+    assert cfg4_d2.policy.dcp_degree == 2
+    assert cfg4_d2.policy.prefill.staged_row_shard_max_tokens == 0
+
+    cfg4_d4 = PreparationConfig(
+        parameters=DeepSeek41Parameters(dcp_degree=4, prefill_chunk=4096),
+        devices=(0, 1, 2, 3),
+        context=1048576,
+    )
+    assert cfg4_d4.dcp_degree == 4
+    assert cfg4_d4.page_tokens == 512
+    assert cfg4_d4.policy.dcp_degree == 4
+
+    # DCPShards subgroup rank tensors (rank-agnostic identical shapes across all 4 TP ranks)
+    dev = torch.device("cpu")
+    for gr in range(4):
+        s = DCPShards.on(gr % 2, 2, dev, global_rank=gr, tp_world=4)
+        assert s.rank == gr % 2
+        assert s.world == 2
+        assert s.index.tolist() == [gr % 2]
+        assert s.group_ranks.tolist() == ([0, 1] if gr < 2 else [2, 3])
+
+    # Recon superpage caps (~72 MiB latent <= 262K ctx) and latent page divisibility
+    assert dcp_recon_r1_max_superpages(2) == 1024
+    assert dcp_recon_r1_max_superpages(3) == 683
+    assert dcp_recon_r1_max_superpages(4) == 512
+    assert dcp_recon_latent_pages(1024, 1, 2) == 4096
+    assert dcp_recon_latent_pages(512, 1, 4) == 4096
+    assert dcp_recon_latent_pages(2048, 2, 4) == 8192
+
+    # AttentionIndices accepts dcp_degree in (1, 2, 3, 4)
+    dummy_meta = SimpleNamespace(
+        positions=torch.zeros(4, dtype=torch.int32),
+        page_table=torch.zeros((1, 4), dtype=torch.int32),
+        lengths=torch.zeros(1, dtype=torch.int32),
+        starts=torch.zeros(1, dtype=torch.int32),
+        requests=torch.zeros(4, dtype=torch.int32),
+        window_slots=torch.zeros(4, dtype=torch.int32),
+        max_query_tokens=4,
+    )
+    for deg in (2, 3, 4):
+        idx = AttentionIndices(
+            dummy_meta,
+            mode="decode",
+            tokens=4,
+            page_size=128,
+            width=128,
+            ratios=(1, 2),
+            dcp_degree=deg,
+            dcp_rank=torch.tensor([0], dtype=torch.int64),
+        )
+        assert idx.dcp_degree == deg
+
+    # Verify resolve_policy honors --dcp-degree 2 BOTH with and without --dcp (Carbon HIGH #1).
+    pol_only_deg2 = DeepSeek41Parameters(dcp_degree=2).resolve_policy(ctx4)
+    assert pol_only_deg2.dcp_degree == 2
+    assert pol_only_deg2.prefill.staged_row_shard_max_tokens == 0
+    pol_both_deg2 = DeepSeek41Parameters(dcp=True, dcp_degree=2).resolve_policy(ctx4)
+    assert pol_both_deg2.dcp_degree == 2
+    pol_dcp4 = DeepSeek41Parameters(dcp=True).resolve_policy(ctx4)
+    assert pol_dcp4.dcp_degree == 4
+    assert pol_dcp4.prefill.staged_row_shard_max_tokens == 0
+
+    # Simulated 4-rank end-to-end oracle across TP=4 DCP=2 ({0,1}/{2,3}) and TP=4 DCP=4:
+    # verify every global position maps to exact owner rank & unique local slot, and that
+    # ranks 2 & 3 in TP=4 DCP=2 slice their own [2, 3] RSA shards in _dcp_run_tiled_mla.
+    from hyperflare_recipes.recipes.deepseek41.dcp import (
+        dcp_local_record_counts,
+        dcp_local_slots,
+        group_records_for_ratio,
+    )
+
+    for deg in (2, 4):
+        pt_toks = 128 * deg
+        num_sp = 3
+        total_toks = num_sp * pt_toks
+        for ratio in (1, 2):
+            pos = torch.arange(total_toks, dtype=torch.int32)
+            pages = pos // pt_toks
+            g_rec = group_records_for_ratio(ratio)
+            # Check all ranks in each DCP subgroup partition [0..total_toks//ratio) bijectively
+            for subgroup_base in range(0, 4, deg):
+                seen_global = {}
+                for local_r in range(deg):
+                    slots = dcp_local_slots(pos, pages, local_r, deg, ratio)
+                    valid_mask = slots >= 0
+                    valid_pos = pos[valid_mask]
+                    valid_slots = slots[valid_mask]
+                    # For ratio=2, adjacent token pairs (2k, 2k+1) share one compressed record slot k.
+                    assert valid_slots.numel() == total_toks // deg
+                    assert torch.unique(valid_slots).numel() == total_toks // (deg * ratio)
+                    assert int(valid_slots.max()) == num_sp * (128 // ratio) - 1
+                    for p_i in valid_pos.tolist():
+                        rec_id = p_i // ratio
+                        owner = subgroup_base + local_r
+                        if rec_id in seen_global:
+                            assert seen_global[rec_id] == owner
+                        else:
+                            seen_global[rec_id] = owner
+                assert len(seen_global) == total_toks // ratio
+            # Verify dcp_local_record_counts sums across subgroup to exact global record count
+            g_len = torch.tensor([total_toks // ratio], dtype=torch.int32)
+            tot_local = sum(
+                int(dcp_local_record_counts(g_len, r, deg, g_rec).item()) for r in range(deg)
+            )
+            assert tot_local == total_toks // ratio
+
+    # Verify rank-agnostic group_ranks slicing for TP=4 DCP=2 RSA fallback on all 4 ranks (Carbon BLOCKER #3)
+    tp_world, deg, shard_rows, tile = 4, 2, 32, 16
+    global_sel = torch.arange(tp_world * shard_rows * 512, dtype=torch.int32).view(tp_world * shard_rows, 512)
+    for gr in range(tp_world):
+        shards = DCPShards.on(gr % deg, deg, dev, global_rank=gr, tp_world=tp_world)
+        tile_gidx = (
+            global_sel.view(tp_world, shard_rows, 512)[:, 0:tile]
+            .index_select(0, shards.group_ranks)
+            .reshape(deg * tile, 512)
+        )
+        my_gidx = torch.index_select(tile_gidx.view(deg, tile, 512), 0, shards.index).squeeze(0)
+        expected = global_sel[gr * shard_rows : gr * shard_rows + tile]
+        assert torch.equal(my_gidx, expected), f"TP=4 DCP=2 RSA slice mismatch on global rank {gr}"
+
+
 
 
 

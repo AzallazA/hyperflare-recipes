@@ -233,9 +233,19 @@ class DeepSeek41Parameters(RecipeParameters):
         group="advanced options",
         scope=ParameterScope.DEPLOYMENT,
         default_label="off",
-        help="enable Architecture B decode context parallelism (DCP=TP, page_tokens=128*TP) on single-host PCIe TP=2/3/4"
-             " for Target + DSpark",
+        help="enable Architecture B decode context parallelism (defaults to DCP=TP on single-host PCIe TP=2/3/4;"
+             " combine with --dcp-degree 2 on TP=4 for paired 2-GPU DCP subgroups)",
         status_label=lambda v: "DCP (Arch B)" if v else None,
+    )
+    dcp_degree: int | None = param(
+        None,
+        flag="--dcp-degree",
+        metavar="N",
+        value_type=int,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        help="explicit Architecture B DCP shard degree (2, 3, or 4; must divide TP world size, e.g. 2 or 4 on TP=4)",
+        status_label=lambda v: f"DCP={v}" if v and v > 1 else None,
     )
     resident_max_concurrency: int | None = param(
         None,
@@ -391,6 +401,11 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("packed_prefill must be a boolean")
         if type(self.dcp) is not bool:
             raise TypeError("dcp must be a boolean")
+        if self.dcp_degree is not None:
+            if isinstance(self.dcp_degree, bool) or not isinstance(self.dcp_degree, int):
+                raise TypeError("dcp_degree must be an integer")
+            if self.dcp_degree not in (1, 2, 3, 4):
+                raise ValueError(f"dcp_degree must be 1, 2, 3, or 4, got {self.dcp_degree!r}")
         if self.resident_max_concurrency is not None and (
             isinstance(self.resident_max_concurrency, bool)
             or not isinstance(self.resident_max_concurrency, int)
@@ -434,20 +449,28 @@ class DeepSeek41Parameters(RecipeParameters):
 
         return resolve_engram_tables_dir(self.engram_tables_dir)
 
+    @property
+    def dcp_enabled(self) -> bool:
+        if self.dcp_degree is not None:
+            return self.dcp_degree > 1
+        return bool(self.dcp)
+
     def effective_dcp_degree(self, world_size: int | None = None) -> int:
+        if self.dcp_degree is not None:
+            return int(self.dcp_degree)
         if not self.dcp:
             return 1
         return 3 if world_size is None else int(world_size)
 
     def adjust_page_tokens(self, page_tokens: int, context: ParameterContext) -> int:
         base = super().adjust_page_tokens(page_tokens, context)
-        if not self.dcp:
+        if not self.dcp_enabled:
             return base
         return page_tokens_for_dcp(self.effective_dcp_degree(context.world_size))
 
     def adjust_context(self, context_tokens: int, context: ParameterContext) -> int:
         base = super().adjust_context(context_tokens, context)
-        if not self.dcp:
+        if not self.dcp_enabled:
             return base
         pt = page_tokens_for_dcp(self.effective_dcp_degree(context.world_size))
         return align_dcp_context(base, pt)
@@ -511,7 +534,8 @@ class DeepSeek41Parameters(RecipeParameters):
             trellismx=is_trellismx,
             exl3_parked=is_exl3_parked,
             is_exl3=is_exl3,
-            dcp=self.dcp,
+            dcp=self.dcp_enabled,
+            dcp_degree=self.dcp_degree,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
             row_shard_weights=self.row_shard_weights,
@@ -568,8 +592,12 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.row_shard_prefill and not self._is_unified_offload_export(context):
             allowed_row_shard = self._allowed_row_shard_prefill_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_row_shard)
-        if self.dcp:
-            sizes = tuple(size for size in sizes if size in (2, 3, 4))
+        if self.dcp_enabled:
+            req_d = self.dcp_degree
+            if req_d is not None:
+                sizes = tuple(size for size in sizes if size in (2, 3, 4) and size % req_d == 0)
+            else:
+                sizes = tuple(size for size in sizes if size in (2, 3, 4))
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
@@ -596,7 +624,7 @@ class DeepSeek41Parameters(RecipeParameters):
                     f"DeepSeek V4.1 EXL3 requires world size dividing moe_intermediate_size/128 "
                     f"(got TP={exl3_world}; supported: 1, 2, 3, 6)"
                 )
-        if self.dcp:
+        if self.dcp_enabled:
             if self.speculation is not None and self.speculation.method == "dfly2":
                 raise UsageError(
                     "DeepSeek V4.1 --dcp Phase 1 supports Target + DSpark only; DFly2 is deferred to Phase 2"
@@ -604,7 +632,16 @@ class DeepSeek41Parameters(RecipeParameters):
             dcp_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
             if dcp_world is not None and dcp_world not in (2, 3, 4):
                 raise UsageError(
-                    f"DeepSeek V4.1 --dcp requires TP in (2, 3, 4) (world_size == dcp_degree), got TP={dcp_world}"
+                    f"DeepSeek V4.1 --dcp requires TP in (2, 3, 4), got TP={dcp_world}"
+                )
+            eff_deg = self.effective_dcp_degree(dcp_world)
+            if eff_deg not in (2, 3, 4):
+                raise UsageError(
+                    f"DeepSeek V4.1 --dcp-degree must be 2, 3, or 4, got {eff_deg}"
+                )
+            if dcp_world is not None and dcp_world % eff_deg != 0:
+                raise UsageError(
+                    f"DeepSeek V4.1 --dcp-degree ({eff_deg}) must divide TP world size ({dcp_world})"
                 )
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("DeepSeek V4.1 --dcp is not supported on SM103; select SM120 GPUs")

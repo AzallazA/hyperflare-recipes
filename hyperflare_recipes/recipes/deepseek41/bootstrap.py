@@ -107,6 +107,7 @@ from .dcp import (
     DCP_BLOCK_TOPK,
     DCP_GATHER_MAX_ROWS,
     DCP_IQ_GATHER_MAX_SHARD_ROWS,
+    DCP_RECON_MAX_CHUNK_BYTES,
     DCP_RSA_TILE_ROWS,
     DCP_TOPK,
     NVFP4_LATENT_RECORD_BYTES,
@@ -610,11 +611,17 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def dcp(self) -> bool:
+        if hasattr(self.parameters, "dcp_enabled"):
+            return bool(self.parameters.dcp_enabled)
         return bool(getattr(self.parameters, "dcp", False))
 
     @property
     def dcp_degree(self) -> int:
-        return len(self.devices) if self.dcp else 1
+        if not self.dcp:
+            return 1
+        if hasattr(self.parameters, "effective_dcp_degree"):
+            return int(self.parameters.effective_dcp_degree(len(self.devices)))
+        return len(self.devices)
 
     @property
     def page_tokens(self) -> int:
@@ -810,6 +817,11 @@ class PreparationConfig(BasePreparationConfig):
         if self.dcp:
             if len(self.devices) not in (2, 3, 4):
                 raise ValueError("DeepSeek V4.1 Architecture B DCP requires 2, 3, or 4 GPUs (TP=2/3/4)")
+            if self.dcp_degree not in (2, 3, 4) or len(self.devices) % self.dcp_degree != 0:
+                raise ValueError(
+                    f"DeepSeek V4.1 Architecture B DCP degree ({self.dcp_degree}) must be in (2, 3, 4) "
+                    f"and divide TP world size ({len(self.devices)})"
+                )
             if self.is_dfly2:
                 raise ValueError(
                     "DeepSeek V4.1 Architecture B DCP Phase 1 supports Target + DSpark only; DFly2 is deferred to Phase 2"
@@ -845,6 +857,7 @@ class PreparationConfig(BasePreparationConfig):
                 tiered_offload=self.tiered_moe_offload.enabled,
                 trellismx=self.trellismx_sidecar_sha256 is not None,
                 dcp=self.dcp,
+                dcp_degree=self.dcp_degree if self.dcp else None,
                 speculative_graph_budget=int(
                     self.parameters.speculation.graph_budget
                     if (self.parameters.speculation is not None and self.parameters.speculation.graph_budget is not None)
@@ -1200,25 +1213,22 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
         total += _dcp_bytes(verification_samples, 64 * world)
         total += _dcp_bytes(verification_samples, 512 * world)
     if config.dcp:
-        dcp_rows = max(config.decode_tokens, 64)
-        dcp_owner_rows = (dcp_rows + world - 1) // world
-        # Two PCIeDCPTopKOwnerExchange instances (dcp_topk_512 + dcp_topk_2048): each owns
-        # signal_bytes(128) = 532,480 B + 2 ping-pong slots of (world * dcp_owner_rows * topk * 8 B).
-        dcp_topk_signals = 2 * 532_480
-        dcp_topk_slots = 2 * world * dcp_owner_rows * (DCP_TOPK + DCP_BLOCK_TOPK) * 8
-        total += _align256(dcp_topk_slots + dcp_topk_signals)
-        # Dedicated AG-only DMA channel for RSA dcp_iq_gather (needed if prefill_collective is
-        # absent or lacks zero-SM all_gather_to_dst for Active-KV prefill reconstruction).
-        try:
-            from b12x.comm.pcie import DmaAllReduce as _DmaAR
-            _has_recon_ag = callable(getattr(_DmaAR, "all_gather_to_dst", None)) and bool(
-                getattr(config, "stream_overlap", True)
-            )
-        except ImportError:
-            _has_recon_ag = False
+        dcp_deg = int(getattr(config, "dcp_degree", world))
+        dcp_subgroup = 1 < dcp_deg < world
+        if not dcp_subgroup:
+            dcp_rows = max(config.decode_tokens, 64)
+            dcp_owner_rows = (dcp_rows + dcp_deg - 1) // dcp_deg
+            # Two PCIeDCPTopKOwnerExchange instances (dcp_topk_512 + dcp_topk_2048): each owns
+            # signal_bytes(128) = 532,480 B + 2 ping-pong slots of (dcp_deg * dcp_owner_rows * topk * 8 B)
+            # + counted=True counts buffers (2 * dcp_owner_rows * dcp_deg * 4 B per exchange).
+            dcp_topk_signals = 2 * 532_480
+            dcp_topk_slots = 2 * dcp_deg * dcp_owner_rows * (DCP_TOPK + DCP_BLOCK_TOPK) * 8
+            dcp_topk_counts = 2 * 2 * dcp_owner_rows * dcp_deg * 4
+            total += _align256(dcp_topk_slots + dcp_topk_counts + dcp_topk_signals)
+        # Dedicated AG-only DMA channel for RSA dcp_iq_gather: isolates >262K r=1 rsa_dcp fallback
+        # (or layers without recon) from concurrent `_start_ffn_gather` on `prefill_collective`.
         if (
-            not _has_recon_ag
-            and getattr(config, "row_shard_attention", False)
+            getattr(config, "row_shard_attention", False)
             and getattr(config, "prefill_chunk_size", 0) >= 768
             and world > 1
             and _dma_all_reduce_capable_target()[0] is not None
@@ -2744,32 +2754,63 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             from b12x.comm.pcie.pcie_dcp_kv_gather import PCIeDCPKVGather
             from b12x.comm.pcie.pcie_dcp_topk import PCIeDCPTopKOwnerExchange
 
+            dcp_deg = config.dcp_degree
+            dcp_subgroup = 1 < dcp_deg < shard.world_size
+            if dcp_subgroup:
+                import torch.distributed as _dist
+
+                # Collectively build contiguous DCP subgroups (e.g. {0,1} and {2,3} for DCP=2 on TP=4)
+                # in identical order across all TP ranks, register each subgroup with the coordinator,
+                # and scope PeerStorage descriptors strictly to subgroup members (avoiding world-scoped PeerSlab).
+                dcp_group = None
+                my_group_idx = shard.rank // dcp_deg
+                pg_backend = _dist.get_backend(group)
+                for g_idx in range(shard.world_size // dcp_deg):
+                    sub_ranks = list(range(g_idx * dcp_deg, (g_idx + 1) * dcp_deg))
+                    pg = _dist.new_group(ranks=sub_ranks, backend=pg_backend)
+                    if coordinator is not None and hasattr(coordinator, "register_group"):
+                        coordinator.register_group(tuple(sub_ranks), pg)
+                    if g_idx == my_group_idx:
+                        dcp_group = pg
+                dcp_rank = shard.rank % dcp_deg
+                dcp_ipc = (
+                    core_storage.peer_storage.for_group(dcp_group)
+                    if hasattr(core_storage.peer_storage, "for_group")
+                    else core_storage.peer_storage
+                )
+                dcp_small_ipc = dcp_ipc
+            else:
+                dcp_group = group
+                dcp_rank = shard.rank
+                dcp_ipc = core_storage.peer_storage
+                dcp_small_ipc = small_ipc
+
             dcp_topk_max_rows = max(config.decode_tokens, 64)
             dcp_gather_max_rows = max(config.decode_tokens, DCP_GATHER_MAX_ROWS)
             dcp_kv_gather = PCIeDCPKVGather.from_exchange_group(
-                exchange_group=group,
+                exchange_group=dcp_group,
                 device=device,
                 max_rows=dcp_gather_max_rows,
                 topk=DCP_TOPK,
                 record_bytes=NVFP4_LATENT_RECORD_BYTES,
                 stream_affine=False,
-                ipc=core_storage.peer_storage,
+                ipc=dcp_ipc,
             )
             dcp_topk_512 = PCIeDCPTopKOwnerExchange.from_exchange_group(
-                exchange_group=group,
+                exchange_group=dcp_group,
                 device=device,
                 max_rows=dcp_topk_max_rows,
                 topk=DCP_TOPK,
                 stream_affine=False,
-                ipc=small_ipc,
+                ipc=dcp_small_ipc,
             )
             dcp_topk_2048 = PCIeDCPTopKOwnerExchange.from_exchange_group(
-                exchange_group=group,
+                exchange_group=dcp_group,
                 device=device,
                 max_rows=dcp_topk_max_rows,
                 topk=DCP_BLOCK_TOPK,
                 stream_affine=False,
-                ipc=small_ipc,
+                ipc=dcp_small_ipc,
             )
             dcp_local_flat_slots = persistent_copy(
                 torch.arange(DCP_RSA_TILE_ROWS * DCP_TOPK, dtype=torch.int32, device=device)
@@ -2779,35 +2820,59 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if coordinator is not None and not coordinator.spans_hosts:
                 # Dedicated AllReduce isolates DCP main-stream broadcasts from engram_side / cr_engram on `collective`.
                 dcp_reduction_runtime = create_all_reduce_runtime(
-                    group,
+                    dcp_group,
                     device,
                     max_tokens=dcp_topk_max_rows,
                     hidden_size=DCP_BLOCK_TOPK * 4,
-                    ipc=core_storage.peer_storage,
+                    ipc=dcp_ipc,
                 )
                 dcp_owned_extra.append(dcp_reduction_runtime)
             else:
                 dcp_reduction_runtime = collective
-            dcp_recon_runtime = (
-                prefill_collective
-                if (
+            dcp_recon_runtime = None
+            if coordinator is not None and not coordinator.spans_hosts:
+                if dcp_subgroup:
+                    # Dedicated subgroup AG-only DMA channel keeps Active-KV prefill recon strictly
+                    # inside each DCP pair (e.g. {0,1} and {2,3} on TP=4 DCP=2).
+                    dma_ar_mode, dma_ar_target = _dma_all_reduce_capable_target()
+                    recon_bytes = dcp_deg * DCP_RECON_MAX_CHUNK_BYTES
+                    if dma_ar_mode == "wrapper":
+                        dcp_recon_runtime = dma_ar_target(
+                            dcp_group,
+                            device,
+                            max_tokens=max(1, recon_bytes // (2 * 4096)),
+                            hidden_size=4096,
+                            ipc=dcp_small_ipc,
+                            all_reduce_capable=False,
+                        )
+                    elif dma_ar_mode == "direct":
+                        dcp_recon_runtime = dma_ar_target(
+                            exchange_group=dcp_group,
+                            device=device,
+                            max_bytes=recon_bytes,
+                            ipc=dcp_small_ipc,
+                            all_reduce_capable=False,
+                        )
+                    if dcp_recon_runtime is not None and callable(
+                        getattr(dcp_recon_runtime, "all_gather_to_dst", None)
+                    ):
+                        dcp_owned_extra.append(dcp_recon_runtime)
+                    else:
+                        dcp_recon_runtime = None
+                elif (
                     prefill_collective is not None
                     and callable(getattr(prefill_collective, "all_gather_to_dst", None))
-                    and coordinator is not None
-                    and not coordinator.spans_hosts
-                )
-                else None
-            )
+                ):
+                    dcp_recon_runtime = prefill_collective
             dcp_identity_page_table = persistent_copy(
-                torch.arange(blocks * shard.world_size, dtype=torch.int32, device=device).view(
-                    1, blocks * shard.world_size
+                torch.arange(blocks * dcp_deg, dtype=torch.int32, device=device).view(
+                    1, blocks * dcp_deg
                 )
             )
             record_numeric_tensor(dcp_identity_page_table)
             dcp_iq_gather_runtime = None
             if (
-                dcp_recon_runtime is None
-                and coordinator is not None
+                coordinator is not None
                 and not coordinator.spans_hosts
                 and config.row_shard_attention
                 and config.prefill_chunk_size >= 768
@@ -2838,7 +2903,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 if dcp_iq_gather_runtime is not None:
                     dcp_owned_extra.append(dcp_iq_gather_runtime)
             dcp_context = DCPContext(
-                shards=DCPShards.on(shard.rank, shard.world_size, device),
+                shards=DCPShards.on(
+                    dcp_rank,
+                    dcp_deg,
+                    device,
+                    global_rank=shard.rank,
+                    tp_world=shard.world_size,
+                ),
                 kv_gather=dcp_kv_gather,
                 topk_512=dcp_topk_512,
                 topk_2048=dcp_topk_2048,

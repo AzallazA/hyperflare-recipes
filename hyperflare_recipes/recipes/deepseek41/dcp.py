@@ -111,6 +111,18 @@ def dcp_recon_index_pages(max_superpages: int, world_size: int = 3) -> int:
 SUPPORTED_DCP_DEGREES = (2, 3, 4)
 
 
+def dcp_recon_r1_max_superpages(dcp_degree: int) -> int:
+    """Return max superpages for r=1 Active-KV prefill recon (~72 MiB latent <= 262K ctx)."""
+    degree = int(dcp_degree)
+    if degree == 2:
+        return 1024  # 1024 * 256 = 262,144 tokens (72 MiB latent)
+    if degree == 3:
+        return DCP_RECON_R1_MAX_SUPERPAGES  # 683 * 384 = 262,272 tokens (72 MiB latent)
+    if degree == 4:
+        return 512  # 512 * 512 = 262,144 tokens (72 MiB latent)
+    return DCP_RECON_R1_MAX_SUPERPAGES
+
+
 def page_tokens_for_dcp(dcp_degree: int) -> int:
     """Return logical superpage token span: 128 when DCP=1, or 128 * dcp_degree for DCP in (2, 3, 4)."""
     degree = int(dcp_degree)
@@ -159,11 +171,18 @@ def tokens_per_record_for_dcp(ratio: int, dcp_degree: int) -> int:
 
 @dataclass(frozen=True)
 class DCPShards:
-    """Rank-local DCP shard descriptor with device rank tensor for rank-agnostic AOT compilation."""
+    """Rank-local DCP shard descriptor with device rank tensor for rank-agnostic AOT compilation.
+
+    When ``world < tp_world`` (e.g. sub-group ``DCP=2`` on ``TP=4`` with mirrored pairs
+    ``{0, 1}`` and ``{2, 3}``), ``rank`` is the subgroup-local rank (``global_rank % world``)
+    and ``group_ranks`` is a 1D ``int64`` device tensor of global TP ranks in this subgroup so
+    rank-agnostic AOT graphs can slice RSA tensors identically across all TP ranks.
+    """
 
     rank: int = 0
     world: int = 1
     index: torch.Tensor | None = None
+    group_ranks: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         if (self.world != 1 and self.world not in SUPPORTED_DCP_DEGREES) or not 0 <= self.rank < self.world:
@@ -179,15 +198,45 @@ class DCPShards:
             raise ValueError(
                 "DeepSeek V4.1 DCP shards require rank as a 1-element int64 device tensor"
             )
+        if self.group_ranks is not None and (
+            self.group_ranks.shape != (self.world,)
+            or self.group_ranks.dtype != torch.int64
+        ):
+            raise ValueError(
+                f"DeepSeek V4.1 DCP group_ranks must be int64 ({self.world},), "
+                f"got shape={tuple(self.group_ranks.shape)} dtype={self.group_ranks.dtype}"
+            )
 
     @classmethod
-    def on(cls, rank: int, world: int, device) -> "DCPShards":
-        idx = (
-            torch.tensor([int(rank)], dtype=torch.int64, device=device)
-            if int(world) > 1
-            else None
-        )
-        return cls(rank=int(rank), world=int(world), index=idx)
+    def on(
+        cls,
+        rank: int,
+        world: int,
+        device,
+        *,
+        global_rank: int | None = None,
+        tp_world: int | None = None,
+    ) -> "DCPShards":
+        w = int(world)
+        r = int(rank)
+        dev = torch.device(device)
+        idx = torch.tensor([r], dtype=torch.int64, device=dev) if w > 1 else None
+        grp_ranks = None
+        if w > 1 and tp_world is not None and int(tp_world) > w:
+            gr = r if global_rank is None else int(global_rank)
+            base = (gr // w) * w
+            grp_ranks = torch.tensor(list(range(base, base + w)), dtype=torch.int64, device=dev)
+        if dev.type == "cuda":
+            from ignition.preparation.persistent import persistent_copy
+            from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+            if idx is not None:
+                idx = persistent_copy(idx)
+                record_numeric_tensor(idx)
+            if grp_ranks is not None:
+                grp_ranks = persistent_copy(grp_ranks)
+                record_numeric_tensor(grp_ranks)
+        return cls(rank=r, world=w, index=idx, group_ranks=grp_ranks)
 
     @property
     def enabled(self) -> bool:
@@ -1304,6 +1353,7 @@ __all__ = [
     "DCP_RECON_MAX_CHUNK_BYTES",
     "DCP_RECON_MIN_TOKENS",
     "DCP_RECON_R1_MAX_SUPERPAGES",
+    "dcp_recon_r1_max_superpages",
     "DCP_RSA_TILE_ROWS",
     "DCP_TOPK",
     "GROUP_TOKENS",

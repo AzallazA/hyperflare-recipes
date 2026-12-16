@@ -809,6 +809,7 @@ class DeepSeek41TP3Policy:
         exl3_parked: bool = False,
         is_exl3: bool = False,
         dcp: bool = False,
+        dcp_degree: int | None = None,
         speculative_graph_budget: int = 64,
         resident_budget_bytes: int | None = None,
         staged_compile: bool = True,
@@ -818,17 +819,24 @@ class DeepSeek41TP3Policy:
         world = int(world_size)
         chunk = int(prefill_chunk_size)
         parsed_row_shard_weights = parse_row_shard_weights(row_shard_weights, world_size=world)
-        dcp_degree = 1
-        if dcp:
+        resolved_dcp_degree = 1
+        dcp_active = bool(dcp) or (dcp_degree is not None and int(dcp_degree) > 1)
+        if dcp_active:
             if is_dfly2:
                 raise ValueError(
                     "DeepSeek V4.1 DCP Phase 1 supports Target + DSpark only; DFly2 is deferred to Phase 2"
                 )
             if world not in (2, 3, 4):
                 raise ValueError(
-                    f"DeepSeek V4.1 DCP requires world_size == dcp_degree in (2, 3, 4), got world_size={world}"
+                    f"DeepSeek V4.1 DCP requires world_size in (2, 3, 4), got world_size={world}"
                 )
-            dcp_degree = world
+            resolved_dcp_degree = world if dcp_degree is None else int(dcp_degree)
+            if resolved_dcp_degree not in (2, 3, 4) or world % resolved_dcp_degree != 0:
+                raise ValueError(
+                    f"DeepSeek V4.1 DCP degree ({resolved_dcp_degree}) must be in (2, 3, 4) "
+                    f"and divide world_size ({world})"
+                )
+        dcp_degree = resolved_dcp_degree
         if (exl3_parked or is_exl3) and not is_sm103 and not is_roce:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)

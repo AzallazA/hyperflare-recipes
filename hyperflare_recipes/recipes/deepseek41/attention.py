@@ -87,6 +87,7 @@ from .dcp import (
     DCP_PREFILL_TILE_ROWS,
     DCP_RECON_MIN_TOKENS,
     DCP_RECON_R1_MAX_SUPERPAGES,
+    dcp_recon_r1_max_superpages,
     DCP_RSA_TILE_ROWS,
     GROUP_TOKENS,
     INDEX_RECORD_BYTES,
@@ -733,8 +734,8 @@ class AttentionIndices(PreparedWindowIndices):
         if any(type(ratio) is not int or ratio not in (1, 2) for ratio in self.ratio_ids):
             raise ValueError("DeepSeek V4.1 compression ratios must be one or two")
         self.dcp_degree = int(dcp_degree)
-        if self.dcp_degree not in (1, 3):
-            raise ValueError(f"DeepSeek V4.1 DCP degree must be 1 or 3, got {dcp_degree!r}")
+        if self.dcp_degree not in (1, 2, 3, 4):
+            raise ValueError(f"DeepSeek V4.1 DCP degree must be 1, 2, 3, or 4, got {dcp_degree!r}")
         if self.dcp_degree > 1:
             if dcp_rank is None:
                 raise ValueError("AttentionIndices with dcp_degree > 1 requires dcp_rank")
@@ -3034,7 +3035,7 @@ class PreparedAttention:
             and int(metadata.page_table.shape[0]) == 1
             and tokens >= DCP_RECON_MIN_TOKENS
             and getattr(self.dcp_context, "recon_runtime", None) is not None
-            and (self.ratio == 2 or max_superpages <= DCP_RECON_R1_MAX_SUPERPAGES)
+            and (self.ratio == 2 or max_superpages <= dcp_recon_r1_max_superpages(self.dcp_degree))
         )
         if self.dcp_prefill_recon:
             self.dcp_tiled_mla = False
@@ -3062,7 +3063,8 @@ class PreparedAttention:
                         f"DCP row-shard gather rows ({self.dcp_gather_rows}) exceed "
                         f"PCIeDCPKVGather max_rows ({self.dcp_context.max_gather_rows})"
                     )
-                splits = rank_row_splits if rank_row_splits is not None else (self.shard_tokens,) * self.dcp_context.degree
+                tp_world_rs = self.half_tokens // self.shard_tokens if self.shard_tokens > 0 else self.dcp_context.degree
+                splits = rank_row_splits if rank_row_splits is not None else (self.shard_tokens,) * tp_world_rs
                 offs = []
                 cur = 0
                 for sp in splits:
@@ -4722,18 +4724,39 @@ class PreparedAttention:
                 else None
             )
             rank_idx = self.dcp_shards.index
+            group_ranks = getattr(self.dcp_shards, "group_ranks", None)
             world = self.dcp_degree
+            tp_world = len(self._dcp_rank_offsets) if self._dcp_rank_offsets else world
             tiles_per_half = rows // tile
             half_offset = tiles_per_half if half_idx == 1 else 0
             prev_dep: torch.Tensor | None = None
             for tile_idx, t in enumerate(range(0, rows, tile)):
-                g_parts = [global_selected[off + t : off + t + tile] for off in self._dcp_rank_offsets]
-                tile_gidx = torch.cat(g_parts, dim=0).contiguous()
-                if req_half is not None:
-                    r_parts = [req_half[off + t : off + t + tile] for off in self._dcp_rank_offsets]
-                    tile_req = torch.cat(r_parts, dim=0).contiguous()
+                if group_ranks is not None and tp_world > world:
+                    # Sub-group DCP (e.g. DCP=2 on TP=4): rank-agnostic slice of this subgroup's
+                    # `world` RSA shards out of `tp_world` total shards.
+                    tile_gidx = (
+                        global_selected.view(tp_world, rows, 512)[:, t : t + tile]
+                        .index_select(0, group_ranks)
+                        .reshape(world * tile, 512)
+                        .contiguous()
+                    )
+                    if req_half is not None:
+                        tile_req = (
+                            req_half.view(tp_world, rows)[:, t : t + tile]
+                            .index_select(0, group_ranks)
+                            .reshape(world * tile)
+                            .contiguous()
+                        )
+                    else:
+                        tile_req = None
                 else:
-                    tile_req = None
+                    g_parts = [global_selected[off + t : off + t + tile] for off in self._dcp_rank_offsets]
+                    tile_gidx = torch.cat(g_parts, dim=0).contiguous()
+                    if req_half is not None:
+                        r_parts = [req_half[off + t : off + t + tile] for off in self._dcp_rank_offsets]
+                        tile_req = torch.cat(r_parts, dim=0).contiguous()
+                    else:
+                        tile_req = None
                 gather_op = self.dcp_kv_gather_tiles[(self.dcp_gather_slot + half_offset + tile_idx) & 1]
                 gathered_view, _ = gather_op(
                     tile_gidx,

@@ -183,6 +183,7 @@ from .dcp import (
     DCP_PREFILL_TILE_ROWS,
     DCP_RECON_MIN_TOKENS,
     DCP_RECON_R1_MAX_SUPERPAGES,
+    dcp_recon_r1_max_superpages,
     DCP_RSA_TILE_ROWS,
     NVFP4_LATENT_RECORD_BYTES,
     dcp_tile_rows,
@@ -13792,7 +13793,7 @@ class PreparedDecoder:
                     and int(layer_metadata.page_table.shape[0]) == 1
                     and layer_tokens >= DCP_RECON_MIN_TOKENS
                     and getattr(dcp_context, "recon_runtime", None) is not None
-                    and (ratios[index] == 2 or layer_max_sp <= DCP_RECON_R1_MAX_SUPERPAGES)
+                    and (ratios[index] == 2 or layer_max_sp <= dcp_recon_r1_max_superpages(dcp_context.degree))
                 )
                 layer_rsa_dcp = bool(
                     not layer_is_recon
