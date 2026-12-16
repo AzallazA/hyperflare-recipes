@@ -3155,12 +3155,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         torch.cuda.empty_cache()
 
     from ignition.preparation import compile_pool as _compile_pool
+    is_tight_integrated = bool(
+        torch.cuda.get_device_properties(device).is_integrated
+        and (weights.config.is_exl3 or shard.world_size == 3)
+    )
     tuning_growth_bytes = (
         0
-        if (
-            weights.config.is_exl3
-            and torch.cuda.get_device_properties(device).is_integrated
-        )
+        if is_tight_integrated
         else (
             int(policy.memory.tuning_growth_mib) << 20
             if (tight_tp3_resident and policy.memory.tuning_growth_mib is not None)
@@ -3168,9 +3169,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         )
     )
     worker_device_bytes = (
-        int(policy.memory.compiler_worker_device_bytes)
-        if (tight_tp3_resident and policy.memory.compiler_worker_device_bytes is not None)
-        else None
+        (256 << 20)
+        if is_tight_integrated
+        else (
+            int(policy.memory.compiler_worker_device_bytes)
+            if (tight_tp3_resident and policy.memory.compiler_worker_device_bytes is not None)
+            else None
+        )
     )
     with _compile_pool.worker_device_bytes_override(worker_device_bytes):
         try:

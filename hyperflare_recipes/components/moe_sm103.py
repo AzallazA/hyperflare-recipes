@@ -863,8 +863,12 @@ class Sm103RoutedExperts:
     def __init__(self, source, experts: Sm103Experts, ids, weights, output, *, session, name: str,
                  workspace: ScratchArena | torch.Tensor | None = None,
                  router_plan=None, a4_prefill=False, a4_prefill_terms: int | None = None,
-                 router=None, route_output=None, reserve_sms: int = 0):
+                 router=None, route_output=None, reserve_sms: int = 0, prequant_mxfp8: bool = False):
         from hyperflare_recipes.components.moe import RouterScratch
+
+        # Accepted for PreparedRoutedExperts.__new__ dispatch parity; SM103
+        # NVFP4/W4A16 routed experts consume BF16 activations directly.
+        del prequant_mxfp8
 
         if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
             raise ValueError("reserve_sms must be a non-negative integer")

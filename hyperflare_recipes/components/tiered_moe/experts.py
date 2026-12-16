@@ -87,6 +87,7 @@ class PreparedTieredRoutedExperts:
         a_scales: Any = None,
         reserve_sms: int = 0,
         spec_width: int | None = None,
+        prequant_mxfp8: bool = False,
     ) -> PreparedTieredRoutedExperts:
         """Construct from ``OffloadedLayerScales`` via ``PreparedRoutedExperts.__new__``."""
         runtime = experts.runtime
@@ -118,6 +119,7 @@ class PreparedTieredRoutedExperts:
             a4_prefill_terms=a4_prefill_terms,
             reserve_sms=reserve_sms,
             spec_width=effective_width,
+            prequant_mxfp8=prequant_mxfp8,
         )
 
     def __init__(
@@ -137,6 +139,7 @@ class PreparedTieredRoutedExperts:
         a4_prefill_terms: int | None = None,
         reserve_sms: int = 0,
         spec_width: int = 1,
+        prequant_mxfp8: bool = False,
     ) -> None:
         from hyperflare_recipes.components.moe import validate_a4_prefill_terms
 
@@ -561,6 +564,7 @@ class PreparedTieredRoutedExperts:
                 a4_prefill=False if self._is_trellis_p8 else a4_prefill,
                 a4_prefill_terms=None if self._is_trellis_p8 else a4_prefill_terms,
                 reserve_sms=reserve_sms,
+                prequant_mxfp8=False if self._is_trellis_p8 else prequant_mxfp8,
             )
             self.plan = self.staged.plan
             if self._csf_resident:

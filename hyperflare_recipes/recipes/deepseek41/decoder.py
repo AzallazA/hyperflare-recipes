@@ -121,6 +121,7 @@ def _prepare_routed_experts(
     reserve_sms=0,
     skip_zero_scatter: bool = False,
     async_csf_decode: bool = False,
+    prequant_mxfp8: bool | None = None,
 ):
     if _is_exl3_xmoe_weights(experts):
         return PreparedExl3Experts(
@@ -148,6 +149,8 @@ def _prepare_routed_experts(
         kw["skip_zero_scatter"] = skip_zero_scatter
     if async_csf_decode:
         kw["async_csf_decode"] = async_csf_decode
+    if prequant_mxfp8 is not None:
+        kw["prequant_mxfp8"] = bool(prequant_mxfp8)
     return PreparedRoutedExperts(source, experts, ids, weights, output, **kw)
 
 
@@ -5553,6 +5556,7 @@ class PreparedLayer:
                         router_plan=self.router.plan,
                         limit=text["swiglu_limit"],
                         reserve_sms=0 if reserve_sms is None else reserve_sms,
+                        prequant_mxfp8=self.split_mhc,
                     )
                 if self.split_mhc:
                     ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
@@ -5629,7 +5633,7 @@ class PreparedLayer:
                         else:
                             self.concurrent_shared = ConcurrentSharedExpert(
                                 self.shared,
-                                parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
+                                parallel_plans=(self.router.plan, self.experts.plan),
                                 session=session,
                                 workspace=workspace,
                                 defer_launch=(rows <= 4) or (rows > 64),
@@ -5829,6 +5833,8 @@ class PreparedLayer:
             and getattr(self.attention, "global_kv", None) is not None
         )
         self.scratch = self.metadata = self.image_mask = None
+        self.shard_prep_plans = ()
+        self.ffn_compute_plans = ()
         if self.concurrent_shared is not None:
             self.shared = None
 
@@ -10396,8 +10402,12 @@ class PreparedLayer:
                 dependencies=(normalized,),
                 dma_only=bool(getattr(p_eng_b0, "has_stream_dual_k6144_seg", False)),
             )
-        pending = None if self.concurrent_shared is None else self.concurrent_shared.start(normalized)
         router_logits = self.router_projection(normalized)
+        pending = (
+            None
+            if self.concurrent_shared is None
+            else self.concurrent_shared.start(normalized, anchors=(router_logits,))
+        )
         router_kwargs = {"image_mask": image_mask}
         if getattr(self, "has_valid_tokens", False):
             router_kwargs["num_valid_tokens"] = metadata.live_counts[:1]

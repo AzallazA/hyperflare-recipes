@@ -414,6 +414,36 @@ def validate_a4_prefill_terms(a4_prefill_terms: int | None, *, a4_prefill: bool)
         raise ValueError("a4_prefill_terms requires a4_prefill=True")
 
 
+def _supports_prequant_mxfp8_tuning(
+    experts,
+    source: torch.Tensor,
+    *,
+    activation_mode: str | None,
+    has_route_inputs: bool,
+    a4_prefill: bool,
+    is_p8: bool,
+) -> bool:
+    """Return True when caller-supplied MXFP8 activations can feed W4A8 tuning trials."""
+    if has_route_inputs or a4_prefill or is_p8:
+        return False
+    if source.ndim != 2 or source.dtype != torch.bfloat16 or source.shape[1] % 32 != 0:
+        return False
+    plan = getattr(experts, "plan", None)
+    if plan is None:
+        return False
+    source_spec = getattr(plan, "source", None)
+    source_format = getattr(source_spec, "format", None)
+    if hasattr(source_format, "value"):
+        source_format = source_format.value
+    if source_format != "fp4_e8m0_k32":
+        return False
+    act_spec = getattr(plan, "activation", None)
+    mode = activation_mode if activation_mode is not None else getattr(act_spec, "mode", None)
+    if hasattr(mode, "value"):
+        mode = mode.value
+    return mode == "a8"
+
+
 class PreparedRoutedExperts:
     """Prepared native expert execution with fixed source and route storage.
 
@@ -448,7 +478,7 @@ class PreparedRoutedExperts:
                  a4_prefill=False, a4_prefill_terms: int | None = None, routing=None, router=None,
                  route_output=None, activation_mode=None, a_scales=None, reserve_sms: int = 0,
                  skip_zero_scatter: bool = False, async_csf_decode: bool = False,
-                 moe_asym_csf: bool = False):
+                 moe_asym_csf: bool = False, prequant_mxfp8: bool = False):
         from b12x.moe.fused_moe import (
             materialize_scale_templates, prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out,
         )
@@ -553,6 +583,19 @@ class PreparedRoutedExperts:
         is_p8 = _is_trellismx_p8_experts(experts)
         self._is_trellismx_p8 = is_p8
         self.p8_reserve_sms_active = bool(is_p8 and reserve_sms > 0 and _b12x_p8_supports_reserve_sms())
+        tune_prequant_mxfp8 = bool(
+            prequant_mxfp8
+            and not self.prequantized_input
+            and _supports_prequant_mxfp8_tuning(
+                experts,
+                source,
+                activation_mode=activation_mode,
+                has_route_inputs=bool(self.route_inputs),
+                a4_prefill=bool(precision.get("a4_prefill")),
+                is_p8=is_p8,
+            )
+        )
+        self._tune_prequant_mxfp8 = tune_prequant_mxfp8
         capacity_kwargs = dict(
             max_tokens=source.shape[0], top_k=ids.shape[1],
             route_num_experts=experts.num_experts if self.route_inputs else 0,
@@ -619,13 +662,15 @@ class PreparedRoutedExperts:
             benchmark_call=partial(moe_fixtures.scale_expansion_benchmark_call,
                 source=source, experts=experts, top_k=ids.shape[1], session=session, name=name,
                 allocate_router=RouterScratch.allocate, router_plan=router_plan,
-                integrated_query=integrated_query, output_template=output, a_scales=a_scales)),)
+                integrated_query=integrated_query, output_template=output, a_scales=a_scales,
+                prequant_mxfp8=tune_prequant_mxfp8)),)
         declare(session, (*scale_requests, self.plan.request(name=name, prepare_call=prepare_call,
             dependencies=tuple(request.name for request in scale_requests),
             benchmark_call=partial(moe_fixtures.benchmark_call, source=source, experts=experts,
                 top_k=ids.shape[1], session=session, name=name, workspace=workspace,
                 allocate_router=RouterScratch.allocate, router_plan=router_plan, precision=precision,
-                integrated_query=integrated_query, output_template=output, a_scales=a_scales)),))
+                integrated_query=integrated_query, output_template=output, a_scales=a_scales,
+                prequant_mxfp8=tune_prequant_mxfp8)),))
 
         def finalize():
             if self.output is not None and self._capacity_skip_zero_scatter and isinstance(session, RecordedPreparationSession):

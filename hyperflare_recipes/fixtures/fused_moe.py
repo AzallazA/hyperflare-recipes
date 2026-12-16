@@ -13,12 +13,59 @@ from ignition.preparation.scratch import planned_scratch
 from ignition.preparation.tuning import benchmark_resource
 
 
+_INV_FLOAT8_E4M3_MAX = float(torch.tensor(1.0 / 448.0, dtype=torch.float32).item())
+
+
+def quantize_mxfp8_fixture(source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize BF16/FP32 [tokens, hidden] into contiguous uint8 MXFP8 (values, scales).
+
+    Matches b12x per-32 UE8M0 ceil scaling (`pow2_ceil_ue8m0(amax * float32(1/448))`
+    with zero-amax blocks mapped to unit scale 127) and E4M3FN RN-saturating values.
+    """
+    if source.ndim != 2 or source.shape[1] % 32 != 0:
+        raise ValueError(f"MXFP8 prequant fixture requires 2D [tokens, hidden % 32 == 0], got {tuple(source.shape)}")
+    tokens, hidden = source.shape
+    blocked = source.to(torch.float32).reshape(tokens, hidden // 32, 32)
+    amax = blocked.abs().amax(dim=-1, keepdim=True)
+    scaled = amax * _INV_FLOAT8_E4M3_MAX
+    bits = scaled.contiguous().view(torch.int32)
+    mant = bits & 0x007FFFFF
+    bumped = torch.where(mant != 0, (bits + 0x00800000) & 0x7F800000, bits)
+    scale_byte = ((bumped >> 23) & 0xFF).to(torch.uint8)
+    scale_byte = torch.where(amax == 0, torch.full_like(scale_byte, 127), scale_byte)
+    inv_bits = (254 - scale_byte.to(torch.int32)).clamp(min=0) << 23
+    inv_scale = torch.where(scale_byte == 0, torch.zeros_like(amax), inv_bits.view(torch.float32))
+    values = (
+        (blocked * inv_scale)
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+        .reshape(tokens, hidden)
+        .contiguous()
+    )
+    scales = scale_byte.squeeze(-1).contiguous()
+    return values, scales
+
+
+def prequant_mxfp8_placeholders(source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocate valid zero-valued MXFP8 (values, scales) buffers matching ``source``."""
+    if source.ndim != 2 or source.shape[1] % 32 != 0:
+        raise ValueError(f"MXFP8 prequant placeholders require 2D [tokens, hidden % 32 == 0], got {tuple(source.shape)}")
+    tokens, hidden = source.shape
+    values = torch.zeros((tokens, hidden), dtype=torch.uint8, device=source.device)
+    scales = torch.full((tokens, hidden // 32), 127, dtype=torch.uint8, device=source.device)
+    return values, scales
+
+
 class ExpertBenchmarkInputs:
     """Deterministic activation and routing cases outside serving storage."""
 
-    def __init__(self, source, *, experts, top_k, allocate_router, router_plan=None, integrated_query=None, output_template=None, a_scales=None):
+    def __init__(self, source, *, experts, top_k, allocate_router, router_plan=None, integrated_query=None,
+                 output_template=None, a_scales=None, prequant_mxfp8: bool = False):
         from b12x.moe.fused_moe.workloads import make_tuning_routes
 
+        if prequant_mxfp8 and a_scales is not None:
+            raise ValueError("prequant_mxfp8 cannot be combined with explicit a_scales")
         tokens, hidden = source.shape
         generator = torch.Generator(device="cpu").manual_seed(7919)
         fixture = torch.randn((tokens, hidden), generator=generator)
@@ -27,6 +74,13 @@ class ExpertBenchmarkInputs:
         self.source = torch.empty_like(source)
         self.a_scales_fixture = None if a_scales is None else torch.full_like(a_scales, 127)
         self.a_scales = None if a_scales is None else torch.empty_like(a_scales)
+        if prequant_mxfp8:
+            self.prequant_a_values_fixture, self.prequant_a_scales_fixture = quantize_mxfp8_fixture(self.fixture)
+            self.prequant_a_values = torch.empty_like(self.prequant_a_values_fixture)
+            self.prequant_a_scales = torch.empty_like(self.prequant_a_scales_fixture)
+        else:
+            self.prequant_a_values_fixture = self.prequant_a_scales_fixture = None
+            self.prequant_a_values = self.prequant_a_scales = None
         self.output = torch.empty_like(source if output_template is None else output_template)
         self.routes = make_tuning_routes(tokens, top_k, experts, device=source.device)
         self.router = allocate_router(tokens, source.device, experts=experts, top_k=top_k)
@@ -68,7 +122,9 @@ class ExpertBenchmarkInputs:
 
     @property
     def nbytes(self):
-        tensors = (self.fixture, self.source, self.a_scales_fixture, self.a_scales, self.output, self.routes,
+        tensors = (self.fixture, self.source, self.a_scales_fixture, self.a_scales,
+            self.prequant_a_values_fixture, self.prequant_a_scales_fixture,
+            self.prequant_a_values, self.prequant_a_scales, self.output, self.routes,
             *(getattr(self.router, field) for field in self.router.__dataclass_fields__),
             self.route_weights, *self.route_inputs.values(), self.route_scores, *self.long_routes)
         storage = {value.untyped_storage().data_ptr(): value.untyped_storage().nbytes()
@@ -79,6 +135,9 @@ class ExpertBenchmarkInputs:
         self.source.copy_(self.fixture)
         if self.a_scales is not None:
             self.a_scales.copy_(self.a_scales_fixture)
+        if self.prequant_a_values is not None:
+            self.prequant_a_values.copy_(self.prequant_a_values_fixture)
+            self.prequant_a_scales.copy_(self.prequant_a_scales_fixture)
         self.router.ids.copy_(self.routes[index])
         self.router.weights.copy_(self.route_weights.expand_as(self.router.weights))
         if self.route_inputs:
@@ -89,16 +148,26 @@ class ExpertBenchmarkInputs:
 
 def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
                    allocate_router, router_plan, precision=None, integrated_query=None, output_template=None,
-                   a_scales=None):
+                   a_scales=None, prequant_mxfp8: bool = False):
     operands = benchmark_resource(session, ("moe_inputs", name),
         lambda: ExpertBenchmarkInputs(source, experts=experts.num_experts,
             top_k=top_k, allocate_router=allocate_router, router_plan=router_plan,
-            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales))
+            integrated_query=integrated_query, output_template=output_template,
+            a_scales=a_scales, prequant_mxfp8=prequant_mxfp8))
     scratch = planned_scratch(state.scratch.scratch_specs(), workspace)
     scale_kwargs = {"a_scales": operands.a_scales} if operands.a_scales is not None else {}
+    prequant_kwargs = (
+        {
+            "prequant_a_values": operands.prequant_a_values,
+            "prequant_a_scales": operands.prequant_a_scales,
+        }
+        if operands.prequant_a_values is not None
+        else {}
+    )
     binding = state.bind(a=operands.source, topk_ids=operands.router.ids,
         topk_weights=operands.router.weights, output=operands.output,
-        scratch=scratch, input_scales_static=True, **(precision or {}), **operands.route_inputs, **scale_kwargs)
+        scratch=scratch, input_scales_static=True, **(precision or {}),
+        **operands.route_inputs, **scale_kwargs, **prequant_kwargs)
     producers = operands.producers
     call = PreparedCall(run=lambda: state.run(binding), output=operands.output,
         produce=producers[0], benchmark_producers=producers,
@@ -119,14 +188,15 @@ def scale_expansion_call(state, *, ids, experts):
 
 def scale_expansion_benchmark_call(state, *, source, experts, top_k, session, name,
                                  allocate_router, router_plan, integrated_query=None, output_template=None,
-                                 a_scales=None):
+                                 a_scales=None, prequant_mxfp8: bool = False):
     from dataclasses import replace
     from b12x.preparation import capture_benchmark_call
 
     operands = benchmark_resource(session, ("moe_inputs", name),
         lambda: ExpertBenchmarkInputs(source, experts=experts.num_experts,
             top_k=top_k, allocate_router=allocate_router, router_plan=router_plan,
-            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales))
+            integrated_query=integrated_query, output_template=output_template,
+            a_scales=a_scales, prequant_mxfp8=prequant_mxfp8))
     call = scale_expansion_call(state, ids=operands.router.ids, experts=experts)
     producers = operands.producers
     return capture_benchmark_call(replace(call,

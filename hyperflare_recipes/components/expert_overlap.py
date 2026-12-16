@@ -211,9 +211,11 @@ def _start_shared_expert(
     encoded: list[torch.Tensor],
     encoding_offsets: list[int],
     quantizers: list[int],
+    dependencies: list[torch.Tensor],
     streamk_offset: int = 0,
     streamk_nbytes: int = 0,
 ) -> None:
+    del dependencies
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
     auxiliary.wait_stream(main)
@@ -259,6 +261,7 @@ def _fake_start_shared_expert(
     encoded,
     encoding_offsets,
     quantizers,
+    dependencies,
     streamk_offset=0,
     streamk_nbytes=0,
 ):
@@ -360,9 +363,11 @@ def _start_shared_expert_preencoded(
     encoded: list[torch.Tensor],
     encoding_offsets: list[int],
     quantizers: list[int],
+    dependencies: list[torch.Tensor],
     streamk_offset: int = 0,
     streamk_nbytes: int = 0,
 ) -> None:
+    del dependencies
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
     auxiliary.wait_stream(main)
@@ -410,6 +415,7 @@ def _fake_start_shared_expert_preencoded(
     encoded,
     encoding_offsets,
     quantizers,
+    dependencies,
     streamk_offset=0,
     streamk_nbytes=0,
 ):
@@ -712,7 +718,12 @@ class ConcurrentSharedExpert:
             if refreshed:
                 self.bound_encoded = refreshed
 
-    def start(self, source, *, encoded_bases=None, anchors=(), out_projected=None):
+    def start(self, source, *, encoded_bases=None, anchors=(), dependencies=(), out_projected=None):
+        seen: set[int] = set()
+        dep_list = [
+            tensor for tensor in (*dependencies, *anchors)
+            if id(tensor) not in seen and not seen.add(id(tensor))
+        ]
         if self.outputs is None:
             if encoded_bases is not None:
                 ext_enc = list(encoded_bases)
@@ -760,6 +771,7 @@ class ConcurrentSharedExpert:
                     encoded,
                     self.encoding_offsets,
                     self.quantizers,
+                    dep_list,
                     sk_offset,
                     sk_nbytes,
                 )
@@ -782,6 +794,7 @@ class ConcurrentSharedExpert:
                     encoded,
                     self.encoding_offsets,
                     self.quantizers,
+                    dep_list,
                     sk_offset,
                     sk_nbytes,
                 )
@@ -811,6 +824,7 @@ class ConcurrentSharedExpert:
             self.bound_encoded,
             self.encoding_offsets,
             self.quantizers,
+            dep_list,
             sk_offset,
             sk_nbytes,
         )
