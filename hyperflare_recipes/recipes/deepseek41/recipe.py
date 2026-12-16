@@ -36,7 +36,6 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
-from .dcp import align_dcp_context, page_tokens_for_dcp
 from .tp3_policy import DeepSeek41TP3Policy, parse_row_shard_weights
 
 
@@ -467,12 +466,16 @@ class DeepSeek41Parameters(RecipeParameters):
         base = super().adjust_page_tokens(page_tokens, context)
         if not self.dcp_enabled:
             return base
+        from .dcp import page_tokens_for_dcp
+
         return page_tokens_for_dcp(self.effective_dcp_degree(context.world_size))
 
     def adjust_context(self, context_tokens: int, context: ParameterContext) -> int:
         base = super().adjust_context(context_tokens, context)
         if not self.dcp_enabled:
             return base
+        from .dcp import align_dcp_context, page_tokens_for_dcp
+
         pt = page_tokens_for_dcp(self.effective_dcp_degree(context.world_size))
         return align_dcp_context(base, pt)
 
