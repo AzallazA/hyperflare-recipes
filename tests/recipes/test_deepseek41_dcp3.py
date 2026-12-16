@@ -1249,23 +1249,33 @@ def test_dcp_kv_reconstruct_full_and_half_b_bit_exact_parity(ratio, record_bytes
         0, max_superpages - rec0.half_b_sp
     ).to(torch.int32).view(1)
     end_sp_b = (torch.div(max_pos_b, page_tokens, rounding_mode="trunc") + 1).clamp(0, max_superpages).to(torch.int32).view(1)
-    sends_b = []
+    start_sp_b_i = int(start_sp_b.item())
+    end_sp_b_i = int(end_sp_b.item())
+    chunk_sends_b = []
+    for base_off, n_sp in rec0.half_b_chunks:
+        active_b_n = max(0, min(n_sp, end_sp_b_i - (start_sp_b_i + base_off)))
+        sends_b = []
+        for r in range(world):
+            s = torch.zeros((n_sp, rec0.local_page_bytes), dtype=torch.uint8)
+            _dcp_pack_pages_cpu(
+                rank_caches[r], page_table, s, start_sp_b, end_sp_b,
+                base_offset=base_off, max_superpages=max_superpages,
+            )
+            sends_b.append(s.view(torch.bfloat16))
+        chunk_sends_b.append((active_b_n, sends_b))
     for r in range(world):
-        s = torch.zeros((rec0.half_b_sp, rec0.local_page_bytes), dtype=torch.uint8)
-        _dcp_pack_pages_cpu(
-            rank_caches[r], page_table, s, start_sp_b, end_sp_b,
-            base_offset=0, max_superpages=max_superpages,
-        )
-        sends_b.append(s.view(torch.bfloat16))
-    active_b_n = max(0, min(rec0.half_b_sp, int(end_sp_b.item()) - int(start_sp_b.item())))
-    for r in range(world):
-        def _ag_b(inp, *, out, plan=None, _r=r):
+        hb_idx = [0]
+
+        def _ag_b(inp, *, out, plan=None, _r=r, _idx=hb_idx):
             del plan
-            if active_b_n > 0:
-                assert torch.equal(inp.view(torch.uint8)[:active_b_n], sends_b[_r].view(torch.uint8)[:active_b_n])
+            active_n, sends_c = chunk_sends_b[_idx[0]]
+            _idx[0] += 1
+            if active_n > 0:
+                assert torch.equal(inp.view(torch.uint8)[:active_n], sends_c[_r].view(torch.uint8)[:active_n])
             for rr in range(world):
-                out[rr].copy_(sends_b[rr])
+                out[rr].copy_(sends_c[rr])
             return out
+
         runtimes[r].all_gather_to_dst = _ag_b
         reconstructors[r].reconstruct_half_b(rank_caches[r], page_table, pos_b, dsts[r])
 
@@ -1341,6 +1351,274 @@ def test_filter_expand_dcp_blocks_prefix_sum_and_triton_parity():
                 )
                 assert torch.equal(out_g.cpu(), out_b12x)
                 assert torch.equal(cnt_g.cpu(), cnt_b12x)
+
+
+@pytest.mark.parametrize(("ratio", "record_bytes", "half_sp_tokens"), [(2, 288, 3), (1, 68, 4)])
+def test_dcp_kv_reconstruct_half_b_multi_chunk_bit_exact(ratio, record_bytes, half_sp_tokens):
+    from hyperflare_recipes.recipes.deepseek41.dcp import (
+        LOCAL_PAGE_TOKENS,
+        PreparedDCPKVReconstruct,
+        _dcp_pack_pages_cpu,
+        dcp_local_slots,
+        dcp_reconstruct_reference,
+        local_page_records_for_ratio,
+    )
+
+    world = 3
+    page_tokens = LOCAL_PAGE_TOKENS * world
+    local_recs = local_page_records_for_ratio(ratio)
+    local_page_bytes = local_recs * record_bytes
+    max_superpages = 9
+    # Force chunk_sp == 2 while half_b_sp == half_sp_tokens + 2 >= 5 (3 chunks including remainder!).
+    shard_cap = 2 * local_page_bytes
+    torch.manual_seed(909 + ratio * 17 + record_bytes)
+    page_table = torch.randperm(max_superpages + 3, dtype=torch.int32)[:max_superpages].view(1, max_superpages)
+    total_tokens = max_superpages * page_tokens
+    global_records = torch.randint(0, 256, (total_tokens // ratio, record_bytes), dtype=torch.uint8)
+    rank_caches = [torch.zeros((max_superpages + 3, local_page_bytes), dtype=torch.uint8) for _ in range(world)]
+
+    def _write_range(tok_start: int, tok_end: int) -> None:
+        pos = torch.arange(tok_start, tok_end, dtype=torch.int32)
+        pages = page_table[0, pos // page_tokens]
+        for r in range(world):
+            slots = dcp_local_slots(pos, pages, r, world, ratio)
+            for i in range(pos.numel()):
+                s = int(slots[i].item())
+                if s >= 0:
+                    grec = int(pos[i].item()) // ratio
+                    phys, off = s // local_recs, s % local_recs
+                    rank_caches[r][phys, off * record_bytes : (off + 1) * record_bytes].copy_(global_records[grec])
+
+    half_a_end = 3 * page_tokens - 1
+    _write_range(0, half_a_end)
+
+    class _Rt:
+        def __init__(self, r):
+            self.my_rank = r
+            self.shard_capacity = shard_cap
+            self.world_size = world
+            self.all_gather_to_dst = None
+
+    runtimes = [_Rt(r) for r in range(world)]
+    recons = [
+        PreparedDCPKVReconstruct(
+            max_superpages=max_superpages,
+            ratio=ratio,
+            record_bytes=record_bytes,
+            world_size=world,
+            runtime=runtimes[r],
+            session=None,
+            coordinator=None,
+            name=f"mc_hb_r{r}",
+            device=torch.device("cpu"),
+            half_tokens=half_sp_tokens * page_tokens,
+        )
+        for r in range(world)
+    ]
+    assert len(recons[0].half_b_chunks) >= 3
+    assert all(n <= 2 for _, n in recons[0].half_b_chunks)
+
+    # Seed dsts with Half A reference, then run multi-chunk Half B update.
+    ref_a = dcp_reconstruct_reference(
+        rank_caches, page_table, ratio=ratio, record_bytes=record_bytes,
+        max_superpages=max_superpages, active_superpages=(half_a_end - 1) // page_tokens + 1,
+    )
+    dsts = [ref_a.clone() for _ in range(world)]
+
+    half_b_end = min(total_tokens, half_a_end + half_sp_tokens * page_tokens)
+    _write_range(half_a_end, half_b_end)
+    pos_b = torch.arange(half_a_end, half_b_end, dtype=torch.int32)
+    min_pos_b = pos_b.to(torch.int64).amin()
+    max_pos_b = pos_b.to(torch.int64).amax()
+    start_sp_b = torch.div((min_pos_b - 1).clamp_min(0), page_tokens, rounding_mode="trunc").clamp(
+        0, max_superpages - recons[0].half_b_sp
+    ).to(torch.int32).view(1)
+    end_sp_b = (torch.div(max_pos_b, page_tokens, rounding_mode="trunc") + 1).clamp(0, max_superpages).to(torch.int32).view(1)
+
+    chunk_queue = []
+    for base_off, n_sp in recons[0].half_b_chunks:
+        sends = []
+        for r in range(world):
+            s = torch.zeros((n_sp, local_page_bytes), dtype=torch.uint8)
+            _dcp_pack_pages_cpu(
+                rank_caches[r], page_table, s, start_sp_b, end_sp_b,
+                base_offset=base_off, max_superpages=max_superpages,
+            )
+            sends.append(s.view(torch.bfloat16))
+        chunk_queue.append(sends)
+
+    for r in range(world):
+        call_idx = [0]
+
+        def _ag(inp, *, out, plan=None, _ci=call_idx):
+            del inp, plan
+            sends = chunk_queue[_ci[0]]
+            _ci[0] += 1
+            for rr in range(world):
+                out[rr].copy_(sends[rr])
+            return out
+
+        runtimes[r].all_gather_to_dst = _ag
+        recons[r].reconstruct_half_b(rank_caches[r], page_table, pos_b, dsts[r])
+        assert call_idx[0] == len(recons[0].half_b_chunks)
+
+    ref_b = dcp_reconstruct_reference(
+        rank_caches, page_table, ratio=ratio, record_bytes=record_bytes,
+        max_superpages=max_superpages, active_superpages=(half_b_end - 1) // page_tokens + 1,
+    )
+    active_recs_b = half_b_end // ratio
+    for r in range(world):
+        assert torch.equal(dsts[r], ref_b)
+        assert torch.equal(dsts[r].view(-1, record_bytes)[:active_recs_b], global_records[:active_recs_b])
+
+
+def test_staged_dcp_recon_kv_and_idx_plumbing():
+    from hyperflare_recipes.recipes.deepseek41.staged import (
+        _CarryLayout,
+        _GeometryLayout,
+        _MetadataLayout,
+        _RowShardCarryLayout,
+        _RowShardLayerStage,
+        _StandardLayerStage,
+    )
+
+    dev = torch.device("cpu")
+    tokens = 4
+    cl = _CarryLayout(
+        tokens=tokens,
+        hidden=8,
+        has_mhc4=False,
+        has_deferred5=False,
+        has_mega_pn=False,
+        qkv_dense_layout=None,
+        device=dev,
+    )
+    ml = _MetadataLayout(
+        tokens=tokens,
+        rows=1,
+        blocks=4,
+        samples=1,
+        max_query_tokens=4,
+        has_rotary_positions=False,
+        has_steering_scale=False,
+        device=dev,
+    )
+    gl = _GeometryLayout(
+        tokens=tokens,
+        width=4,
+        window_page_size=128,
+        ratio_ids=(),
+        packed_angle_keys=(),
+        alias_r1_to_r0=False,
+        angles_realized=False,
+        has_image_mask=False,
+        device=dev,
+        has_force_newest_rows=False,
+    )
+
+    captured = {}
+
+    class _SpyLayer:
+        def __init__(self, ratio: int, latent_pages: int):
+            self.attention = SimpleNamespace(
+                dcp_prefill_recon=True,
+                dcp_recon_latent_pages=latent_pages,
+                ratio=ratio,
+            )
+
+        def __call__(self, incoming, pre_mix, metadata, indices, selection, **kw):
+            captured["kw"] = kw
+            return incoming, pre_mix, None, selection
+
+    kv_buf = torch.zeros((12, 64 * 288), dtype=torch.uint8)
+    idx_buf = torch.zeros((6, 128 * 68), dtype=torch.uint8)
+
+    # Ratio=1 layer receives sliced dcp_recon_kv AND dcp_recon_index.
+    for ratio, latent_pages, expect_idx in ((1, 8, True), (2, 12, False)):
+        captured.clear()
+        stage = _StandardLayerStage(
+            _SpyLayer(ratio, latent_pages),
+            carry_layout=cl,
+            meta_layout=ml,
+            geom_layout=gl,
+            in_mode="single",
+            out_mode="single",
+            has_selection=False,
+            has_candidates=False,
+            has_staging=False,
+            has_mma_pads_slot=False,
+            mma_pads_const=None,
+            mma_pads_count=0,
+            has_mega_ws_slot=False,
+            has_dcp_recon_kv_slot=True,
+            has_dcp_recon_idx_slot=True,
+            is_aux=False,
+            is_deferred_aux=False,
+            fused_feedback=False,
+            has_suffix_live=False,
+            is_verify_r2_comp=False,
+            has_engram_proj_in=False,
+            has_engram_s1_in=False,
+            has_engram_s1_out=False,
+            has_engram_proj_out=False,
+        )
+        args = [
+            *cl.allocate(dev),
+            *cl.allocate(dev),
+            *[torch.zeros(s.shape, dtype=s.dtype, device=dev) for s in ml.specs()],
+            *[torch.zeros(s.shape, dtype=s.dtype, device=dev) for s in gl.specs()],
+            kv_buf,
+            idx_buf,
+        ]
+        stage(*args)
+        assert captured["kw"]["dcp_recon_kv"].shape == (latent_pages, 64 * 288)
+        if expect_idx:
+            assert captured["kw"]["dcp_recon_index"] is idx_buf
+        else:
+            assert "dcp_recon_index" not in captured["kw"]
+
+    # RowShardLayerStage also unpacks and forwards both rs_dcp_kv and rs_dcp_idx.
+    rs_cl = _RowShardCarryLayout(
+        shard_tokens=2, half_tokens=6, world_size=3, hidden=8, uses_non_zero_copy_paced=False, device=dev
+    )
+    captured.clear()
+    rs_stage = _RowShardLayerStage(
+        _SpyLayer(1, 8),
+        bound_wg=None,
+        prev_cr_mlp_1a=None,
+        prev_cr_mlp_1b=None,
+        rs_carry_layout=rs_cl,
+        meta_layout=ml,
+        geom_layout=gl,
+        shard_layout=None,
+        in_mode="rs_two",
+        out_mode="rs_two",
+        prev_defer_mlp_b=False,
+        prev_pace_mlp_b=False,
+        prev_pace_mlp_b_zero_copy=False,
+        has_wg=False,
+        wg_has_woa_slots=False,
+        has_next_wg=False,
+        has_early_woa_in=False,
+        cur_woa_waited=False,
+        early_woa_out=False,
+        eng_l1_layout=None,
+        has_dcp_recon_kv=True,
+        has_dcp_recon_idx=True,
+    )
+    rs_args = [
+        *[torch.zeros(s.shape, dtype=s.dtype, device=dev) for s in rs_cl.specs()],
+        *[torch.zeros(s.shape, dtype=s.dtype, device=dev) for s in ml.specs()],
+        *[torch.zeros(s.shape, dtype=s.dtype, device=dev) for s in gl.specs()],
+        torch.zeros((2, 512), dtype=torch.int32),
+        torch.zeros((2, 512), dtype=torch.int32),
+        kv_buf,
+        idx_buf,
+    ]
+    rs_stage(*rs_args)
+    assert captured["kw"]["dcp_recon_kv"].shape == (8, 64 * 288)
+    assert captured["kw"]["dcp_recon_index"] is idx_buf
+
 
 
 

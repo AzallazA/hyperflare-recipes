@@ -4424,7 +4424,7 @@ class PreparedAttention:
         if self.dcp_tiled_mla:
             return global_selected, candidates, candidate_counts, None
         req_ids = (
-            gather_request_ids
+            gather_request_ids.clamp(0, metadata.page_table.shape[0] - 1)
             if (gather_request_ids is not None and metadata.page_table.shape[0] > 1)
             else None
         )
@@ -4468,7 +4468,11 @@ class PreparedAttention:
         if self.row_shard_attention:
             h = self.half_tokens
             sl = slice(0, h) if half_idx == 0 else slice(h, 2 * h)
-            req_half = metadata.requests[sl].to(torch.int32).contiguous() if multi_req else None
+            req_half = (
+                metadata.requests[sl].clamp(0, metadata.page_table.shape[0] - 1).to(torch.int32).contiguous()
+                if multi_req
+                else None
+            )
             rank_idx = self.dcp_shards.index
             world = self.dcp_degree
             tiles_per_half = rows // tile
@@ -4508,7 +4512,10 @@ class PreparedAttention:
                 prev_dep = tile_out
             return out
         req_base = (
-            (metadata.requests[row_slice] if row_slice is not None else metadata.requests).to(torch.int32).contiguous()
+            (metadata.requests[row_slice] if row_slice is not None else metadata.requests)
+            .clamp(0, metadata.page_table.shape[0] - 1)
+            .to(torch.int32)
+            .contiguous()
             if multi_req
             else None
         )
@@ -5192,7 +5199,7 @@ class PreparedAttention:
                         local_block_scores=local_blk_sc,
                         candidates=candidates,
                         candidate_counts=candidate_counts,
-                        gather_request_ids=m.requests.to(torch.int32).contiguous(),
+                        gather_request_ids=m.requests.clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous(),
                     )
                 elif is_producer:
                     candidates = candidate_outputs[0] if len(candidate_outputs) == 1 else torch.cat(candidate_outputs, dim=0)
@@ -5586,7 +5593,7 @@ class PreparedAttention:
                             is_producer=False,
                             candidates=candidates,
                             candidate_counts=candidate_counts,
-                            gather_request_ids=rank_rows(m.requests).to(torch.int32).contiguous(),
+                            gather_request_ids=rank_rows(m.requests).clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous(),
                             dependencies=(local_sel,),
                         )
                     else:
@@ -5734,7 +5741,7 @@ class PreparedAttention:
                             local_block_scores=local_blk_sc,
                             candidates=candidates,
                             candidate_counts=candidate_counts,
-                            gather_request_ids=rank_rows(m.requests).to(torch.int32).contiguous(),
+                            gather_request_ids=rank_rows(m.requests).clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous(),
                             dependencies=(selected,),
                         )
                     elif is_producer:

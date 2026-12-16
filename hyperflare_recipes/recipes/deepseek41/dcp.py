@@ -1004,7 +1004,14 @@ class PreparedDCPKVReconstruct:
             if ht > 0
             else 0
         )
-        unique_sizes = sorted({n for _, n in self.full_chunks} | ({self.half_b_sp} if self.half_b_sp > 0 else set()))
+        hb_chunks: list[tuple[int, int]] = []
+        hb_base = 0
+        while hb_base < self.half_b_sp:
+            n_sp = min(chunk_sp, self.half_b_sp - hb_base)
+            hb_chunks.append((hb_base, n_sp))
+            hb_base += n_sp
+        self.half_b_chunks = tuple(hb_chunks)
+        unique_sizes = sorted({n for _, n in self.full_chunks} | {n for _, n in self.half_b_chunks})
         self._ag_ops: dict[int, _ReconAllGatherOp] = {}
         for sz in unique_sizes:
             self._ag_ops[sz] = _ReconAllGatherOp(
@@ -1151,16 +1158,19 @@ class PreparedDCPKVReconstruct:
             (torch.div(max_pos_b, self.page_tokens, rounding_mode="trunc") + 1).clamp(0, self.max_superpages),
             zero64,
         ).to(torch.int32).view(1)
-        self._run_window(
-            cache,
-            page_table,
-            dst,
-            start_sp=start_sp,
-            end_sp=end_sp,
-            base_offset=0,
-            n_sp=self.half_b_sp,
-            dependencies=dependencies,
-        )
+        prev_deps = tuple(dependencies)
+        for base_off, n_sp in self.half_b_chunks:
+            recv_dep = self._run_window(
+                cache,
+                page_table,
+                dst,
+                start_sp=start_sp,
+                end_sp=end_sp,
+                base_offset=base_off,
+                n_sp=n_sp,
+                dependencies=prev_deps,
+            )
+            prev_deps = (dst, recv_dep)
         return dst
 
 

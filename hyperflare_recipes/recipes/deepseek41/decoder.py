@@ -7813,6 +7813,17 @@ class PreparedLayer:
                     recon_src_kw_a2 = {}
                     if local_recon_index_b2 is not None:
                         recon_src_kw_a2["dcp_recon_index"] = local_recon_index_b2
+                    p_kv_b_ph_holder = []
+                    if (
+                        not defer_qb
+                        and is_dcp_recon_src
+                        and not getattr(self, "kv_uses_separate_dma", False)
+                        and not after_recon_a2_cbs
+                    ):
+                        def _start_kv_b_after_recon_ph(r_dep):
+                            p_kv_b_ph_holder.append(_start_kv(1, kv_b_sh, (kv_a_done, r_dep)))
+
+                        after_recon_a2_cbs.append(_start_kv_b_after_recon_ph)
                     if after_recon_a2_cbs:
                         def _after_recon_a_b2(r_dep, _cbs=tuple(after_recon_a2_cbs)):
                             for cb in _cbs:
@@ -7883,6 +7894,10 @@ class PreparedLayer:
                                 if p_kv_b_hoisted
                                 else _start_kv(1, kv_b_sh, (*kv_b_base_deps, _kv_t(kv_b_sh)))
                             )
+                    elif p_kv_b_ph_holder:
+                        p_kv_b = p_kv_b_ph_holder[0]
+                    elif is_dcp_recon_src and not getattr(self, "kv_uses_separate_dma", False):
+                        p_kv_b = _start_kv(1, kv_b_sh, (kv_a_done, att_a))
                     else:
                         p_kv_b = _start_kv(1, kv_b_sh, (kv_a_done,))
                     src_kw_b = {**mla_kw, **wo_kw, **({"iq_quant": iq_quant_b} if iq_quant_b is not None else {})}
