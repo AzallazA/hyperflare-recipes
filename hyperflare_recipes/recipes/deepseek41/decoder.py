@@ -7263,13 +7263,14 @@ class PreparedLayer:
                     q_b, kv_b_sh, iq_b, iw_b, angles_b, iq_quant_b = local_b
                 else:
                     q_b, kv_b_sh, iq_b, iw_b, angles_b = local_b
+                kv_b_deps = (kv_a_dep, _ffn_shard_dep(ffn_a_sh))
                 if kv_split:
                     kv_b_full = tuple(
-                        g(part, dependencies=(kv_a_dep,)) for g, part in zip(self.kv_gather_parts_1, kv_b_sh, strict=True)
+                        g(part, dependencies=kv_b_deps) for g, part in zip(self.kv_gather_parts_1, kv_b_sh, strict=True)
                     )
                     kv_b_dep = kv_b_full[-1]
                 else:
-                    kv_b_full = self._gather_kv_shard(self.kv_gather_1, kv_b_sh, dependencies=(kv_a_dep,))
+                    kv_b_full = self._gather_kv_shard(self.kv_gather_1, kv_b_sh, dependencies=kv_b_deps)
                     kv_b_dep = kv_b_full
                 if defer_ffn_a:
                     p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=kv_b_dep)
@@ -8308,6 +8309,7 @@ class PreparedLayer:
                     half_idx=1,
                     shard_rows=self.shard_rows_b,
                     layer_angles=angles_b,
+                    extra_deps=(att_a,),
                     **mla_kw,
                     **wo_kw,
                 )
@@ -8896,6 +8898,7 @@ class PreparedLayer:
                     half_idx=1,
                     shard_rows=self.shard_rows_b,
                     layer_angles=angles_b,
+                    extra_deps=(att_a,),
                     **mla_kw,
                     **wo_kw,
                 )
@@ -8962,7 +8965,8 @@ class PreparedLayer:
                 p_att_a = _start_concurrent(self.cr_att_0, out_a, dependencies=(norm_b,), copy_input=False)
                 src_b_att, enc_b_att = self._unpack_attn_gathered(norm_b)
                 out_b = self.attention.run_half(
-                    src_b_att, metadata, selection, indices=indices, window_cache=wc, half_idx=1, qkv_encoded_bases=enc_b_att
+                    src_b_att, metadata, selection, indices=indices, window_cache=wc, half_idx=1, qkv_encoded_bases=enc_b_att,
+                    extra_deps=(out_a,),
                 )
                 records = (wc, None)
                 if self.attention.mode == "prefill":
@@ -8998,7 +9002,7 @@ class PreparedLayer:
                     engram_state["chunks"].append(engram_chunk)
                     att0_deps = (engram_chunk,)
                 p_att_a = _start_concurrent(self.cr_att_0, out_a, dependencies=att0_deps, copy_input=False)
-                out_b = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=1)
+                out_b = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=1, extra_deps=(out_a,))
                 records = (wc, kv_records)
                 if self.attention.mode == "prefill":
                     self.attention.commit(metadata.lengths, records, metadata)
@@ -9864,7 +9868,8 @@ class PreparedLayer:
                     mlp_b, prev_res_b, prev_post_b, prev_comb_b, pre_mix=pre_mix_b, pre_out=attn_mix_b
                 )
                 out_b = self.attention.run_half(
-                    norm_b, metadata, selection, indices=indices, window_cache=wc, half_idx=1, pad_rows=wo_pad
+                    norm_b, metadata, selection, indices=indices, window_cache=wc, half_idx=1, pad_rows=wo_pad,
+                    extra_deps=(out_a,),
                 )
             else:
                 src = incoming[0]
@@ -9884,7 +9889,8 @@ class PreparedLayer:
                 attn_mix_b = torch.empty_like(pre_mix[h:])
                 res_b, post_b, comb_b, norm_b = self.attention_hc(src[h:], pre_mix=pre_mix[h:], pre_out=attn_mix_b)
                 out_b = self.attention.run_half(
-                    norm_b, metadata, selection, indices=indices, window_cache=wc, half_idx=1, pad_rows=wo_pad
+                    norm_b, metadata, selection, indices=indices, window_cache=wc, half_idx=1, pad_rows=wo_pad,
+                    extra_deps=(out_a,),
                 )
             records = (wc, None)
             if self.attention.mode == "prefill":
@@ -9952,7 +9958,9 @@ class PreparedLayer:
                 copy_input=False,
                 anchors=att0_anchors,
             )
-            out_b = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=1, pad_rows=wo_pad)
+            out_b = self.attention.run_mla_wo_half(
+                prefix_state, metadata, indices=indices, half_idx=1, pad_rows=wo_pad, extra_deps=(out_a,)
+            )
             records = (wc, kv_records)
             if self.attention.mode == "prefill":
                 self.attention.commit(metadata.lengths, records, metadata)

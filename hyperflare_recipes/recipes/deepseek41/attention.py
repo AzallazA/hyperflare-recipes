@@ -4418,7 +4418,8 @@ class PreparedAttention:
         return out
 
     def run_shard_mla_only(self, query_shard, window_values_full, metadata, selection, *,
-                           indices, window_cache, half_idx, shard_rows, layer_angles, shard_inputs=None):
+                           indices, window_cache, half_idx, shard_rows, layer_angles, shard_inputs=None,
+                           extra_deps=()):
         """Write full half-chunk SWA KV cache [h, 512], then run rank-local [st, 64, 512] MLA without Wo."""
         if not getattr(self, "row_shard_attention", False):
             raise ValueError("run_shard_mla_only requires row-sharded attention")
@@ -4439,6 +4440,7 @@ class PreparedAttention:
                 window_cache=window_cache,
                 layer_angles=layer_angles,
                 half_idx=half_idx,
+                extra_deps=(window_values_full, *extra_deps),
             )
         return self._run_mla_block(
             query_shard, win_idx, win_len,
@@ -4489,7 +4491,8 @@ class PreparedAttention:
 
     def run_shard_mla_wo(self, query_shard, window_values_full, metadata, selection, *,
                          indices, window_cache, half_idx, shard_rows, layer_angles, shard_inputs=None,
-                         output_weight=None, output_weight_fn=None, split_output_weight_fns=None):
+                         output_weight=None, output_weight_fn=None, split_output_weight_fns=None,
+                         extra_deps=()):
         """Write full half-chunk SWA KV cache [h, 512], then run rank-local [st, 64, 512] MLA + Wo."""
         if not getattr(self, "row_shard_attention", False):
             raise ValueError("run_shard_mla_wo requires row-sharded attention")
@@ -4497,6 +4500,7 @@ class PreparedAttention:
             query_shard, window_values_full, metadata, selection,
             indices=indices, window_cache=window_cache, half_idx=half_idx,
             shard_rows=shard_rows, layer_angles=layer_angles, shard_inputs=shard_inputs,
+            extra_deps=extra_deps,
         )
         if output_weight is None and split_output_weight_fns is not None and self.supports_split_wo_wait():
             finish_wo_a_fn, finish_wo_b_fn = split_output_weight_fns[:2]
@@ -4678,7 +4682,7 @@ class PreparedAttention:
         return att_sh, sel_sh
 
     def run_half(self, source_half, metadata, selection, *, indices, window_cache, half_idx,
-                 pad_rows=None, qkv_encoded_bases=None):
+                 pad_rows=None, qkv_encoded_bases=None, extra_deps=()):
         """Run one half-chunk [h, 5120] through QKV, SWA cache write, MLA, and Wo."""
         m = metadata
         h = self.half_tokens
@@ -4736,7 +4740,7 @@ class PreparedAttention:
                     window_cache=window_cache,
                     layer_angles=layer_angles,
                     row_slice=sl,
-                    extra_deps=tiled_deps,
+                    extra_deps=(*tiled_deps, *extra_deps),
                 )
             else:
                 attended = self.attention(
@@ -4958,7 +4962,7 @@ class PreparedAttention:
             self.window_writer(window_values, indices.window_slots, cache=window_cache)
         return (query, window_cache, records, (selected, candidates, candidate_counts), geometry, layer_angles)
 
-    def run_mla_wo_half(self, prefix_state, metadata, *, indices, half_idx, pad_rows=None):
+    def run_mla_wo_half(self, prefix_state, metadata, *, indices, half_idx, pad_rows=None, extra_deps=()):
         """Run one half-chunk [h, ...] of MLA + Wo using state produced by ``run_prefix``."""
         query, window_cache, _, selection, geometry, layer_angles = prefix_state
         selected, sel_cands, sel_counts = selection
@@ -4977,7 +4981,7 @@ class PreparedAttention:
                     window_cache=window_cache,
                     layer_angles=layer_angles[sl],
                     row_slice=sl,
-                    extra_deps=tiled_deps,
+                    extra_deps=(*tiled_deps, *extra_deps),
                 )
             else:
                 attended = self.attention(
