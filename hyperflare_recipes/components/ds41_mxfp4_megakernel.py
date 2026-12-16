@@ -32,6 +32,11 @@ import weakref
 
 import torch
 
+try:
+    import cuda.bindings.driver as _cu_driver
+except ImportError:
+    _cu_driver = None
+
 from b12x.gemm.blockscaled import MXFP8LinearWeight
 try:
     from b12x.moe.persistent import (
@@ -83,6 +88,57 @@ _HANDLES = itertools.count(1)
 _OWNERS: weakref.WeakValueDictionary[int, object] = weakref.WeakValueDictionary()
 _LOGGED_REJECTIONS: set[str] = set()
 _LOGGED_ACTIVATIONS: set[tuple] = set()
+
+
+def select_pool_workspace_owner(layers):
+    """Return the full-layer megakernel needing the largest forward-local ``pool0`` workspace."""
+    best = None
+    best_nbytes = -1
+    for layer in layers:
+        if not getattr(layer, "cute_megakernel_full_layer", False):
+            continue
+        mega = getattr(layer, "cute_megakernel", None)
+        if mega is None or not getattr(mega, "uses_pool_workspace", False):
+            continue
+        nbytes = int(mega.workspace_nbytes)
+        if nbytes > best_nbytes:
+            best = mega
+            best_nbytes = nbytes
+    return best
+
+
+def allocate_layer_pool_workspace(workspace_nbytes: int, device: torch.device) -> torch.Tensor:
+    """Allocate a forward-local layer workspace in ``pool0`` and zero it via cudaMemsetAsync."""
+    ws = torch.empty((int(workspace_nbytes),), dtype=torch.uint8, device=device)
+    _zero_layer_ws(ws)
+    return ws
+
+
+@torch.library.custom_op("flare::ds41_zero_layer_ws", mutates_args=("workspace",))
+def _zero_layer_ws(workspace: torch.Tensor) -> None:
+    """Zero a forward-local persistent-layer workspace via hardware cuMemsetD8Async."""
+    if (
+        _cu_driver is not None
+        and workspace.is_cuda
+        and workspace.is_contiguous()
+        and workspace.nbytes > 0
+    ):
+        with torch.cuda.device(workspace.device):
+            cu_stream = _cu_driver.CUstream(
+                torch.cuda.current_stream(workspace.device).cuda_stream
+            )
+            res = _cu_driver.cuMemsetD8Async(
+                workspace.data_ptr(), 0, workspace.nbytes, cu_stream
+            )
+        if res[0] != _cu_driver.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"cuMemsetD8Async failed for layer workspace: {res[0]}")
+        return
+    workspace.zero_()
+
+
+@_zero_layer_ws.register_fake
+def _zero_layer_ws_fake(workspace):
+    pass
 
 
 def _resolve_ffn_regime(tokens: int) -> int:
@@ -1414,9 +1470,25 @@ class PreparedDS41FullLayerMegakernel:
             if t is not None:
                 record_numeric_tensor(t)
 
-        self.workspace = _shared_layer_workspace(
-            self.device, session, self.intermediate, self.max_rows, self.oa
+        self.workspace_nbytes = int(
+            persistent_layer_workspace_nbytes(
+                intermediate=self.intermediate,
+                max_rows=self.max_rows,
+                oa=self.oa,
+                full_tail=True,
+            )
         )
+        # On TP > 1 (world_size > 1), Push-v2 epochs live in the persistent IPC inbox rather
+        # than in `ws`, and each layer self-resets every control counter and atomic accumulator
+        # before returning. Allocate `ws` once per forward in graph-local `pool0` and zero it
+        # before Layer 0 via `flare::ds41_zero_layer_ws`, recovering ~92 MiB/rank of persistent VRAM.
+        self.uses_pool_workspace = bool(self.world_size > 1)
+        if self.uses_pool_workspace:
+            self.workspace = None
+        else:
+            self.workspace = _shared_layer_workspace(
+                self.device, session, self.intermediate, self.max_rows, self.oa
+            )
         self._compiled = None
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
@@ -1471,6 +1543,12 @@ class PreparedDS41FullLayerMegakernel:
         load_programs(compiled)
         self._compiled = compiled
         self._compiled_fuse_post_mhc = bool(self.fuse_post_mhc)
+
+    def allocate_pool_workspace(self, device: torch.device) -> torch.Tensor:
+        """Allocate a forward-local layer workspace in ``pool0`` and zero it via cudaMemsetAsync."""
+        ws = torch.empty((self.workspace_nbytes,), dtype=torch.uint8, device=device)
+        _zero_layer_ws(ws)
+        return ws
 
     def functional(self, *, session=None):
         del session
@@ -1570,6 +1648,7 @@ class PreparedDS41FullLayerMegakernel:
         out_qkv_bases=None,
         out_pre_mix: torch.Tensor | None = None,
         token_scale=None,
+        workspace: torch.Tensor | None = None,
     ):
         """Run full-layer tail + fused Post-FFN mHC + next-layer Pre-Attn RMSNorm (+ optional MXFP8 quant)."""
         if token_scale is not None:
@@ -1577,6 +1656,9 @@ class PreparedDS41FullLayerMegakernel:
         o_attn = attended.reshape(attended.shape[0], -1)
         m = int(residual.shape[0])
         dev = residual.device
+        ws = self.workspace if workspace is None else workspace
+        if ws is None:
+            ws = self.allocate_pool_workspace(dev)
         combined_out = torch.empty((m, self.hidden), dtype=torch.bfloat16, device=dev)
         resid1 = torch.empty_like(residual)
         ffn_pre = torch.empty((m, 4), dtype=torch.float32, device=dev) if out_pre_mix is None else out_pre_mix
@@ -1631,7 +1713,7 @@ class PreparedDS41FullLayerMegakernel:
                 self.sh_gu_scale_mma,
                 self.sh_dn_vals,
                 self.sh_dn_scale_mma,
-                self.workspace,
+                ws,
                 next_norm,
                 combined_out,
                 resid1,
@@ -1675,7 +1757,7 @@ class PreparedDS41FullLayerMegakernel:
                 self.sh_gu_scale_mma,
                 self.sh_dn_vals,
                 self.sh_dn_scale_mma,
-                self.workspace,
+                ws,
                 next_norm,
                 combined_out,
                 resid1,
@@ -1705,12 +1787,16 @@ class PreparedDS41FullLayerMegakernel:
         num_valid_tokens: torch.Tensor | None = None,
         out=None,
         token_scale=None,
+        workspace: torch.Tensor | None = None,
     ):
         if token_scale is not None:
             raise ValueError("W4A8 persistent layer megakernel does not support non-None token_scale")
         o_attn = attended.reshape(attended.shape[0], -1)
         m = int(residual.shape[0])
         dev = residual.device
+        ws = self.workspace if workspace is None else workspace
+        if ws is None:
+            ws = self.allocate_pool_workspace(dev)
         if out is not None:
             combined_out, resid1, ffn_post, ffn_comb, ffn_pre = out
         else:
@@ -1752,7 +1838,7 @@ class PreparedDS41FullLayerMegakernel:
             self.sh_gu_scale_mma,
             self.sh_dn_vals,
             self.sh_dn_scale_mma,
-            self.workspace,
+            ws,
             combined_out,
             resid1,
             ffn_pre,

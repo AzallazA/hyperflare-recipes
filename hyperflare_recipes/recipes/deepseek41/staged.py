@@ -55,6 +55,10 @@ from ignition.components.state import save_hidden
 from ignition.preparation.aot import CompiledStage, StageTensorSpec
 
 from hyperflare_recipes.components.collectives import PendingReduceScatter
+from hyperflare_recipes.components.ds41_mxfp4_megakernel import (
+    allocate_layer_pool_workspace as _allocate_layer_pool_workspace,
+    select_pool_workspace_owner as _select_pool_workspace_owner,
+)
 from hyperflare_recipes.components.deepseek_vision import (
     PreparedVisionGeneration,
     _mlp_with,
@@ -1108,6 +1112,7 @@ def _cute_megakernel_sig(layer, *, exclude_head_dependent: bool = False) -> tupl
         bool(getattr(mega, "use_pdl", True)),
         int(getattr(mega, "p8_scratch_nbytes", 0)),
         bool(getattr(mega, "_p8_supports_prepacked", True)),
+        bool(getattr(mega, "uses_pool_workspace", False)),
     )
 
 
@@ -1382,6 +1387,7 @@ def _run_decoder_prologue_and_l0(
     has_candidates: bool,
     candidate_width: int,
     has_aux: bool,
+    mega_ws_nbytes: int | None = None,
 ):
     """Execute ``PreparedDecoder`` prologue + Layer 0 for non-row-shard forwards."""
     token_scale = getattr(metadata, "steering_scale", None)
@@ -1512,6 +1518,11 @@ def _run_decoder_prologue_and_l0(
         if decoder._mma_pads is not None
         else allocate_mma_pads(decoder.mma_pad_layouts, dev)
     )
+    if mega_ws_nbytes is not None:
+        mega_workspace = _allocate_layer_pool_workspace(mega_ws_nbytes, dev) if mega_ws_nbytes > 0 else None
+    else:
+        mega_pool_owner = _select_pool_workspace_owner(decoder.layers)
+        mega_workspace = mega_pool_owner.allocate_pool_workspace(dev) if mega_pool_owner is not None else None
 
     carry_a = carry_layout.allocate(dev)
     carry_b = carry_layout.allocate(dev)
@@ -1527,6 +1538,8 @@ def _run_decoder_prologue_and_l0(
         l0_kw["prelaunched_engram_side"] = hoisted_l0_engram
     if mma_pads is not None:
         l0_kw["mma_pads"] = mma_pads
+    if mega_workspace is not None:
+        l0_kw["mega_workspace"] = mega_workspace
     f_a = _carry_fields(carry_a, carry_layout)
     if l0_out_mode == "mega_pn":
         l0_kw["mega_post_norm_out"] = (f_a["residual"], f_a["normalized"], f_a["qkv_bases"], f_a["pre_mix"])
@@ -1611,6 +1624,7 @@ def _run_decoder_prologue_and_l0(
         raw_history,
         staging,
         mma_pads if decoder._mma_pads is None else None,
+        mega_workspace,
         carry_a,
         carry_b,
         sel_tensors,
@@ -1956,6 +1970,7 @@ class _StandardLayerStage:
         has_mma_pads_slot: bool,
         mma_pads_const,
         mma_pads_count: int,
+        has_mega_ws_slot: bool = False,
         is_aux: bool,
         is_deferred_aux: bool,
         fused_feedback: bool,
@@ -1979,6 +1994,7 @@ class _StandardLayerStage:
         self.has_mma_pads_slot = bool(has_mma_pads_slot)
         self.mma_pads_const = mma_pads_const
         self.mma_pads_count = int(mma_pads_count)
+        self.has_mega_ws_slot = bool(has_mega_ws_slot)
         self.is_aux = bool(is_aux)
         self.is_deferred_aux = bool(is_deferred_aux)
         self.fused_feedback = bool(fused_feedback)
@@ -2035,6 +2051,11 @@ class _StandardLayerStage:
         else:
             mma_pads = self.mma_pads_const
 
+        mega_workspace = None
+        if self.has_mega_ws_slot:
+            mega_workspace = args[pos]
+            pos += 1
+
         aux_dst = None
         suffix_live = None
         if self.is_aux:
@@ -2085,6 +2106,8 @@ class _StandardLayerStage:
             layer_kw["residual_handoff"] = residual_handoff
         if mma_pads is not None:
             layer_kw["mma_pads"] = mma_pads
+        if mega_workspace is not None:
+            layer_kw["mega_workspace"] = mega_workspace
         f_dst = _carry_fields(dst_bundle, cl)
         if self.out_mode == "mega_pn":
             layer_kw["mega_post_norm_out"] = (
@@ -2186,6 +2209,14 @@ def _infer_standard_carry_layout(
     )
 
 
+def _mega_pool_workspace_spec(decoder, device: torch.device) -> StageTensorSpec | None:
+    """Return ``StageTensorSpec`` for forward-local megakernel ``pool0`` workspace, or ``None``."""
+    mega = _select_pool_workspace_owner(getattr(decoder, "layers", ()))
+    if mega is not None:
+        return StageTensorSpec((int(mega.workspace_nbytes),), torch.uint8, device)
+    return None
+
+
 def _build_standard_body_stages(
     decoder,
     *,
@@ -2203,6 +2234,8 @@ def _build_standard_body_stages(
     staging_slot: str | None,
     mma_pad_specs: tuple[StageTensorSpec, ...],
     mma_pad_slot: str | None,
+    mega_ws_slot: str | None = None,
+    mega_ws_spec: StageTensorSpec | None = None,
     aux_slot: str | None,
     suffix_live_slot: str | None,
     comp_rec_slot: str | None,
@@ -2301,6 +2334,9 @@ def _build_standard_body_stages(
         if mma_pad_slot is not None and mma_pad_specs:
             reads.append(mma_pad_slot)
             example_args.extend(mma_pad_specs)
+        if mega_ws_slot is not None and mega_ws_spec is not None:
+            reads.append(mega_ws_slot)
+            example_args.append(mega_ws_spec)
         if is_aux and aux_slot is not None and aux_slice_spec is not None:
             col = decoder.aux_layers.index(idx)
             reads.append((aux_slot, col))
@@ -2362,6 +2398,7 @@ def _build_standard_body_stages(
             geom_layout.has_force_newest_rows,
             sel_slot is not None,
             len(mma_pad_specs),
+            int(mega_ws_spec.shape[0]) if (mega_ws_slot is not None and mega_ws_spec is not None) else 0,
             bool(getattr(decoder, "fused_feedback", False)),
         )
         role = _layer_role_label(layer, is_aux=is_aux, has_next_wg=False, row_shard=False)
@@ -2384,6 +2421,7 @@ def _build_standard_body_stages(
                     has_mma_pads_slot=mma_pad_slot is not None,
                     mma_pads_const=decoder._mma_pads,
                     mma_pads_count=len(mma_pad_specs),
+                    has_mega_ws_slot=mega_ws_slot is not None and mega_ws_spec is not None,
                     is_aux=is_aux,
                     is_deferred_aux=is_deferred_aux,
                     fused_feedback=bool(decoder.fused_feedback),
@@ -2719,6 +2757,7 @@ class _PackedTargetStemStage:
         has_candidates: bool,
         candidate_width: int,
         has_aux: bool,
+        mega_ws_nbytes: int | None = None,
     ):
         self.packed = packed
         self.prop_layout = prop_layout
@@ -2734,6 +2773,7 @@ class _PackedTargetStemStage:
         self.has_candidates = has_candidates
         self.candidate_width = candidate_width
         self.has_aux = has_aux
+        self.mega_ws_nbytes = mega_ws_nbytes
 
     def __call__(self, *args):
         p = self.packed
@@ -2858,6 +2898,7 @@ class _PackedTargetStemStage:
             raw_history,
             staging,
             mma_pads,
+            mega_workspace,
             carry_a,
             carry_b,
             sel_tensors,
@@ -2879,6 +2920,7 @@ class _PackedTargetStemStage:
             has_candidates=self.has_candidates,
             candidate_width=self.candidate_width,
             has_aux=self.has_aux,
+            mega_ws_nbytes=self.mega_ws_nbytes,
         )
 
         out: list[torch.Tensor] = [admitted, candidates_out]
@@ -2893,6 +2935,8 @@ class _PackedTargetStemStage:
             out.append(staging)
         if mma_pads is not None:
             out.extend(mma_pads)
+        if mega_workspace is not None:
+            out.append(mega_workspace)
         out.extend(aux_tensors)
         out.extend(comp_rec_tensors)
         for cons in sorted(eng_s1_by_cons):
@@ -2922,6 +2966,7 @@ class _ParallelDraftStemStage:
         has_candidates: bool,
         candidate_width: int,
         has_aux: bool,
+        mega_ws_nbytes: int | None = None,
     ):
         self.round_ = round_
         self.prop_layout = prop_layout
@@ -2937,6 +2982,7 @@ class _ParallelDraftStemStage:
         self.has_candidates = has_candidates
         self.candidate_width = candidate_width
         self.has_aux = has_aux
+        self.mega_ws_nbytes = mega_ws_nbytes
 
     def __call__(self):
         r = self.round_
@@ -3000,6 +3046,7 @@ class _ParallelDraftStemStage:
             raw_history,
             staging,
             mma_pads,
+            mega_workspace,
             carry_a,
             carry_b,
             sel_tensors,
@@ -3020,6 +3067,7 @@ class _ParallelDraftStemStage:
             has_candidates=self.has_candidates,
             candidate_width=self.candidate_width,
             has_aux=self.has_aux,
+            mega_ws_nbytes=self.mega_ws_nbytes,
         )
 
         verify_out = [probabilities, proposal.drafts, proposal.valid]
@@ -3039,6 +3087,8 @@ class _ParallelDraftStemStage:
             out.append(staging)
         if mma_pads is not None:
             out.extend(mma_pads)
+        if mega_workspace is not None:
+            out.append(mega_workspace)
         out.extend(aux_tensors)
         out.extend(comp_rec_tensors)
         for cons in sorted(eng_s1_by_cons):
@@ -3069,6 +3119,7 @@ class _VerifyTailStage:
         has_mma_pads_slot: bool,
         mma_pads_const,
         mma_pads_count: int,
+        has_mega_ws_slot: bool = False,
         has_aux: bool,
         l39_is_aux: bool,
         l39_is_deferred_aux: bool,
@@ -3089,6 +3140,7 @@ class _VerifyTailStage:
         self.has_mma_pads_slot = bool(has_mma_pads_slot)
         self.mma_pads_const = mma_pads_const
         self.mma_pads_count = int(mma_pads_count)
+        self.has_mega_ws_slot = bool(has_mega_ws_slot)
         self.has_aux = bool(has_aux)
         self.l39_is_aux = bool(l39_is_aux)
         self.l39_is_deferred_aux = bool(l39_is_deferred_aux)
@@ -3172,6 +3224,11 @@ class _VerifyTailStage:
         else:
             mma_pads = self.mma_pads_const
 
+        mega_workspace = None
+        if self.has_mega_ws_slot:
+            mega_workspace = args[pos]
+            pos += 1
+
         aux_buf = None
         if self.has_aux:
             aux_buf = args[pos]
@@ -3195,6 +3252,8 @@ class _VerifyTailStage:
             l_kw["residual_handoff"] = residual_handoff
         if mma_pads is not None:
             l_kw["mma_pads"] = mma_pads
+        if mega_workspace is not None:
+            l_kw["mega_workspace"] = mega_workspace
 
         incoming, pre_mix, _, _ = last_layer(
             incoming,
@@ -3543,6 +3602,7 @@ def _build_verify_or_packed_stages(
         if decoder._mma_pads is None and decoder.mma_pad_layouts
         else ()
     )
+    mega_ws_spec = _mega_pool_workspace_spec(decoder, dev)
 
     stages: list[CompiledStage] = []
     if packed is not None:
@@ -3612,6 +3672,8 @@ def _build_verify_or_packed_stages(
         stem_writes.append(("staging", 1))
     if mma_pad_specs:
         stem_writes.append(("mma_pads", len(mma_pad_specs)))
+    if mega_ws_spec is not None:
+        stem_writes.append(("mega_ws", 1))
     if has_aux:
         stem_writes.append(("aux", 1))
     if verify_r2_comp_layers:
@@ -3645,6 +3707,7 @@ def _build_verify_or_packed_stages(
             geom_layout.has_image_mask,
             geom_layout.has_force_newest_rows,
             len(mma_pad_specs),
+            int(mega_ws_spec.shape[0]) if mega_ws_spec is not None else 0,
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
             getattr(decoder, "_host_rows_task", None) is not None,
@@ -3676,6 +3739,7 @@ def _build_verify_or_packed_stages(
                     has_candidates=has_candidates,
                     candidate_width=candidate_width,
                     has_aux=has_aux,
+                    mega_ws_nbytes=int(mega_ws_spec.shape[0]) if mega_ws_spec is not None else 0,
                 ),
                 example_args=prop_layout.stem_specs(),
                 variant=_rotated_layer_variant(variant, decoder, decoder.layers[0]),
@@ -3704,6 +3768,7 @@ def _build_verify_or_packed_stages(
             geom_layout.has_image_mask,
             geom_layout.has_force_newest_rows,
             len(mma_pad_specs),
+            int(mega_ws_spec.shape[0]) if mega_ws_spec is not None else 0,
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
             getattr(decoder, "_host_rows_task", None) is not None,
@@ -3743,6 +3808,7 @@ def _build_verify_or_packed_stages(
                     has_candidates=has_candidates,
                     candidate_width=candidate_width,
                     has_aux=has_aux,
+                    mega_ws_nbytes=int(mega_ws_spec.shape[0]) if mega_ws_spec is not None else 0,
                 ),
                 example_args=None,
                 variant=spec_stem_variant,
@@ -3768,6 +3834,8 @@ def _build_verify_or_packed_stages(
         staging_slot="staging" if decoder.staging_shape is not None else None,
         mma_pad_specs=mma_pad_specs,
         mma_pad_slot="mma_pads" if mma_pad_specs else None,
+        mega_ws_slot="mega_ws" if mega_ws_spec is not None else None,
+        mega_ws_spec=mega_ws_spec,
         aux_slot="aux" if has_aux else None,
         suffix_live_slot=None,
         comp_rec_slot="comp_rec" if verify_r2_comp_layers else None,
@@ -3818,6 +3886,9 @@ def _build_verify_or_packed_stages(
     if mma_pad_specs:
         tail_reads.append("mma_pads")
         tail_specs.extend(mma_pad_specs)
+    if mega_ws_spec is not None:
+        tail_reads.append("mega_ws")
+        tail_specs.append(mega_ws_spec)
     if has_aux:
         tail_reads.append("aux")
         n_aux = len(decoder.aux_layers)
@@ -3895,6 +3966,7 @@ def _build_verify_or_packed_stages(
                 has_mma_pads_slot=bool(mma_pad_specs),
                 mma_pads_const=decoder._mma_pads,
                 mma_pads_count=len(mma_pad_specs),
+                has_mega_ws_slot=mega_ws_spec is not None,
                 has_aux=has_aux,
                 l39_is_aux=l39_is_aux,
                 l39_is_deferred_aux=l39_is_deferred_aux,
@@ -4011,6 +4083,7 @@ class _GenerationStemStage:
         has_candidates: bool,
         candidate_width: int,
         has_aux: bool,
+        mega_ws_nbytes: int | None = None,
     ):
         self.gen = gen
         self.carry_layout = carry_layout
@@ -4024,6 +4097,7 @@ class _GenerationStemStage:
         self.has_candidates = has_candidates
         self.candidate_width = candidate_width
         self.has_aux = has_aux
+        self.mega_ws_nbytes = mega_ws_nbytes
 
     def __call__(self):
         g = self.gen
@@ -4036,6 +4110,7 @@ class _GenerationStemStage:
             raw_history,
             staging,
             mma_pads,
+            mega_workspace,
             carry_a,
             carry_b,
             sel_tensors,
@@ -4056,6 +4131,7 @@ class _GenerationStemStage:
             has_candidates=self.has_candidates,
             candidate_width=self.candidate_width,
             has_aux=self.has_aux,
+            mega_ws_nbytes=self.mega_ws_nbytes,
         )
 
         out: list[torch.Tensor] = []
@@ -4070,6 +4146,8 @@ class _GenerationStemStage:
             out.append(staging)
         if mma_pads is not None:
             out.extend(mma_pads)
+        if mega_workspace is not None:
+            out.append(mega_workspace)
         out.extend(aux_tensors)
         for cons in sorted(eng_s1_by_cons):
             out.append(eng_s1_by_cons[cons])
@@ -4100,6 +4178,7 @@ class _GenerationTailStage:
         has_mma_pads_slot: bool,
         mma_pads_const,
         mma_pads_count: int,
+        has_mega_ws_slot: bool = False,
         has_aux: bool,
         l39_is_aux: bool,
         l39_is_deferred_aux: bool,
@@ -4135,6 +4214,7 @@ class _GenerationTailStage:
         self.has_mma_pads_slot = bool(has_mma_pads_slot)
         self.mma_pads_const = mma_pads_const
         self.mma_pads_count = int(mma_pads_count)
+        self.has_mega_ws_slot = bool(has_mega_ws_slot)
         self.has_aux = bool(has_aux)
         self.l39_is_aux = bool(l39_is_aux)
         self.l39_is_deferred_aux = bool(l39_is_deferred_aux)
@@ -4172,6 +4252,11 @@ class _GenerationTailStage:
         else:
             mma_pads = self.mma_pads_const
 
+        mega_workspace = None
+        if self.has_mega_ws_slot:
+            mega_workspace = args[pos]
+            pos += 1
+
         aux_buf = None
         suffix_live = None
         if self.has_aux:
@@ -4194,6 +4279,8 @@ class _GenerationTailStage:
             l_kw["residual_handoff"] = residual_handoff
         if mma_pads is not None:
             l_kw["mma_pads"] = mma_pads
+        if mega_workspace is not None:
+            l_kw["mega_workspace"] = mega_workspace
 
         incoming, pre_mix, _, _ = self.last_layer(
             incoming,
@@ -4648,6 +4735,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                         has_candidates=enc_has_cands,
                         candidate_width=enc_cand_w,
                         has_aux=False,
+                        mega_ws_nbytes=0,
                     ),
                     example_args=None,
                     variant=_rotated_layer_variant("shared", decoder, enc_layers[0]),
@@ -4775,6 +4863,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             if decoder._mma_pads is None and decoder.mma_pad_layouts
             else ()
         )
+        mega_ws_spec = _mega_pool_workspace_spec(decoder, dev)
 
         stem_writes = [
             ("carry_a", carry_layout.tensor_count),
@@ -4788,6 +4877,8 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             stem_writes.append(("sel", 3 if has_cands else 1))
         if mma_pad_specs:
             stem_writes.append(("mma_pads", len(mma_pad_specs)))
+        if mega_ws_spec is not None:
+            stem_writes.append(("mega_ws", 1))
         if has_aux:
             stem_writes.append(("aux", 1))
         for cons in sorted(s1_prod_to_cons.values()):
@@ -4814,6 +4905,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             self._geom_layout.has_force_newest_rows,
             getattr(decoder.table_requests, "lookahead_inputs", None) is not None,
             len(mma_pad_specs),
+            int(mega_ws_spec.shape[0]) if mega_ws_spec is not None else 0,
             getattr(decoder, "vision", None) is not None,
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
@@ -4843,6 +4935,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                     has_candidates=has_cands,
                     candidate_width=cand_w,
                     has_aux=has_aux,
+                    mega_ws_nbytes=int(mega_ws_spec.shape[0]) if mega_ws_spec is not None else 0,
                 ),
                 example_args=None,
                 variant=_rotated_layer_variant(variant, decoder, decoder.layers[0]),
@@ -4867,6 +4960,8 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             staging_slot=None,
             mma_pad_specs=mma_pad_specs,
             mma_pad_slot="mma_pads" if mma_pad_specs else None,
+            mega_ws_slot="mega_ws" if mega_ws_spec is not None else None,
+            mega_ws_spec=mega_ws_spec,
             aux_slot="aux" if has_aux else None,
             suffix_live_slot=None,
             comp_rec_slot=None,
@@ -4907,6 +5002,9 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
         if mma_pad_specs:
             tail_reads.append("mma_pads")
             tail_specs.extend(mma_pad_specs)
+        if mega_ws_spec is not None:
+            tail_reads.append("mega_ws")
+            tail_specs.append(mega_ws_spec)
         if has_aux:
             tail_reads.append("aux")
             n_aux = len(decoder.aux_layers)
@@ -4939,6 +5037,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             l39_is_aux,
             l39_is_deferred_aux,
             len(mma_pad_specs),
+            int(mega_ws_spec.shape[0]) if mega_ws_spec is not None else 0,
             self._meta_layout.has_steering_scale,
             self._meta_layout.has_rotary_positions,
             self._geom_layout.has_image_mask,
@@ -4967,6 +5066,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                     has_mma_pads_slot=bool(mma_pad_specs),
                     mma_pads_const=decoder._mma_pads,
                     mma_pads_count=len(mma_pad_specs),
+                    has_mega_ws_slot=mega_ws_spec is not None,
                     has_aux=has_aux,
                     l39_is_aux=l39_is_aux,
                     l39_is_deferred_aux=l39_is_deferred_aux,

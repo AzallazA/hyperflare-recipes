@@ -60,6 +60,7 @@ from hyperflare_recipes.components.ds41_mxfp4_megakernel import (
     PreparedDS41FullLayerMegakernel,
     PreparedDS41Mxfp4Megakernel,
     link_cute_megakernel_post_norm_layers as _link_cute_megakernel_post_norm_layers,
+    select_pool_workspace_owner as _select_pool_workspace_owner,
 )
 from hyperflare_recipes.components.ds41_trellismx_megakernel import (
     PreparedDS41TrellisMXLayerMegakernel,
@@ -5882,6 +5883,7 @@ class PreparedLayer:
         has_draft_ctx: bool = False,
         mega_out=None,
         mega_post_norm_out=None,
+        mega_workspace=None,
         packed_engram_blk0_prefetch=None,
     ):
         run_fn = getattr(self, "_run", None)
@@ -5931,6 +5933,7 @@ class PreparedLayer:
             has_draft_ctx=has_draft_ctx,
             mega_out=mega_out,
             mega_post_norm_out=mega_post_norm_out,
+            mega_workspace=mega_workspace,
             packed_engram_blk0_prefetch=packed_engram_blk0_prefetch,
         )
         return incoming, next_mix, records, selection
@@ -9737,6 +9740,7 @@ class PreparedLayer:
         has_draft_ctx: bool = False,
         mega_out=None,
         mega_post_norm_out=None,
+        mega_workspace=None,
         packed_engram_blk0_prefetch=None,
     ):
         if getattr(self, "row_shard_dma", False):
@@ -10153,6 +10157,7 @@ class PreparedLayer:
                     norm_eps=next_hc.norm_eps,
                     min_amax=float(getattr(next_hc, "mxfp8_min_amax", 0.0)) if dense_layout is not None else 0.0,
                     token_scale=token_scale if steering is not None else None,
+                    workspace=mega_workspace,
                     **pn_out_kw,
                 )
             else:
@@ -10168,6 +10173,7 @@ class PreparedLayer:
                     num_valid_tokens=valid_tokens,
                     out=mega_out,
                     token_scale=token_scale if steering is not None else None,
+                    workspace=mega_workspace,
                 )
                 incoming = (
                     (self.post(output, residual, post, comb),) if self.post is not None else (output, residual, post, comb)
@@ -12459,6 +12465,8 @@ class PreparedDecoder:
         engram_partial_by_consumer = {}
         packed_engram_blk0_by_consumer = {}
         mma_pads = self._mma_pads if self._mma_pads is not None else allocate_mma_pads(self.mma_pad_layouts, dev)
+        mega_pool_owner = _select_pool_workspace_owner(self.layers)
+        mega_workspace = mega_pool_owner.allocate_pool_workspace(dev) if mega_pool_owner is not None else None
         decoder_start = self.weights.config.decoder_start
         for index, layer in enumerate(self.layers):
             boundary = None
@@ -12586,6 +12594,8 @@ class PreparedDecoder:
                 hoisted_l0_engram = None
             if has_draft_ctx:
                 layer_kw["has_draft_ctx"] = True
+            if mega_workspace is not None:
+                layer_kw["mega_workspace"] = mega_workspace
             weight_handoff = None
             if weight_gather is not None and decoder_start is not None and index < decoder_start:
                 next_layer_index = index + 1 if index + 1 < decoder_start else None
