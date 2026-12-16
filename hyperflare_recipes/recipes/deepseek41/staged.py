@@ -2598,7 +2598,10 @@ class _PackedProposalStage:
         self.gather = packed.gather
         self.broadcast = packed.broadcast
         self.send_shape = getattr(packed, "send_shape", None)
+        self.slot_offset = getattr(packed, "slot_offset", 0)
+        self.pl_offset = getattr(packed, "pl_offset", 0)
         self.sv_offset = getattr(packed, "sv_offset", 0)
+        self.sub_offset = getattr(packed, "sub_offset", 0)
         self.row_bytes = getattr(packed, "row_bytes", 0)
         self.layout = layout
 
@@ -2665,11 +2668,17 @@ class _PackedProposalStage:
             torch.library.wrap_triton(_pack_confidence_and_valid_kernel)[(1,)](
                 confidence,
                 proposal.active,
+                slots,
+                prefix_lim,
+                submitted,
                 send,
                 confidence.stride(0),
                 B=batch,
                 D=depth,
+                SLOT_OFFSET=self.slot_offset,
+                PL_OFFSET=self.pl_offset,
                 SV_OFFSET=self.sv_offset,
+                SUB_OFFSET=self.sub_offset,
                 BLOCK_B=triton.next_power_of_2(batch),
                 num_warps=4,
             )
@@ -2687,7 +2696,10 @@ class _PackedProposalStage:
                 D=depth,
                 CAP=cap,
                 OUT_D=out_d,
+                SLOT_OFFSET=self.slot_offset,
+                PL_OFFSET=self.pl_offset,
                 SV_OFFSET=self.sv_offset,
+                SUB_OFFSET=self.sub_offset,
                 ROW_BYTES=self.row_bytes,
                 WORLD=self.world,
                 BLOCK_CAP=block_cap,
@@ -2871,6 +2883,11 @@ class _PackedTargetStemStage:
             else:
                 admitted = admitted & (~submitted | (agr_row == p.world)).all()
                 q_lengths.copy_(torch.where(admitted, q_lengths, 0))
+        elif p.fused_gather:
+            stub_proposal = DraftProposalState(
+                before, active, candidates, candidates[:, 1:], active[:, None], before, None
+            )
+            prepublished_raw_history = p._maybe_publish_early_engram(stub_proposal, admitted, row_slots, q_lengths)
 
         pad = t.width - s.width
         if pad > 0:
