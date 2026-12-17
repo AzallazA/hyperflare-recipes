@@ -9462,7 +9462,7 @@ class PreparedLayer:
                             )
                     elif p_kv_b_ph_holder:
                         p_kv_b = p_kv_b_ph_holder[0]
-                    elif dcp_recon_uses_prefill_dma and not getattr(self, "kv_uses_separate_dma", False):
+                    elif not getattr(self, "kv_uses_separate_dma", False):
                         p_kv_b = _start_kv(1, kv_b_sh, (kv_a_done, att_a))
                     else:
                         p_kv_b = _start_kv(1, kv_b_sh, (kv_a_done,))
@@ -14266,30 +14266,6 @@ class PreparedDecoder:
             and getattr(getattr(layer, "attention", None), "ratio", 0) == 1
             for layer in self.layers
         )
-        # Target B1: hoist L20 dcp_topk_2048 + _dcp_filter_expand_compact_kernel onto `ds41-dcp-blk`
-        # (fork after L20 dcp_topk_512, join at L24 entry before L24 selectors and L24 dcp_topk_512).
-        dcp_blk_producer = next(
-            (
-                layer.attention
-                for layer in self.layers
-                if getattr(getattr(layer, "attention", None), "_dcp_blk_hoist_ready", False)
-            ),
-            None,
-        )
-        if dcp_blk_producer is not None:
-            dcp_blk_consumer = next(
-                (
-                    layer.attention
-                    for layer in self.layers
-                    if getattr(getattr(layer, "attention", None), "layer", -1) > dcp_blk_producer.layer
-                    and getattr(getattr(layer, "attention", None), "selectors", None)
-                    and getattr(getattr(layer, "attention", None), "dcp_enabled", False)
-                    and not getattr(getattr(layer, "attention", None), "dcp_prefill_recon", False)
-                ),
-                None,
-            )
-            if dcp_blk_consumer is not None:
-                dcp_blk_producer.enable_dcp_blk_hoist(consumer_attention=dcp_blk_consumer)
         attn_template = None
         self.weight_gather = None
         if self.zero_rep_attention:

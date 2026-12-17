@@ -1954,185 +1954,14 @@ def test_suffix128_tiled_follower_gather_reuse_and_fallback():
     assert len(calls_192) == 20 * 3
 
 
-def test_target_b1_l20_dcp_blk_hoist_fork_join_and_inplace_staged_buffers():
-    """Target B1: L20 runs dcp_topk_512 first, forks dcp_topk_2048 + filter_expand onto ds41-dcp-blk
-    writing in-place into staged cands_dst/cand_counts_dst, and joins at L24 entry."""
-    from hyperflare_recipes.recipes.deepseek41.attention import PreparedAttention
-    from hyperflare_recipes.recipes.deepseek41.dcp import (
-        DCP_BLOCK_SIZE,
-        DCP_BLOCK_TOPK,
-        DCP_GROUP_BLOCKS,
-        DCPContext,
-        DCPShards,
-        filter_expand_dcp_blocks_tensor,
-    )
-    from hyperflare_recipes.recipes.deepseek41.staged import _attention_sig
-
-    dev = torch.device("cpu")
-    world = 3
-    rank = 1
-    rows = 4
-    shards = DCPShards.on(rank, world, dev, global_rank=rank, tp_world=world)
-    ctx = DCPContext(
-        shards=shards,
-        kv_gather=SimpleNamespace(max_rows=64),
-        topk_512=SimpleNamespace(max_rows=64),
-        topk_2048=SimpleNamespace(max_rows=64),
-        reduction_runtime=object(),
-        coordinator=None,
-    )
-
-    events: list[str] = []
-
-    class _FakeTopK512:
-        def __call__(self, li, ls, act, *, dependencies=()):
-            events.append("topk512")
-            return li.clone()
-
-    class _FakeTopK2048:
-        tile_rows = 64
-
-        def run_into(self, li, ls, act, out_blocks, *, ws, dependencies=()):
-            events.append("ds41-dcp-blk:topk2048")
-            # Produce deterministic global block IDs for each row.
-            out_blocks.copy_(li)
-            return out_blocks
-
-    class _FakeTask:
-        def __init__(self, run, purpose, device):
-            self.run = run
-            self.purpose = purpose
-            self.device = device
-            self.launched = False
-            self.pending_args = None
-
-        def launch(self, anchor, inputs, outputs):
-            assert not self.launched
-            events.append(f"fork:{self.purpose}")
-            self.launched = True
-            self.pending_args = (list(inputs), list(outputs))
-            return outputs
-
-        def join(self, dependency, inputs, outputs):
-            assert self.launched
-            events.append(f"join:{self.purpose}")
-            # Execute deferred side-stream work right before join completes.
-            self.run(*self.pending_args)
-            self.launched = False
-            return outputs
-
-    l20_attn = SimpleNamespace(
-        layer=20,
-        dcp_context=ctx,
-        dcp_shards=shards,
-        dcp_topk_512=_FakeTopK512(),
-        dcp_topk_2048=_FakeTopK2048(),
-        dcp_tiled_mla=False,
-        dcp_latent_cache=None,
-        dcp_kv_gather=lambda gidx, cache, pt, request_ids=None, dependencies=(): (
-            events.append(f"kv_gather:deps={len(dependencies)}") or (None, gidx)
-        ),
-        _dcp_blk_rows=rows,
-        _dcp_blk_device=dev,
-        _dcp_blk_task=None,
-        _dcp_blk_inputs=None,
-        _dcp_blk_ws=None,
-        _dcp_blk_join_task=None,
-        _dcp_blk_join_inputs=None,
-    )
-    l24_attn = SimpleNamespace(
-        layer=24,
-        _dcp_blk_task=None,
-        _dcp_blk_join_task=None,
-        _dcp_blk_join_inputs=None,
-    )
-    l28_attn = SimpleNamespace(
-        layer=28,
-        _dcp_blk_task=None,
-        _dcp_blk_join_task=None,
-        _dcp_blk_join_inputs=None,
-    )
-
-    PreparedAttention.enable_dcp_blk_hoist(
-        l20_attn, consumer_attention=l24_attn, register_fn=_FakeTask
-    )
-    assert l20_attn._dcp_blk_task is not None
-    assert l20_attn._dcp_blk_task.purpose == "ds41-dcp-blk"
-    assert l24_attn._dcp_blk_join_task is l20_attn._dcp_blk_task
-    assert l24_attn._dcp_blk_join_inputs is l20_attn._dcp_blk_inputs
-
-    # Structural signatures must separate L20 (fork), L24 (join), and L28 (neither).
-    sig_l20 = _attention_sig(l20_attn)
-    sig_l24 = _attention_sig(l24_attn)
-    sig_l28 = _attention_sig(l28_attn)
-    assert sig_l20 != sig_l24
-    assert sig_l24 != sig_l28
-    assert sig_l20 != sig_l28
-
-    # Staged pool0 destination buffers passed into L20.
-    cands_dst = torch.full((rows, DCP_BLOCK_TOPK * DCP_BLOCK_SIZE), -99, dtype=torch.int32)
-    cand_counts_dst = torch.full((rows,), -99, dtype=torch.int32)
-    local_sel = torch.arange(rows * 512, dtype=torch.int32).view(rows, 512)
-    local_sc = torch.zeros((rows, 512), dtype=torch.float32)
-    local_blk_idx = torch.randint(-1, 600, (rows, DCP_BLOCK_TOPK), dtype=torch.int32)
-    local_blk_sc = torch.randn((rows, DCP_BLOCK_TOPK), dtype=torch.float32)
-    active = torch.ones((rows,), dtype=torch.bool)
-    local_lengths = torch.full((rows,), 2000, dtype=torch.int32)
-    metadata = SimpleNamespace(page_table=torch.zeros((1, 4), dtype=torch.int32))
-
-    # L20 runs topk_512 -> forks ds41-dcp-blk -> runs kv_gather (with non-None deps) -> returns cands_dst in-place!
-    sel_out, cands_out, counts_out, _ = PreparedAttention._dcp_merge_and_gather(
-        l20_attn,
-        local_sel,
-        local_sc,
-        metadata=metadata,
-        local_lengths=local_lengths,
-        active_rows=active,
-        is_producer=True,
-        local_block_indices=local_blk_idx,
-        local_block_scores=local_blk_sc,
-        candidates=cands_dst,
-        candidate_counts=cand_counts_dst,
-    )
-    assert cands_out is cands_dst
-    assert counts_out is cand_counts_dst
-    assert events == ["topk512", "fork:ds41-dcp-blk", "kv_gather:deps=3"]
-
-    # Overwriting caller's local_blk_idx after L20 must NOT corrupt the persistent ds41-dcp-blk copy!
-    saved_blk = local_blk_idx.clone()
-    local_blk_idx.fill_(-777)
-
-    # L24 entry joins ds41-dcp-blk before selectors.
-    l24_attn._dcp_blk_join_task.join(
-        torch.zeros((rows, 16), dtype=torch.bfloat16),
-        l24_attn._dcp_blk_join_inputs,
-        [cands_out, counts_out],
-    )
-    assert events == [
-        "topk512",
-        "fork:ds41-dcp-blk",
-        "kv_gather:deps=3",
-        "join:ds41-dcp-blk",
-        "ds41-dcp-blk:topk2048",
-    ]
-    exp_cands, exp_counts = filter_expand_dcp_blocks_tensor(
-        saved_blk,
-        shards.index,
-        shards.world,
-        group_blocks=DCP_GROUP_BLOCKS,
-        block_size=DCP_BLOCK_SIZE,
-        local_lengths=local_lengths,
-    )
-    assert torch.equal(cands_dst, exp_cands)
-    assert torch.equal(cand_counts_dst, exp_counts)
-
-
 def test_target_a3_disjoint_sm_p2p_recon_unlocks_prefill_dma_overlap():
     """Target A3: PCIeDCPKVReconstruct (USES_DMA_COPY=False) does not serialize prefill_collective DMA
-    ops (wo_b/wo/cr_mlp_1b/kv_b/ffn_a) while preserving Half-A -> Half-B recon_deps ordering."""
+    ops (wo_b/wo/cr_mlp_1b/kv_b/ffn_a) while preserving Half-A -> Half-B recon_deps ordering and
+    keeping (kv_a_done, att_a) on p_kv_b whenever kv_uses_separate_dma is False."""
     import inspect
     from b12x.comm.pcie.pcie_dcp_kv_reconstruct import PCIeDCPKVReconstruct
     from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer
+    from hyperflare_recipes.recipes.deepseek41.staged import _attention_sig
 
     assert PCIeDCPKVReconstruct.USES_DMA_COPY is False
     src = inspect.getsource(PreparedLayer)
@@ -2140,6 +1969,34 @@ def test_target_a3_disjoint_sm_p2p_recon_unlocks_prefill_dma_overlap():
     assert 'getattr(_recon_rt, "USES_DMA_COPY", True)' in src
     assert 'recon_src_kw_b["recon_deps"] = (att_a, kv_b_dep)' in src
     assert 'recon_src_kw_b2["recon_deps"] = (att_a, kv_b_done)' in src
+    assert 'elif not getattr(self, "kv_uses_separate_dma", False):\n                        p_kv_b = _start_kv(1, kv_b_sh, (kv_a_done, att_a))' in src
+
+    # Verify _attention_sig separates dynamic SM-P2P recon vs DMA recon (Audit LOW #6)
+    # and no longer references reverted B1 _dcp_blk_task / _dcp_blk_join_task.
+    sig_dyn = _attention_sig(
+        SimpleNamespace(
+            dcp_prefill_recon=True,
+            dcp_latent_recon=SimpleNamespace(is_dynamic_p2p=True),
+            dcp_context=SimpleNamespace(recon_runtime=SimpleNamespace(USES_DMA_COPY=False)),
+        )
+    )
+    sig_dma = _attention_sig(
+        SimpleNamespace(
+            dcp_prefill_recon=True,
+            dcp_latent_recon=SimpleNamespace(is_dynamic_p2p=False),
+            dcp_context=SimpleNamespace(recon_runtime=SimpleNamespace(USES_DMA_COPY=True)),
+        )
+    )
+    assert sig_dyn != sig_dma
+    sig_sm_ag = _attention_sig(
+        SimpleNamespace(
+            dcp_prefill_recon=True,
+            dcp_latent_recon=SimpleNamespace(is_dynamic_p2p=False),
+            dcp_context=SimpleNamespace(recon_runtime=SimpleNamespace(USES_DMA_COPY=False)),
+        )
+    )
+    assert sig_sm_ag != sig_dyn
+    assert sig_sm_ag != sig_dma
 
 
 

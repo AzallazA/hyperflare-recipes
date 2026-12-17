@@ -30,7 +30,7 @@ MLA consumer layers (L2..L39). Under DCP=3 (``world_size == 3``):
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import itertools
 import weakref
 
@@ -398,16 +398,12 @@ def filter_expand_dcp_blocks_tensor(
     *,
     block_size: int = DCP_BLOCK_SIZE,
     local_lengths: torch.Tensor | None = None,
-    out: torch.Tensor | None = None,
-    counts_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Rank-tensor-compatible version of ``b12x.attention.dsa_indexer.filter_expand_dcp_blocks``.
 
     On CUDA with power-of-2 ``block_size <= 32`` (e.g. L20 ``block_size=8``), runs a single
     fused Triton prefix-sum compact kernel (1 CTA/row, zero CUB argsort / 11-kernel overhead)
     with 100% bit-exact ordering parity against ``torch.argsort(..., stable=True)``.
-    When ``out`` and ``counts_out`` are supplied, writes directly in-place with zero transient
-    allocations (safe inside side-stream tasks and staged ``pool0`` handoffs).
     """
     w = int(world_size)
     gb = int(group_blocks)
@@ -416,17 +412,10 @@ def filter_expand_dcp_blocks_tensor(
     width = num_blocks * bs
     device = global_block_indices.device
     if rows == 0 or num_blocks == 0:
-        res_out = (
-            out.fill_(-1)
-            if out is not None
-            else torch.full((rows, width), -1, dtype=torch.int32, device=device)
+        return (
+            torch.full((rows, width), -1, dtype=torch.int32, device=device),
+            torch.zeros((rows,), dtype=torch.int32, device=device),
         )
-        res_cnt = (
-            counts_out.zero_()
-            if counts_out is not None
-            else torch.zeros((rows,), dtype=torch.int32, device=device)
-        )
-        return res_out, res_cnt
     if (
         device.type == "cuda"
         and _dcp_filter_expand_compact_kernel is not None
@@ -444,19 +433,19 @@ def filter_expand_dcp_blocks_tensor(
                 else torch.tensor([int(rank)], dtype=torch.int64, device=device)
             )
         )
-        res_out = out if out is not None else torch.empty((rows, width), dtype=torch.int32, device=device)
-        res_cnt = counts_out if counts_out is not None else torch.empty((rows,), dtype=torch.int32, device=device)
+        out = torch.empty((rows, width), dtype=torch.int32, device=device)
+        counts = torch.empty((rows,), dtype=torch.int32, device=device)
         has_len = local_lengths is not None
-        len_t = local_lengths.contiguous() if has_len else res_cnt
+        len_t = local_lengths.contiguous() if has_len else counts
         torch.library.wrap_triton(_dcp_filter_expand_compact_kernel)[(rows,)](
             gbi_c,
             rank_t,
             len_t,
-            res_out,
-            res_cnt,
+            out,
+            counts,
             num_blocks,
             gbi_c.stride(0),
-            res_out.stride(0),
+            out.stride(0),
             WORLD=w,
             GB=gb,
             BS=bs,
@@ -465,9 +454,9 @@ def filter_expand_dcp_blocks_tensor(
             FILL_BLK=1024,
             num_warps=8,
         )
-        return res_out, res_cnt
+        return out, counts
     if not isinstance(rank, torch.Tensor):
-        res_out, res_cnt = filter_expand_dcp_blocks(
+        return filter_expand_dcp_blocks(
             global_block_indices,
             int(rank),
             w,
@@ -476,13 +465,6 @@ def filter_expand_dcp_blocks_tensor(
             local_lengths=local_lengths,
             compact=True,
         )
-        if out is not None:
-            out.copy_(res_out)
-            res_out = out
-        if counts_out is not None:
-            counts_out.copy_(res_cnt)
-            res_cnt = counts_out
-        return res_out, res_cnt
     valid = global_block_indices >= 0
     safe_b = torch.where(valid, global_block_indices.to(torch.int64), torch.zeros_like(global_block_indices, dtype=torch.int64))
     global_group = torch.div(safe_b, gb, rounding_mode="trunc")
@@ -505,17 +487,7 @@ def filter_expand_dcp_blocks_tensor(
     compacted = torch.gather(flat_vals, 1, order)
     col = torch.arange(width, dtype=torch.int32, device=device).view(1, width)
     compacted = torch.where(col < counts.unsqueeze(1), compacted, -1)
-    if out is not None:
-        out.copy_(compacted)
-        compacted = out
-    else:
-        compacted = compacted.contiguous()
-    if counts_out is not None:
-        counts_out.copy_(counts)
-        counts = counts_out
-    else:
-        counts = counts.contiguous()
-    return compacted, counts
+    return compacted.contiguous(), counts.contiguous()
 
 
 class _KVGatherCaptureAdapter:
@@ -765,85 +737,6 @@ class PreparedDCPTopK:
             parts.append(part)
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
-    def run_into(
-        self,
-        local_indices: torch.Tensor,
-        local_scores: torch.Tensor,
-        active: torch.Tensor,
-        out_blocks: torch.Tensor,
-        *,
-        ws: dict[str, torch.Tensor],
-        dependencies: tuple[torch.Tensor, ...] = (),
-    ) -> torch.Tensor:
-        """Zero-allocation execution into caller-owned persistent workspace (safe on ``ds41-dcp-blk``)."""
-        rows = int(local_indices.shape[0])
-        tile = self.tile_rows
-        ws_gids = ws["tile_global_ids"]
-        ws_sc = ws["tile_scores"]
-        ws_send = ws["tile_send"]
-        ws_recv = ws["tile_received"]
-        ws_act = ws["tile_active"]
-        ws_tile_out = ws["tile_out"]
-        rank_t = self.shards.index
-        w = self.shards.world
-        g = self.group_records
-        prev_dep: torch.Tensor | None = None
-
-        for start in range(0, rows, tile):
-            end = min(rows, start + tile)
-            chunk_n = end - start
-            tile_deps = dependencies if prev_dep is None else (prev_dep,)
-            li_chunk = local_indices[start:end].contiguous()
-            ls_chunk = local_scores[start:end].contiguous()
-            n_elems = chunk_n * self.topk
-            if li_chunk.is_cuda and _dcp_local_to_global_mask_kernel is not None:
-                grid = ((n_elems + 1023) // 1024,)
-                _dcp_local_to_global_mask_kernel[grid](
-                    li_chunk,
-                    ls_chunk,
-                    rank_t,
-                    ws_gids[:chunk_n],
-                    ws_sc[:chunk_n],
-                    n_elems,
-                    WORLD=w,
-                    GROUP_RECS=g,
-                    BLOCK=1024,
-                    num_warps=4,
-                )
-            else:
-                gids = local_to_global_dcp_index_tensor(li_chunk, rank_t, w, g)
-                ws_gids[:chunk_n].copy_(gids)
-                ws_sc[:chunk_n].copy_(torch.where(gids >= 0, ls_chunk, -float("inf")))
-
-            if chunk_n == tile:
-                self.owner.run_into(
-                    ws_gids,
-                    ws_sc,
-                    active[start:end].contiguous(),
-                    out_blocks[start:end],
-                    send_buf=ws_send,
-                    recv_buf=ws_recv,
-                    dependencies=tile_deps,
-                )
-                prev_dep = out_blocks[start:end]
-            else:
-                ws_gids[chunk_n:].fill_(-1)
-                ws_sc[chunk_n:].fill_(-float("inf"))
-                ws_act[:chunk_n].copy_(active[start:end])
-                ws_act[chunk_n:].zero_()
-                self.owner.run_into(
-                    ws_gids,
-                    ws_sc,
-                    ws_act,
-                    ws_tile_out,
-                    send_buf=ws_send,
-                    recv_buf=ws_recv,
-                    dependencies=tile_deps,
-                )
-                out_blocks[start:end].copy_(ws_tile_out[:chunk_n])
-                prev_dep = out_blocks[start:end]
-        return out_blocks
-
 
 @torch.library.custom_op("flare::dcp_recon_all_gather", mutates_args=("out",))
 def _dcp_recon_all_gather_op(
@@ -1020,39 +913,10 @@ try:
             tl.store(out_ptr + out_row + c.to(tl.int64), neg_ones, mask=c < width)
             f_base = f_base + FILL_BLK
 
-    @triton.jit
-    def _dcp_local_to_global_mask_kernel(
-        local_idx_ptr,
-        local_sc_ptr,
-        rank_ptr,
-        out_idx_ptr,
-        out_sc_ptr,
-        n_elems,
-        WORLD: tl.constexpr,
-        GROUP_RECS: tl.constexpr,
-        BLOCK: tl.constexpr,
-    ):
-        pid = tl.program_id(0).to(tl.int64)
-        offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-        mask = offs < n_elems
-        r = tl.load(rank_ptr).to(tl.int64)
-        idx = tl.load(local_idx_ptr + offs, mask=mask, other=-1)
-        sc = tl.load(local_sc_ptr + offs, mask=mask, other=-float("inf"))
-        valid = idx >= 0
-        safe = tl.where(valid, idx.to(tl.int64), 0)
-        group = safe // GROUP_RECS
-        rem = safe - group * GROUP_RECS
-        gidx = ((group * WORLD + r) * GROUP_RECS + rem).to(tl.int32)
-        out_idx = tl.where(valid, gidx, -1)
-        out_sc = tl.where(valid, sc, -float("inf"))
-        tl.store(out_idx_ptr + offs, out_idx, mask=mask)
-        tl.store(out_sc_ptr + offs, out_sc, mask=mask)
-
 except ImportError:
     _dcp_pack_pages_kernel = None
     _dcp_uninterleave_pages_kernel = None
     _dcp_filter_expand_compact_kernel = None
-    _dcp_local_to_global_mask_kernel = None
 
 
 class _DynamicReconOp:
@@ -1514,57 +1378,6 @@ class DCPContext:
     owned_extra_runtimes: tuple[object, ...] = ()
     recon_runtime: object = None  # Shared prefill_collective (DmaAllReduce) for zero-SM Active-KV reconstruct
     identity_page_table: torch.Tensor | None = None  # [1, max_superpages * world] int32 for linear MXFP4 indexer
-    _blk_hoist_cache: dict = field(default_factory=dict, repr=False, compare=False, hash=False)
-
-    def get_or_alloc_blk_ws(self, rows: int, tile_rows: int, device) -> dict[str, torch.Tensor]:
-        """Return shared persistent workspace slices for hoisted ``L20 dcp_topk_2048`` on ``ds41-dcp-blk``.
-
-        All serving graphs execute serially, so one shared persistent buffer pool (~5.5 MiB for
-        cap_rows=128) covers decode, verify, and suffix128 with zero per-graph overhead and zero
-        transient allocations inside the side-stream task.
-        """
-        from ignition.preparation.persistent import persistent_empty
-        from ignition.preparation.tensor_metadata import record_numeric_tensor
-
-        rows_i = int(rows)
-        tile_i = int(tile_rows)
-        ws = self._blk_hoist_cache.get("ws")
-        if (
-            ws is None
-            or int(ws["in_idx"].shape[0]) < rows_i
-            or int(ws["tile_global_ids"].shape[0]) < tile_i
-        ):
-            cap_rows = max(rows_i, 128)
-            cap_tile = max(tile_i, int(self.topk_2048.max_rows) if self.topk_2048 is not None else tile_i)
-            ws = {
-                "in_idx": persistent_empty((cap_rows, DCP_BLOCK_TOPK), torch.int32, device),
-                "in_sc": persistent_empty((cap_rows, DCP_BLOCK_TOPK), torch.float32, device),
-                "in_active": persistent_empty((cap_rows,), torch.bool, device),
-                "in_lengths": persistent_empty((cap_rows,), torch.int32, device),
-                "global_blocks": persistent_empty((cap_rows, DCP_BLOCK_TOPK), torch.int32, device),
-                "tile_global_ids": persistent_empty((cap_tile, DCP_BLOCK_TOPK), torch.int32, device),
-                "tile_scores": persistent_empty((cap_tile, DCP_BLOCK_TOPK), torch.float32, device),
-                "tile_send": persistent_empty((cap_tile, DCP_BLOCK_TOPK * 4), torch.bfloat16, device),
-                "tile_received": persistent_empty((cap_tile, DCP_BLOCK_TOPK * 4), torch.bfloat16, device),
-                "tile_active": persistent_empty((cap_tile,), torch.bool, device),
-                "tile_out": persistent_empty((cap_tile, DCP_BLOCK_TOPK), torch.int32, device),
-            }
-            for t in ws.values():
-                record_numeric_tensor(t)
-            self._blk_hoist_cache["ws"] = ws
-        return {
-            "in_idx": ws["in_idx"][:rows_i],
-            "in_sc": ws["in_sc"][:rows_i],
-            "in_active": ws["in_active"][:rows_i],
-            "in_lengths": ws["in_lengths"][:rows_i],
-            "global_blocks": ws["global_blocks"][:rows_i],
-            "tile_global_ids": ws["tile_global_ids"][:tile_i],
-            "tile_scores": ws["tile_scores"][:tile_i],
-            "tile_send": ws["tile_send"][:tile_i],
-            "tile_received": ws["tile_received"][:tile_i],
-            "tile_active": ws["tile_active"][:tile_i],
-            "tile_out": ws["tile_out"][:tile_i],
-        }
 
     @property
     def degree(self) -> int:
