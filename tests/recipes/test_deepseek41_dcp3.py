@@ -1860,8 +1860,9 @@ def test_tp2_dcp2_all_modes_policy_and_geometry():
 
 
 def test_suffix128_tiled_follower_gather_reuse_and_fallback():
-    """Target A2: suffix128 reuses slots (0, 1) across followers (10 gathers on L20..L39 vs 40),
-    while tokens=192 (> 2 * tile_rows) falls back to normal gathers on every layer."""
+    """Target A2: suffix128 persists non-identity contiguous-packed scratch_indices in DCPContext
+    slots (0, 1) on source layers (L20/24/28/32/36) and reads them directly on followers (10 gathers
+    on L20..L39 vs 40, zero follower torch.where), while tokens=192 falls back to normal gathers."""
     from hyperflare_recipes.recipes.deepseek41.attention import PreparedAttention
     from hyperflare_recipes.recipes.deepseek41.dcp import (
         DCP_GATHER_INDEXED_PAGE_SIZE,
@@ -1869,6 +1870,7 @@ def test_suffix128_tiled_follower_gather_reuse_and_fallback():
         NVFP4_LATENT_RECORD_BYTES,
         dcp_tile_rows,
     )
+    from hyperflare_recipes.recipes.deepseek41.staged import _attention_sig
 
     slot_views = (
         torch.full((64 * 8, DCP_GATHER_INDEXED_PAGE_SIZE * NVFP4_LATENT_RECORD_BYTES), 0x11, dtype=torch.uint8),
@@ -1880,7 +1882,8 @@ def test_suffix128_tiled_follower_gather_reuse_and_fallback():
         gather_count = 0
         mla_calls: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
         source_layers = {20, 24, 28, 32, 36}
-        flat_slots = torch.arange(tile * 512, dtype=torch.int32).view(tile, 512)
+        # Shared persistent [2, tile, 512] int32 tile_scratch_indices buffer (256 KiB on DCPContext).
+        persistent_tile_idx = torch.full((2, tile, 512), -99, dtype=torch.int32)
         global_selected = torch.randint(-1, 500, (tokens, 512), dtype=torch.int32)
         query_block = torch.zeros((tokens, 4, 8), dtype=torch.bfloat16)
         win_idx = torch.zeros((tokens, 1), dtype=torch.int32)
@@ -1891,16 +1894,29 @@ def test_suffix128_tiled_follower_gather_reuse_and_fallback():
             requests=torch.zeros((tokens,), dtype=torch.int32),
         )
 
+        can_persist = tokens <= 2 * tile
+        persist_views = (persistent_tile_idx[0], persistent_tile_idx[1]) if can_persist else None
+
         for layer_idx in range(20, 40):
             is_source = layer_idx in source_layers
-            reuse = (not is_source) and (tokens <= 2 * tile)
+            reuse = (not is_source) and can_persist
+            # Simulate Builder B's contiguous-packed non-identity remapped scratch_indices!
+            layer_seed = layer_idx * 1000
 
-            def _make_gather(slot: int):
-                def _gather(gidx, cache, pt, *, request_ids=None, dependencies=()):
+            def _make_gather(slot: int, _seed: int = layer_seed):
+                def _gather(gidx, cache, pt, *, request_ids=None, scratch_indices=None, dependencies=()):
                     nonlocal gather_count
                     gather_count += 1
-                    s_idx = torch.where(gidx >= 0, flat_slots, -1)
-                    return slot_views[slot], s_idx
+                    # Non-identity rank-packed permutation (reversed/shifted slots per row, -1 for padding).
+                    remapped = torch.where(
+                        gidx >= 0,
+                        (torch.arange(tile * 512, dtype=torch.int32).flip(0).view(tile, 512) + _seed) % (tile * 512),
+                        -1,
+                    )
+                    if scratch_indices is not None:
+                        scratch_indices.copy_(remapped)
+                        return slot_views[slot], scratch_indices
+                    return slot_views[slot], remapped
                 return _gather
 
             def _make_attn(l_idx: int):
@@ -1912,9 +1928,10 @@ def test_suffix128_tiled_follower_gather_reuse_and_fallback():
             fake_attn = SimpleNamespace(
                 dcp_mla_tile_rows=tile,
                 dcp_gather_slot=0,
+                dcp_tiled_persist_indices=is_source and can_persist,
                 dcp_tiled_follower_reuse=reuse,
+                dcp_tile_scratch_indices=persist_views,
                 dcp_consumer_kv_views=slot_views,
-                _dcp_local_flat_slots=flat_slots,
                 dcp_kv_gather_tiles=() if reuse else (_make_gather(0), _make_gather(1)),
                 dcp_latent_cache=None,
                 row_shard_attention=False,
@@ -1939,19 +1956,106 @@ def test_suffix128_tiled_follower_gather_reuse_and_fallback():
     gathers_128, calls_128 = _run_l20_l39(128)
     assert gathers_128 == 10
     assert len(calls_128) == 20 * 2
-    # Every follower layer in [L21..23] receives the exact same slot views & scratch_indices as L20.
-    src_t0_kv, src_t0_idx = calls_128[0][2], calls_128[0][3]
-    src_t1_kv, src_t1_idx = calls_128[1][2], calls_128[1][3]
-    for follower_off in (1, 2, 3):
-        assert calls_128[follower_off * 2][2] is src_t0_kv
-        assert torch.equal(calls_128[follower_off * 2][3], src_t0_idx)
-        assert calls_128[follower_off * 2 + 1][2] is src_t1_kv
-        assert torch.equal(calls_128[follower_off * 2 + 1][3], src_t1_idx)
+    # Every follower group [L21..23], [L25..27], ... receives the exact non-identity remapped
+    # scratch_indices written by its preceding source layer (L20, L24, ...), and L24 updates them!
+    for group_idx in range(5):
+        base = group_idx * 4 * 2
+        src_t0_kv, src_t0_idx = calls_128[base][2], calls_128[base][3]
+        src_t1_kv, src_t1_idx = calls_128[base + 1][2], calls_128[base + 1][3]
+        for follower_off in (1, 2, 3):
+            assert calls_128[base + follower_off * 2][2] is src_t0_kv
+            assert torch.equal(calls_128[base + follower_off * 2][3], src_t0_idx)
+            assert calls_128[base + follower_off * 2 + 1][2] is src_t1_kv
+            assert torch.equal(calls_128[base + follower_off * 2 + 1][3], src_t1_idx)
+    # Confirm L24 actually overwrote L20's non-identity remapped indices!
+    assert not torch.equal(calls_128[0][3], calls_128[8][3])
+
+    # _attention_sig separates persisting sources, reusing followers, and normal tiled layers.
+    sig_src = _attention_sig(SimpleNamespace(dcp_tiled_persist_indices=True, dcp_tiled_follower_reuse=False))
+    sig_fol = _attention_sig(SimpleNamespace(dcp_tiled_persist_indices=False, dcp_tiled_follower_reuse=True))
+    sig_std = _attention_sig(SimpleNamespace(dcp_tiled_persist_indices=False, dcp_tiled_follower_reuse=False))
+    assert len({sig_src, sig_fol, sig_std}) == 3
 
     # tokens=192 (3 tiles > 2 persistent slots): fallback to normal gather on all 20 layers (60 gathers)!
     gathers_192, calls_192 = _run_l20_l39(192)
     assert gathers_192 == 20 * 3
     assert len(calls_192) == 20 * 3
+
+
+def test_rsa_tiled_mla_slices_remapped_scratch_indices_and_non_tiled_writes_sel_dst_inplace():
+    """Verify RSA tiled MLA slices non-identity scratch_indices directly from gather_op (layout-agnostic)
+    and non-tiled _dcp_merge_and_gather writes scratch_indices directly into selected_out (zero sel_dst.copy_)."""
+    from hyperflare_recipes.recipes.deepseek41.attention import PreparedAttention
+    from hyperflare_recipes.recipes.deepseek41.dcp import DCPShards
+
+    world, tile = 3, 4
+    rank = 1
+    shards = DCPShards.on(rank, world, torch.device("cpu"))
+    remapped_full = torch.arange(world * tile * 512, dtype=torch.int32).flip(0).view(world * tile, 512)
+    seen_mla_idx: list[torch.Tensor] = []
+
+    def _gather_rsa(tile_gidx, cache, pt, *, request_ids=None, dependencies=()):
+        assert tuple(tile_gidx.shape) == (world * tile, 512)
+        return torch.zeros((1,), dtype=torch.uint8), remapped_full
+
+    fake_rsa_attn = SimpleNamespace(
+        row_shard_attention=True,
+        half_tokens=world * tile,
+        dcp_mla_tile_rows=tile,
+        dcp_gather_slot=0,
+        dcp_degree=world,
+        dcp_shards=shards,
+        _dcp_rank_offsets=tuple(r * tile for r in range(world)),
+        dcp_kv_gather_tiles=(_gather_rsa, _gather_rsa),
+        dcp_latent_cache=None,
+        mla_fused_q_rope=False,
+        attention=lambda q, wi, wl, *, indexed, indexed_indices, indexed_lengths, page_table, window: (
+            seen_mla_idx.append(indexed_indices.clone()) or torch.zeros_like(q)
+        ),
+    )
+    PreparedAttention._dcp_run_tiled_mla(
+        fake_rsa_attn,
+        torch.zeros((tile, 4, 8), dtype=torch.bfloat16),
+        torch.zeros((tile, 1), dtype=torch.int32),
+        torch.ones((tile,), dtype=torch.int32),
+        global_selected=torch.zeros((world * tile, 512), dtype=torch.int32),
+        idx_len=torch.full((tile,), 512, dtype=torch.int32),
+        metadata=SimpleNamespace(page_table=torch.zeros((1, 4), dtype=torch.int32)),
+        window_cache=None,
+        layer_angles=None,
+        half_idx=0,
+    )
+    assert len(seen_mla_idx) == 1
+    assert torch.equal(seen_mla_idx[0], remapped_full[rank * tile : (rank + 1) * tile])
+
+    # Non-tiled _dcp_merge_and_gather writes scratch_indices directly into sel_dst (no staged.py copy_).
+    rows = 4
+    sel_dst = torch.full((rows, 512), -99, dtype=torch.int32)
+    expected_remapped = torch.arange(rows * 512, dtype=torch.int32).flip(0).view(rows, 512)
+
+    def _gather_direct(gidx, cache, pt, *, request_ids=None, scratch_indices=None, dependencies=()):
+        assert scratch_indices is sel_dst
+        scratch_indices.copy_(expected_remapped)
+        return torch.zeros((1,), dtype=torch.uint8), scratch_indices
+
+    fake_decode_attn = SimpleNamespace(
+        dcp_tiled_mla=False,
+        dcp_topk_512=lambda li, ls, act, *, dependencies=(): li.clone(),
+        dcp_kv_gather=_gather_direct,
+        dcp_latent_cache=None,
+    )
+    sel_out, _, _, _ = PreparedAttention._dcp_merge_and_gather(
+        fake_decode_attn,
+        torch.zeros((rows, 512), dtype=torch.int32),
+        torch.zeros((rows, 512), dtype=torch.float32),
+        metadata=SimpleNamespace(page_table=torch.zeros((1, 4), dtype=torch.int32)),
+        local_lengths=torch.full((rows,), 100, dtype=torch.int32),
+        active_rows=torch.ones((rows,), dtype=torch.bool),
+        is_producer=False,
+        selected_out=sel_dst,
+    )
+    assert sel_out is sel_dst
+    assert torch.equal(sel_dst, expected_remapped)
 
 
 def test_target_a3_disjoint_sm_p2p_recon_unlocks_prefill_dma_overlap():

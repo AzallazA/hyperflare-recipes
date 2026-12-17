@@ -1070,6 +1070,7 @@ def _attention_sig(attn, *, exclude_head_dependent: bool = False) -> tuple:
         int(getattr(attn, "dcp_recon_latent_pages", 0)) if getattr(attn, "dcp_prefill_recon", False) else 0,
         bool(getattr(getattr(attn, "dcp_latent_recon", None), "is_dynamic_p2p", False)),
         bool(getattr(getattr(getattr(attn, "dcp_context", None), "recon_runtime", None), "USES_DMA_COPY", True)),
+        bool(getattr(attn, "dcp_tiled_persist_indices", False)),
         bool(getattr(attn, "dcp_tiled_follower_reuse", False)),
         bool(getattr(attn, "dcp_enabled", False)),
         int(getattr(attn, "dcp_gather_slot", 0)) if getattr(attn, "dcp_enabled", False) else 0,

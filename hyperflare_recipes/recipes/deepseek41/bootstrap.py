@@ -2919,6 +2919,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 )
             )
             record_numeric_tensor(dcp_local_flat_slots)
+            # Persistent [2, max_gather_rows, 512] int32 tile scratch_indices (256 KiB for max_rows=64)
+            # written by source layers and read directly by suffix128 follower layers (layout-agnostic
+            # for contiguous-packed DCPKVGather, zero follower torch.where launches).
+            dcp_tile_scratch_indices = persistent_zeros(
+                (2, dcp_gather_max_rows, DCP_TOPK),
+                torch.int32,
+                device,
+            )
+            record_numeric_tensor(dcp_tile_scratch_indices)
             dcp_owned_extra: list[object] = []
             dcp_topk_allgather = None
             if coordinator is not None and not coordinator.spans_hosts:
@@ -3011,6 +3020,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 recon_runtime=dcp_recon_runtime,
                 identity_page_table=dcp_identity_page_table,
                 topk_allgather=dcp_topk_allgather,
+                tile_scratch_indices=dcp_tile_scratch_indices,
             )
         engram_readiness = (
             None if (policy is not None and policy.prefill.engram_no_readiness_barrier) else collective

@@ -1420,6 +1420,7 @@ class DCPContext:
     recon_runtime: object = None  # Shared prefill_collective (DmaAllReduce) for zero-SM Active-KV reconstruct
     identity_page_table: torch.Tensor | None = None  # [1, max_superpages * world] int32 for linear MXFP4 indexer
     topk_allgather: object = None  # PCIeSmP2PAllGather for direct raw-int32 owner top-K row broadcast
+    tile_scratch_indices: torch.Tensor | None = None  # [2, max_gather_rows, 512] int32 persistent slots for A2 follower reuse
 
     @property
     def degree(self) -> int:

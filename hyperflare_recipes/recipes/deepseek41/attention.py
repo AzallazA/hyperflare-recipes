@@ -2875,7 +2875,9 @@ class PreparedAttention:
     dcp_enabled = False
     dcp_prefill_recon = False
     dcp_tiled_mla = False
+    dcp_tiled_persist_indices = False
     dcp_tiled_follower_reuse = False
+    dcp_tile_scratch_indices = None
     dcp_mla_tile_rows = 0
     dcp_gather_rows = 0
     dcp_gather_slot = 0
@@ -3713,13 +3715,25 @@ class PreparedAttention:
                         examples=examples,
                     )
         elif self.dcp_enabled:
-            self.dcp_tiled_follower_reuse = bool(
+            shared_tile_indices = getattr(self.dcp_context, "tile_scratch_indices", None)
+            can_persist_tile_indices = bool(
                 self.dcp_tiled_mla
                 and not self.row_shard_attention
-                and not self.selectors
                 and self.dcp_mla_tile_rows > 0
                 and tokens <= 2 * self.dcp_mla_tile_rows
+                and shared_tile_indices is not None
+                and shared_tile_indices.ndim == 3
+                and int(shared_tile_indices.shape[0]) >= 2
+                and int(shared_tile_indices.shape[1]) >= self.dcp_mla_tile_rows
+                and int(shared_tile_indices.shape[2]) == 512
             )
+            self.dcp_tiled_persist_indices = bool(can_persist_tile_indices and bool(self.selectors))
+            self.dcp_tiled_follower_reuse = bool(can_persist_tile_indices and not self.selectors)
+            if can_persist_tile_indices:
+                self.dcp_tile_scratch_indices = (
+                    shared_tile_indices[0, : self.dcp_mla_tile_rows],
+                    shared_tile_indices[1, : self.dcp_mla_tile_rows],
+                )
             if self.dcp_tiled_mla:
                 if self.dcp_tiled_follower_reuse:
                     self.dcp_kv_gather_tiles = ()
@@ -3742,18 +3756,6 @@ class PreparedAttention:
                         )
                         for slot in (0, 1)
                     )
-                    shared_slots = getattr(self.dcp_context, "local_flat_slots", None)
-                    if shared_slots is not None and int(shared_slots.numel()) >= self.dcp_mla_tile_rows * 512:
-                        self._dcp_local_flat_slots = shared_slots[: self.dcp_mla_tile_rows * 512].view(
-                            self.dcp_mla_tile_rows, 512
-                        )
-                    else:
-                        self._dcp_local_flat_slots = persistent_copy(
-                            torch.arange(self.dcp_mla_tile_rows * 512, dtype=torch.int32, device=device).view(
-                                self.dcp_mla_tile_rows, 512
-                            )
-                        )
-                        record_numeric_tensor(self._dcp_local_flat_slots)
                 else:
                     self.dcp_kv_gather_tiles = (
                         PreparedDCPKVGather(
@@ -4823,16 +4825,18 @@ class PreparedAttention:
                     else:
                         tile_req = None
                 gather_op = self.dcp_kv_gather_tiles[(self.dcp_gather_slot + half_offset + tile_idx) & 1]
-                gathered_view, _ = gather_op(
+                gathered_view, tile_scratch_idx = gather_op(
                     tile_gidx,
                     self.dcp_latent_cache,
                     metadata.page_table,
                     request_ids=tile_req,
                     dependencies=extra_deps if prev_dep is None else (prev_dep,),
                 )
-                rank_slot_offset = rank_idx.to(torch.int32) * (tile * 512)
-                my_gidx = torch.index_select(tile_gidx.view(world, tile, 512), 0, rank_idx).squeeze(0)
-                my_scratch_idx = torch.where(my_gidx >= 0, self._dcp_local_flat_slots + rank_slot_offset, -1)
+                my_scratch_idx = (
+                    torch.index_select(tile_scratch_idx.view(world, tile, 512), 0, rank_idx)
+                    .squeeze(0)
+                    .contiguous()
+                )
                 tile_out = self.attention(
                     query_block[t : t + tile],
                     win_idx[t : t + tile],
@@ -4859,21 +4863,23 @@ class PreparedAttention:
         is_second_half = half_idx == 1 or (row_slice is not None and row_slice.start not in (None, 0))
         half_offset = tiles_per_half if is_second_half else 0
         prev_dep = None
+        tile_persist = getattr(self, "dcp_tile_scratch_indices", None)
         for tile_idx, t in enumerate(range(0, rows, tile)):
             slot = (self.dcp_gather_slot + half_offset + tile_idx) & 1
             if getattr(self, "dcp_tiled_follower_reuse", False):
                 tile_kv_view = self.dcp_consumer_kv_views[slot]
-                tile_gidx = global_selected[t : t + tile]
-                tile_scratch_idx = torch.where(tile_gidx >= 0, self._dcp_local_flat_slots, -1)
+                tile_scratch_idx = tile_persist[slot]
             else:
                 gather_op = self.dcp_kv_gather_tiles[slot]
                 tile_req = None if req_base is None else req_base[t : t + tile].contiguous()
+                gather_kw = {"scratch_indices": tile_persist[slot]} if tile_persist is not None else {}
                 tile_kv_view, tile_scratch_idx = gather_op(
                     global_selected[t : t + tile].contiguous(),
                     self.dcp_latent_cache,
                     metadata.page_table,
                     request_ids=tile_req,
                     dependencies=extra_deps if prev_dep is None else (prev_dep,),
+                    **gather_kw,
                 )
             tile_out = self.attention(
                 query_block[t : t + tile],
