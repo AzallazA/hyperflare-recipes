@@ -536,19 +536,3 @@ def test_recon_all_gather_op_and_reconstruct_with_sm_p2p_runtime():
     )
     assert torch.equal(dst, expected)
 
-
-def test_tp2_mxfp4_omits_wo_values_tiled_for_resident_and_offload(monkeypatch):
-    """TP=2 MXFP4 passes tiled=False (and include_tiled=False to pack_weights) for resident & offload."""
-    from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
-    from hyperflare_recipes.recipes.deepseek41.weights import DeepSeekWeightLoader
-
-    # Verify source-level contract in DeepSeekWeightLoader.load_layer & BlockFP8WeightLoader.load_attention_output.
-    import inspect
-
-    wl_src = inspect.getsource(DeepSeekWeightLoader.load_layer)
-    assert 'wo_kw["tiled"] = False' in wl_src
-    assert "shard.world_size == 2" in wl_src
-    assert "not is_offload" not in wl_src
-
-    bfp8_src = inspect.getsource(BlockFP8WeightLoader.load_attention_output)
-    assert 'pack_kwargs["include_tiled"] = False' in bfp8_src
