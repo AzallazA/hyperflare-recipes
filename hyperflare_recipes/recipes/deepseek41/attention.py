@@ -3040,6 +3040,12 @@ class PreparedAttention:
             and getattr(self.dcp_context, "recon_runtime", None) is not None
             and (self.ratio == 2 or max_superpages <= dcp_recon_r1_max_superpages(self.dcp_degree))
         )
+        # Cache plain Python bool during __init__ so compile-pool tracing never reads
+        # attributes off ProcessLocalProxy(recon_runtime).
+        _recon_rt = getattr(self.dcp_context, "recon_runtime", None) if self.dcp_prefill_recon else None
+        self.dcp_recon_uses_dma = bool(
+            self.dcp_prefill_recon and getattr(_recon_rt, "USES_DMA_COPY", True)
+        )
         if self.dcp_prefill_recon:
             self.dcp_tiled_mla = False
             self.dcp_mla_tile_rows = mla_tokens

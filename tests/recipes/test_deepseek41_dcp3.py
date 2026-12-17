@@ -2067,36 +2067,39 @@ def test_target_a3_disjoint_sm_p2p_recon_unlocks_prefill_dma_overlap():
     from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer
     from hyperflare_recipes.recipes.deepseek41.staged import _attention_sig
 
+    from hyperflare_recipes.recipes.deepseek41.attention import PreparedAttention
     assert PCIeDCPKVReconstruct.USES_DMA_COPY is False
     src = inspect.getsource(PreparedLayer)
+    attn_src = inspect.getsource(PreparedAttention)
     assert "dcp_recon_uses_prefill_dma = bool(" in src
-    assert 'getattr(_recon_rt, "USES_DMA_COPY", True)' in src
+    assert 'getattr(self.attention, "dcp_recon_uses_dma", True)' in src
+    assert "self.dcp_recon_uses_dma = bool(" in attn_src
     assert 'recon_src_kw_b["recon_deps"] = (att_a, kv_b_dep)' in src
     assert 'recon_src_kw_b2["recon_deps"] = (att_a, kv_b_done)' in src
     assert 'elif not getattr(self, "kv_uses_separate_dma", False):\n                        p_kv_b = _start_kv(1, kv_b_sh, (kv_a_done, att_a))' in src
 
     # Verify _attention_sig separates dynamic SM-P2P recon vs DMA recon (Audit LOW #6)
-    # and no longer references reverted B1 _dcp_blk_task / _dcp_blk_join_task.
+    # without touching ProcessLocalProxy(recon_runtime).
     sig_dyn = _attention_sig(
         SimpleNamespace(
             dcp_prefill_recon=True,
+            dcp_recon_uses_dma=False,
             dcp_latent_recon=SimpleNamespace(is_dynamic_p2p=True),
-            dcp_context=SimpleNamespace(recon_runtime=SimpleNamespace(USES_DMA_COPY=False)),
         )
     )
     sig_dma = _attention_sig(
         SimpleNamespace(
             dcp_prefill_recon=True,
+            dcp_recon_uses_dma=True,
             dcp_latent_recon=SimpleNamespace(is_dynamic_p2p=False),
-            dcp_context=SimpleNamespace(recon_runtime=SimpleNamespace(USES_DMA_COPY=True)),
         )
     )
     assert sig_dyn != sig_dma
     sig_sm_ag = _attention_sig(
         SimpleNamespace(
             dcp_prefill_recon=True,
+            dcp_recon_uses_dma=False,
             dcp_latent_recon=SimpleNamespace(is_dynamic_p2p=False),
-            dcp_context=SimpleNamespace(recon_runtime=SimpleNamespace(USES_DMA_COPY=False)),
         )
     )
     assert sig_sm_ag != sig_dyn

@@ -8359,9 +8359,9 @@ class PreparedLayer:
             # shares prefill_collective DMA (USES_DMA_COPY=True). PCIeDCPKVReconstruct and
             # PCIeSmP2PAllGather own disjoint Memory::Peer slabs + signal flags (USES_DMA_COPY=False),
             # so wo_b/wo/cr_mlp_1b/kv_b/ffn_a DMA overlap freely with dynamic SM-P2P recon.
-            _recon_rt = getattr(getattr(self.attention, "dcp_context", None), "recon_runtime", None)
+            # Read plain bool cached on PreparedAttention.__init__ (never touch ProcessLocalProxy).
             dcp_recon_uses_prefill_dma = bool(
-                is_dcp_recon_src and getattr(_recon_rt, "USES_DMA_COPY", True)
+                is_dcp_recon_src and getattr(self.attention, "dcp_recon_uses_dma", True)
             )
             phased_cur_qb = attn_weights if isinstance(attn_weights, PhasedDS41Qb) else None
             if phased_cur_qb is None and defer_cur_qb:
