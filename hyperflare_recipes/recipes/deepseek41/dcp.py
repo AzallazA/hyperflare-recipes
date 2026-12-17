@@ -62,7 +62,9 @@ DCP_PREFILL_TILE_ROWS = 64
 DCP_RSA_TILE_ROWS = 16  # 16 * 3 = 48 <= 64 rows (fallback only when dcp_prefill_recon is unavailable)
 DCP_GATHER_MAX_ROWS = 64  # 64 * 512 * 288 * 2 = 18 MiB ping-pong Memory::Peer (+90 MiB reclaimed vs 384)
 DCP_IQ_GATHER_MAX_SHARD_ROWS = 1024  # 1024 * 1152 * 2 B = 2.25 MiB/shard (~4.5 MiB AG-only DMA slab)
-INDEX_RECORD_BYTES = 68
+INDEX_DATA_BYTES = 64
+INDEX_SCALE_BYTES = 4
+INDEX_RECORD_BYTES = INDEX_DATA_BYTES + INDEX_SCALE_BYTES  # 68 (planar SoA per page: [P*64 data | P*4 scales])
 DCP_RECON_MIN_TOKENS = 512
 DCP_RECON_R1_MAX_SUPERPAGES = 683  # <= 262K ctx (72 MiB latent at r=1); r=2 covers full 1M ctx (144 MiB)
 DCP_RECON_MAX_CHUNK_BYTES = 8 << 20  # <= 8 MiB/rank staging per zero-SM all_gather_to_dst chunk
@@ -819,6 +821,47 @@ try:
             tl.store(dst_ptr + dst_base + o, vals, mask=mask)
 
     @triton.jit
+    def _dcp_uninterleave_index_pages_kernel(
+        recv_ptr,
+        dst_ptr,
+        start_sp_ptr,
+        end_sp_ptr,
+        BASE_OFFSET: tl.constexpr,
+        CHUNK_SP: tl.constexpr,
+        WORLD_SIZE: tl.constexpr,
+        PAGE_I32: tl.constexpr,
+        PAGE_DATA_I32: tl.constexpr,
+        DATA_GROUP_I32: tl.constexpr,
+        SCALE_GROUP_I32: tl.constexpr,
+        MAX_SUPERPAGES: tl.constexpr,
+    ):
+        """Un-interleave planar SoA MXFP4 index pages ``[P*64 data | P*4 UE8M0 scales]`` across ranks."""
+        idx = tl.program_id(0)
+        r = idx % WORLD_SIZE
+        tmp = idx // WORLD_SIZE
+        cycle = tmp % 8
+        pid = tmp // 8
+        start_sp = tl.load(start_sp_ptr).to(tl.int64) + BASE_OFFSET
+        end_sp = tl.load(end_sp_ptr).to(tl.int64)
+        sp = start_sp + pid
+        if sp >= end_sp or sp >= MAX_SUPERPAGES:
+            return
+        r64 = r.to(tl.int64)
+        cycle64 = cycle.to(tl.int64)
+        pid64 = pid.to(tl.int64)
+        global_group = cycle64 * WORLD_SIZE + r64
+        out_page = sp * WORLD_SIZE + (global_group // 8)
+        out_grp = global_group % 8
+        src_page_base = (r64 * CHUNK_SP + pid64) * PAGE_I32
+        dst_page_base = out_page * PAGE_I32
+        data_offs = tl.arange(0, DATA_GROUP_I32)
+        data_vals = tl.load(recv_ptr + src_page_base + cycle64 * DATA_GROUP_I32 + data_offs)
+        tl.store(dst_ptr + dst_page_base + out_grp * DATA_GROUP_I32 + data_offs, data_vals)
+        scale_offs = tl.arange(0, SCALE_GROUP_I32)
+        scale_vals = tl.load(recv_ptr + src_page_base + PAGE_DATA_I32 + cycle64 * SCALE_GROUP_I32 + scale_offs)
+        tl.store(dst_ptr + dst_page_base + PAGE_DATA_I32 + out_grp * SCALE_GROUP_I32 + scale_offs, scale_vals)
+
+    @triton.jit
     def _dcp_filter_expand_compact_kernel(
         gbi_ptr,
         rank_ptr,
@@ -879,6 +922,7 @@ try:
 except ImportError:
     _dcp_pack_pages_kernel = None
     _dcp_uninterleave_pages_kernel = None
+    _dcp_uninterleave_index_pages_kernel = None
     _dcp_filter_expand_compact_kernel = None
 
 
@@ -989,6 +1033,49 @@ def _dcp_uninterleave_pages_cpu(
     src_view = recv_u8[:, :active_n].view(world_size, active_n, 8, group_bytes).permute(1, 2, 0, 3).contiguous()
     dst_view = dst_u8.view(max_superpages, 8, world_size, group_bytes)
     dst_view[s0 : s0 + active_n].copy_(src_view)
+
+
+def _dcp_uninterleave_index_pages_cpu(
+    recv_u8: torch.Tensor,
+    dst_u8: torch.Tensor,
+    start_sp: torch.Tensor,
+    end_sp: torch.Tensor,
+    *,
+    base_offset: int,
+    world_size: int,
+    local_page_records: int,
+    group_records: int,
+    max_superpages: int,
+) -> None:
+    """CPU reference for planar SoA MXFP4 index-page un-interleaving."""
+    s0 = int(start_sp.item()) + int(base_offset)
+    e0 = min(int(end_sp.item()), int(max_superpages))
+    n_sp = int(recv_u8.shape[1])
+    active_n = max(0, min(n_sp, e0 - s0))
+    if active_n == 0:
+        return
+    data_page_bytes = local_page_records * INDEX_DATA_BYTES
+    scale_page_bytes = local_page_records * INDEX_SCALE_BYTES
+    data_group_bytes = group_records * INDEX_DATA_BYTES
+    scale_group_bytes = group_records * INDEX_SCALE_BYTES
+    active_recv = recv_u8[:, :active_n]
+    data_src = (
+        active_recv[:, :, :data_page_bytes]
+        .reshape(world_size, active_n, 8, data_group_bytes)
+        .permute(1, 2, 0, 3)
+        .reshape(active_n * world_size, data_page_bytes)
+    )
+    scale_src = (
+        active_recv[:, :, data_page_bytes : data_page_bytes + scale_page_bytes]
+        .reshape(world_size, active_n, 8, scale_group_bytes)
+        .permute(1, 2, 0, 3)
+        .reshape(active_n * world_size, scale_page_bytes)
+    )
+    dst_pages = dst_u8.view(max_superpages * world_size, local_page_records * INDEX_RECORD_BYTES)
+    p0 = s0 * world_size
+    p1 = (s0 + active_n) * world_size
+    dst_pages[p0:p1, :data_page_bytes].copy_(data_src)
+    dst_pages[p0:p1, data_page_bytes : data_page_bytes + scale_page_bytes].copy_(scale_src)
 
 
 class PreparedDCPKVReconstruct:
@@ -1120,7 +1207,36 @@ class PreparedDCPKVReconstruct:
         send_bf16 = send_u8.view(torch.bfloat16)
         recv_bf16 = recv_u8.view(torch.bfloat16)
         _dcp_recon_all_gather_op(send_bf16, recv_bf16, [*dependencies, send_bf16], ag_op.handle)
-        if dev.type == "cuda" and _dcp_uninterleave_pages_kernel is not None:
+        if self.record_bytes == INDEX_RECORD_BYTES:
+            if dev.type == "cuda" and _dcp_uninterleave_index_pages_kernel is not None:
+                torch.library.wrap_triton(_dcp_uninterleave_index_pages_kernel)[(n_sp * 8 * self.world_size,)](
+                    recv_u8.view(torch.int32),
+                    dst.view(torch.int32),
+                    start_sp,
+                    end_sp,
+                    BASE_OFFSET=int(base_offset),
+                    CHUNK_SP=n_sp,
+                    WORLD_SIZE=self.world_size,
+                    PAGE_I32=self.local_page_bytes // 4,
+                    PAGE_DATA_I32=(self.local_page_records * INDEX_DATA_BYTES) // 4,
+                    DATA_GROUP_I32=(self.group_records * INDEX_DATA_BYTES) // 4,
+                    SCALE_GROUP_I32=(self.group_records * INDEX_SCALE_BYTES) // 4,
+                    MAX_SUPERPAGES=self.max_superpages,
+                    num_warps=4,
+                )
+            else:
+                _dcp_uninterleave_index_pages_cpu(
+                    recv_u8,
+                    dst,
+                    start_sp,
+                    end_sp,
+                    base_offset=base_offset,
+                    world_size=self.world_size,
+                    local_page_records=self.local_page_records,
+                    group_records=self.group_records,
+                    max_superpages=self.max_superpages,
+                )
+        elif dev.type == "cuda" and _dcp_uninterleave_pages_kernel is not None:
             group_i32 = self.group_bytes // 4
             block_i32 = 256 if group_i32 <= 256 else 512
             torch.library.wrap_triton(_dcp_uninterleave_pages_kernel)[(n_sp * 8 * self.world_size,)](
@@ -1239,10 +1355,40 @@ def dcp_reconstruct_reference(
     world_size = len(rank_caches)
     local_recs = local_page_records_for_ratio(ratio)
     group_recs = group_records_for_ratio(ratio)
-    total_recs = max_superpages * world_size * local_recs
-    out = torch.zeros((total_recs, record_bytes), dtype=torch.uint8)
     limit = max_superpages if active_superpages is None else min(max_superpages, int(active_superpages))
     pt = page_table[0]
+    if record_bytes == INDEX_RECORD_BYTES:
+        data_page_bytes = local_recs * INDEX_DATA_BYTES
+        data_grp_bytes = group_recs * INDEX_DATA_BYTES
+        scale_grp_bytes = group_recs * INDEX_SCALE_BYTES
+        out_pages = torch.zeros(
+            (dcp_recon_index_pages(max_superpages, world_size), local_recs * INDEX_RECORD_BYTES),
+            dtype=torch.uint8,
+        )
+        for sp in range(limit):
+            phys = int(pt[sp].item())
+            if phys < 0:
+                continue
+            for r in range(world_size):
+                page_u8 = rank_caches[r][phys]
+                for cycle in range(8):
+                    global_group = cycle * world_size + r
+                    out_page = sp * world_size + (global_group // 8)
+                    out_grp = global_group % 8
+                    out_pages[
+                        out_page, out_grp * data_grp_bytes : (out_grp + 1) * data_grp_bytes
+                    ].copy_(page_u8[cycle * data_grp_bytes : (cycle + 1) * data_grp_bytes])
+                    out_pages[
+                        out_page,
+                        data_page_bytes + out_grp * scale_grp_bytes : data_page_bytes + (out_grp + 1) * scale_grp_bytes,
+                    ].copy_(
+                        page_u8[
+                            data_page_bytes + cycle * scale_grp_bytes : data_page_bytes + (cycle + 1) * scale_grp_bytes
+                        ]
+                    )
+        return out_pages
+    total_recs = max_superpages * world_size * local_recs
+    out = torch.zeros((total_recs, record_bytes), dtype=torch.uint8)
     for sp in range(limit):
         phys = int(pt[sp].item())
         if phys < 0:

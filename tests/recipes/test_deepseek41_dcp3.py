@@ -1128,6 +1128,21 @@ def test_dcp_kv_reconstruct_full_and_half_b_bit_exact_parity(ratio, record_bytes
         for _ in range(world)
     ]
 
+    def _write_record(cache_u8: torch.Tensor, phys: int, off: int, rec_u8: torch.Tensor) -> None:
+        if record_bytes == 68:
+            cache_u8[phys, off * 64 : (off + 1) * 64].copy_(rec_u8[:64])
+            cache_u8[phys, local_recs * 64 + off * 4 : local_recs * 64 + (off + 1) * 4].copy_(rec_u8[64:68])
+        else:
+            cache_u8[phys, off * record_bytes : (off + 1) * record_bytes].copy_(rec_u8)
+
+    def _flatten_dst(dst_u8: torch.Tensor) -> torch.Tensor:
+        if record_bytes == 68:
+            n_pages = dst_u8.shape[0]
+            data = dst_u8[:, : local_recs * 64].reshape(n_pages * local_recs, 64)
+            scales = dst_u8[:, local_recs * 64 :].reshape(n_pages * local_recs, 4)
+            return torch.cat([data, scales], dim=-1)
+        return dst_u8.view(-1, record_bytes)
+
     def _write_range(tok_start: int, tok_end: int) -> None:
         pos = torch.arange(tok_start, tok_end, dtype=torch.int32)
         sp = pos // page_tokens
@@ -1140,7 +1155,7 @@ def test_dcp_kv_reconstruct_full_and_half_b_bit_exact_parity(ratio, record_bytes
                     grec = int(pos[idx_t].item()) // ratio
                     phys = s // local_recs
                     off = s % local_recs
-                    rank_caches[r][phys, off * record_bytes : (off + 1) * record_bytes].copy_(global_records[grec])
+                    _write_record(rank_caches[r], phys, off, global_records[grec])
 
     # Simulate Half A covering first ~60% of tokens (ending at an odd token right at a superpage boundary!).
     half_a_end = min(total_tokens - 16, 4 * page_tokens - 1)  # ends at pos 383*4 + 2 = odd boundary!
@@ -1254,7 +1269,7 @@ def test_dcp_kv_reconstruct_full_and_half_b_bit_exact_parity(ratio, record_bytes
     active_recs_a = half_a_end // ratio
     for r in range(world):
         assert torch.equal(dsts[r], ref_a)
-        assert torch.equal(dsts[r].view(-1, record_bytes)[:active_recs_a], global_records[:active_recs_a])
+        assert torch.equal(_flatten_dst(dsts[r])[:active_recs_a], global_records[:active_recs_a])
 
     # Now simulate Half B writing new tokens crossing superpage boundary into the SAME dsts!
     half_b_end = min(total_tokens, half_a_end + 2 * page_tokens)
@@ -1309,7 +1324,7 @@ def test_dcp_kv_reconstruct_full_and_half_b_bit_exact_parity(ratio, record_bytes
     active_recs_b = half_b_end // ratio
     for r in range(world):
         assert torch.equal(dsts[r], ref_b)
-        assert torch.equal(dsts[r].view(-1, record_bytes)[:active_recs_b], global_records[:active_recs_b])
+        assert torch.equal(_flatten_dst(dsts[r])[:active_recs_b], global_records[:active_recs_b])
 
 
 def test_staged_row_shard_sel_rows_reverts_to_shard_tokens_under_dcp_recon():
@@ -1399,6 +1414,21 @@ def test_dcp_kv_reconstruct_half_b_multi_chunk_bit_exact(ratio, record_bytes, ha
     global_records = torch.randint(0, 256, (total_tokens // ratio, record_bytes), dtype=torch.uint8)
     rank_caches = [torch.zeros((max_superpages + 3, local_page_bytes), dtype=torch.uint8) for _ in range(world)]
 
+    def _write_record(cache_u8: torch.Tensor, phys: int, off: int, rec_u8: torch.Tensor) -> None:
+        if record_bytes == 68:
+            cache_u8[phys, off * 64 : (off + 1) * 64].copy_(rec_u8[:64])
+            cache_u8[phys, local_recs * 64 + off * 4 : local_recs * 64 + (off + 1) * 4].copy_(rec_u8[64:68])
+        else:
+            cache_u8[phys, off * record_bytes : (off + 1) * record_bytes].copy_(rec_u8)
+
+    def _flatten_dst(dst_u8: torch.Tensor) -> torch.Tensor:
+        if record_bytes == 68:
+            n_pages = dst_u8.shape[0]
+            data = dst_u8[:, : local_recs * 64].reshape(n_pages * local_recs, 64)
+            scales = dst_u8[:, local_recs * 64 :].reshape(n_pages * local_recs, 4)
+            return torch.cat([data, scales], dim=-1)
+        return dst_u8.view(-1, record_bytes)
+
     def _write_range(tok_start: int, tok_end: int) -> None:
         pos = torch.arange(tok_start, tok_end, dtype=torch.int32)
         pages = page_table[0, pos // page_tokens]
@@ -1409,7 +1439,7 @@ def test_dcp_kv_reconstruct_half_b_multi_chunk_bit_exact(ratio, record_bytes, ha
                 if s >= 0:
                     grec = int(pos[i].item()) // ratio
                     phys, off = s // local_recs, s % local_recs
-                    rank_caches[r][phys, off * record_bytes : (off + 1) * record_bytes].copy_(global_records[grec])
+                    _write_record(rank_caches[r], phys, off, global_records[grec])
 
     half_a_end = 3 * page_tokens - 1
     _write_range(0, half_a_end)
@@ -1491,7 +1521,7 @@ def test_dcp_kv_reconstruct_half_b_multi_chunk_bit_exact(ratio, record_bytes, ha
     active_recs_b = half_b_end // ratio
     for r in range(world):
         assert torch.equal(dsts[r], ref_b)
-        assert torch.equal(dsts[r].view(-1, record_bytes)[:active_recs_b], global_records[:active_recs_b])
+        assert torch.equal(_flatten_dst(dsts[r])[:active_recs_b], global_records[:active_recs_b])
 
 
 def test_staged_dcp_recon_kv_and_idx_plumbing():
@@ -1857,6 +1887,222 @@ def test_tp2_dcp2_all_modes_policy_and_geometry():
         assert len(seen) == total_toks // ratio
         g_len = torch.tensor([total_toks // ratio], dtype=torch.int32)
         assert sum(int(dcp_local_record_counts(g_len, r, 2, g_rec).item()) for r in range(2)) == total_toks // ratio
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA for Triton planar index recon + MXFP4 indexer")
+@pytest.mark.parametrize("world", [2, 3, 4])
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_dcp_index_reconstruct_cuda_mxfp4_indexer_parity(world, ratio):
+    """End-to-end CUDA regression: planar SoA index recon matches non-DCP PreparedMXFP4Indexer bit-for-bit."""
+    from hyperflare_recipes.components.mxfp4_indexer import PreparedMXFP4Indexer, _write as _write_mxfp4_keys
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.recipes.deepseek41.dcp import (
+        INDEX_RECORD_BYTES,
+        LOCAL_PAGE_TOKENS,
+        PreparedDCPKVReconstruct,
+        _dcp_pack_pages_kernel,
+        dcp_local_slots,
+        dcp_reconstruct_reference,
+        local_page_records_for_ratio,
+    )
+
+    dev = torch.device("cuda")
+    session = RecordedPreparationSession(
+        device=dev,
+        checkpoint="test_dcp_idx_recon",
+        workload_schema="test_dcp_idx_recon",
+        numerical_policy="default",
+        autotune_effort="off",
+    )
+    workspace = ScratchArena(dev)
+    session.register_scratch(workspace)
+    page_tokens = LOCAL_PAGE_TOKENS * world
+    local_recs = local_page_records_for_ratio(ratio)
+    local_page_bytes = local_recs * INDEX_RECORD_BYTES
+    max_superpages = 8
+    num_phys_pages = max_superpages + 4
+    total_tokens = max_superpages * page_tokens
+    active_tokens_a = 4 * page_tokens - 17  # crosses multiple superpages, ends mid-group
+    active_tokens_b = 7 * page_tokens + 29  # > 1024 records for both r=1 and r=2 so top-512 genuinely selects!
+    assert active_tokens_b <= total_tokens
+
+    torch.manual_seed(4200 + world * 10 + ratio)
+    # Permuted physical page table for DCP superpages and non-DCP reference pages
+    dcp_pt = torch.randperm(num_phys_pages, dtype=torch.int32, device=dev)[:max_superpages].view(1, max_superpages)
+    ref_num_pages = max_superpages * world
+    ref_pt = torch.randperm(ref_num_pages + 5, dtype=torch.int32, device=dev)[:ref_num_pages].view(1, ref_num_pages)
+
+    # Real BF16 index keys with wide dynamic range (exercises varying UE8M0 scales + E2M1 nibbles!)
+    total_recs = total_tokens // ratio
+    all_keys = (torch.randn(total_recs, 128, dtype=torch.float32, device=dev) * (2.0 ** torch.randint(-4, 5, (total_recs, 1), device=dev))).to(torch.bfloat16)
+
+    ref_cache = torch.zeros((ref_num_pages + 5, local_page_bytes), dtype=torch.uint8, device=dev)
+    rank_caches = [torch.zeros((num_phys_pages, local_page_bytes), dtype=torch.uint8, device=dev) for _ in range(world)]
+
+    q_rows = 16
+    iq = torch.randn(q_rows, 32, 128, dtype=torch.bfloat16, device=dev)
+    iw = torch.randn(q_rows, 32, dtype=torch.bfloat16, device=dev)
+    q_lens = torch.linspace(active_tokens_a // ratio, active_tokens_b // ratio, q_rows, device=dev).to(torch.int32)
+    active_w = q_lens.amax().view(1)
+    id_pt = torch.arange(ref_num_pages, dtype=torch.int32, device=dev).view(1, ref_num_pages)
+
+    sel_ref_out = torch.empty((q_rows, 512), dtype=torch.int32, device=dev)
+    sel_ref_sc = torch.empty((q_rows, 512), dtype=torch.float32, device=dev)
+    sel_dcp_out = torch.empty((q_rows, 512), dtype=torch.int32, device=dev)
+    sel_dcp_sc = torch.empty((q_rows, 512), dtype=torch.float32, device=dev)
+
+    idx_ref = PreparedMXFP4Indexer(
+        iq, iw, ref_cache, ref_pt.expand(q_rows, -1), q_lens, active_w, sel_ref_out,
+        page_size=local_recs, session=session, name=f"ref_w{world}_r{ratio}", workspace=workspace, mode="prefill",
+        output_scores=sel_ref_sc,
+    )
+    recon_dst = torch.zeros((ref_num_pages, local_page_bytes), dtype=torch.uint8, device=dev)
+    idx_dcp = PreparedMXFP4Indexer(
+        iq, iw, recon_dst, id_pt.expand(q_rows, -1), q_lens, active_w, sel_dcp_out,
+        page_size=local_recs, session=session, name=f"dcp_w{world}_r{ratio}", workspace=workspace, mode="prefill",
+        output_scores=sel_dcp_sc,
+    )
+    session.tune()
+
+    def _write_keys_range(tok_start: int, tok_end: int) -> None:
+        pos = torch.arange(tok_start, tok_end, dtype=torch.int32, device=dev)
+        # Only write one token per compressed record (pos % ratio == ratio - 1) matching production
+        write_mask = (pos % ratio) == (ratio - 1)
+        pos_w = pos[write_mask]
+        grecs = (pos_w // ratio).to(torch.long)
+        keys_w = all_keys[grecs]
+        # Non-DCP reference slots using permuted ref_pt
+        ref_pages = ref_pt[0, grecs // local_recs]
+        ref_slots = (ref_pages.to(torch.int64) * local_recs + (grecs % local_recs)).to(torch.int64)
+        _write_mxfp4_keys(keys_w, ref_cache, ref_slots, idx_ref.plan.handle)
+        # Rank-local DCP slots
+        dcp_pages = dcp_pt[0, pos_w // page_tokens]
+        for r in range(world):
+            slots_r = dcp_local_slots(pos_w, dcp_pages, r, world, ratio).to(torch.int64)
+            _write_mxfp4_keys(keys_w, rank_caches[r], slots_r, idx_ref.plan.handle)
+
+    class _CudaMockRt:
+        def __init__(self, cap):
+            self.shard_capacity = cap
+            self.world_size = world
+            self.all_gather_to_dst = None
+
+    # Force multi-chunk exchange (chunk_sp = 3)
+    rt = _CudaMockRt(3 * local_page_bytes)
+    recon = PreparedDCPKVReconstruct(
+        max_superpages=max_superpages,
+        ratio=ratio,
+        record_bytes=INDEX_RECORD_BYTES,
+        world_size=world,
+        runtime=rt,
+        session=None,
+        coordinator=None,
+        name=f"cuda_idx_recon_w{world}_r{ratio}",
+        device=dev,
+        half_tokens=3 * page_tokens,
+    )
+
+    def _pack_all_ranks(chunks, start_sp_t, end_sp_t):
+        q = []
+        for base_off, n_sp in chunks:
+            sends = []
+            for r in range(world):
+                s = torch.zeros((n_sp, local_page_bytes), dtype=torch.uint8, device=dev)
+                torch.library.wrap_triton(_dcp_pack_pages_kernel)[(n_sp,)](
+                    rank_caches[r].view(torch.int32),
+                    dcp_pt[0],
+                    s.view(torch.int32),
+                    start_sp_t,
+                    end_sp_t,
+                    BASE_OFFSET=int(base_off),
+                    PAGE_I32=local_page_bytes // 4,
+                    MAX_SUPERPAGES=max_superpages,
+                    BLOCK_I32=1024,
+                    num_warps=8,
+                )
+                sends.append(s.view(torch.bfloat16))
+            q.append(sends)
+        return q
+
+    def _bind_ag(queue):
+        ci = [0]
+        def _ag(inp, *, out, plan=None):
+            del inp, plan
+            sends = queue[ci[0]]
+            ci[0] += 1
+            for rr in range(world):
+                out[rr].copy_(sends[rr])
+            return out
+        rt.all_gather_to_dst = _ag
+
+    # Phase 1: Half A full reconstruct
+    _write_keys_range(0, active_tokens_a)
+    pos_a = torch.arange(0, active_tokens_a, dtype=torch.int32, device=dev)
+    end_sp_a = torch.tensor([(active_tokens_a - 1) // page_tokens + 1], dtype=torch.int32, device=dev)
+    start_sp_0 = torch.zeros((1,), dtype=torch.int32, device=dev)
+    _bind_ag(_pack_all_ranks(recon.full_chunks, start_sp_0, end_sp_a))
+    recon.reconstruct_full(rank_caches[0], dcp_pt, pos_a, recon_dst)
+
+    ref_cpu_a = dcp_reconstruct_reference(
+        [c.cpu() for c in rank_caches], dcp_pt.cpu(), ratio=ratio,
+        record_bytes=INDEX_RECORD_BYTES, max_superpages=max_superpages,
+        active_superpages=int(end_sp_a.item()),
+    )
+    assert torch.equal(recon_dst.cpu(), ref_cpu_a)
+
+    # Phase 2: Half B incremental reconstruct
+    _write_keys_range(active_tokens_a, active_tokens_b)
+    pos_b = torch.arange(active_tokens_a, active_tokens_b, dtype=torch.int32, device=dev)
+    raw_start = max(0, (active_tokens_a - 1) // page_tokens)
+    start_sp_b = torch.tensor([min(raw_start, max_superpages - recon.half_b_sp)], dtype=torch.int32, device=dev)
+    end_sp_b = torch.tensor([(active_tokens_b - 1) // page_tokens + 1], dtype=torch.int32, device=dev)
+    _bind_ag(_pack_all_ranks(recon.half_b_chunks, start_sp_b, end_sp_b))
+    recon.reconstruct_half_b(rank_caches[0], dcp_pt, pos_b, recon_dst)
+
+    ref_cpu_b = dcp_reconstruct_reference(
+        [c.cpu() for c in rank_caches], dcp_pt.cpu(), ratio=ratio,
+        record_bytes=INDEX_RECORD_BYTES, max_superpages=max_superpages,
+        active_superpages=int(end_sp_b.item()),
+    )
+    assert torch.equal(recon_dst.cpu(), ref_cpu_b)
+
+    # Verify linear recon_dst matches non-DCP ref_cache page-by-page across all active full pages
+    # AND across the active prefix of the partial tail page (both data and UE8M0 scale planes)!
+    active_recs_b = active_tokens_b // ratio
+    active_full_pages = active_recs_b // local_recs
+    tail_recs = active_recs_b % local_recs
+    for p in range(active_full_pages):
+        phys_ref = int(ref_pt[0, p].item())
+        assert torch.equal(recon_dst[p], ref_cache[phys_ref]), f"Mismatch on linear page {p}"
+    if tail_recs > 0:
+        phys_tail = int(ref_pt[0, active_full_pages].item())
+        assert torch.equal(recon_dst[active_full_pages, : tail_recs * 64], ref_cache[phys_tail, : tail_recs * 64])
+        assert torch.equal(
+            recon_dst[active_full_pages, local_recs * 64 : local_recs * 64 + tail_recs * 4],
+            ref_cache[phys_tail, local_recs * 64 : local_recs * 64 + tail_recs * 4],
+        )
+
+    # Verify real PreparedMXFP4Indexer produces bit-exact identical top-512 scores & index sets!
+    idx_ref(iq, iw, ref_pt.expand(q_rows, -1), q_lens, active_w, output=sel_ref_out, output_scores=sel_ref_sc, cache=ref_cache)
+    idx_dcp(iq, iw, id_pt.expand(q_rows, -1), q_lens, active_w, output=sel_dcp_out, output_scores=sel_dcp_sc, cache=recon_dst)
+    torch.cuda.synchronize()
+    # Sorted top-512 scores must be 100% bit-exact identical across all rows.
+    assert torch.equal(sel_dcp_sc.sort(dim=-1).values, sel_ref_sc.sort(dim=-1).values), (
+        f"Indexer top-512 scores mismatch (world={world}, ratio={ratio})"
+    )
+    # Every common index must have bit-exact identical score, and any difference can only be a boundary tie.
+    for row in range(q_rows):
+        m_ref = dict(zip(sel_ref_out[row].tolist(), sel_ref_sc[row].tolist()))
+        m_dcp = dict(zip(sel_dcp_out[row].tolist(), sel_dcp_sc[row].tolist()))
+        cutoff = min(m_ref.values())
+        for k in set(m_ref) & set(m_dcp):
+            assert m_ref[k] == m_dcp[k], f"Score mismatch at row={row} key={k}: {m_ref[k]} vs {m_dcp[k]}"
+        for k in set(m_ref) - set(m_dcp):
+            assert m_ref[k] == cutoff, f"Non-tie index missing from DCP at row={row} key={k}: {m_ref[k]} != {cutoff}"
+        for k in set(m_dcp) - set(m_ref):
+            assert m_dcp[k] == cutoff, f"Non-tie extra index in DCP at row={row} key={k}: {m_dcp[k]} != {cutoff}"
+
 
 
 
