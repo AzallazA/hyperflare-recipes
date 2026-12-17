@@ -83,6 +83,8 @@ _KV_GATHER_OWNERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _KV_GATHER_HANDLES = itertools.count()
 _RECON_AG_OWNERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _RECON_AG_HANDLES = itertools.count()
+_DYNAMIC_RECON_OWNERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+_DYNAMIC_RECON_HANDLES = itertools.count()
 
 
 def dcp_global_record_counts(positions: torch.Tensor, ratio: int) -> torch.Tensor:
@@ -752,6 +754,37 @@ def _dcp_recon_all_gather_fake(inp, out, dependencies, handle):
     pass
 
 
+@torch.library.custom_op("flare::dcp_kv_reconstruct_dynamic", mutates_args=("dst",))
+def _dcp_kv_reconstruct_dynamic_op(
+    cache: torch.Tensor,
+    page_table: torch.Tensor,
+    dst: torch.Tensor,
+    start_sp: torch.Tensor,
+    end_sp: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    handle: int,
+) -> None:
+    del dependencies
+    op = _DYNAMIC_RECON_OWNERS[handle]
+    op.runtime.reconstruct(
+        cache,
+        page_table,
+        dst,
+        start_sp,
+        end_sp,
+        max_superpages=op.max_superpages,
+        local_page_bytes=op.local_page_bytes,
+        group_bytes=op.group_bytes,
+    )
+
+
+@_dcp_kv_reconstruct_dynamic_op.register_fake
+def _dcp_kv_reconstruct_dynamic_fake(
+    cache, page_table, dst, start_sp, end_sp, dependencies, handle
+):
+    pass
+
+
 try:
     import triton
     import triton.language as tl
@@ -880,6 +913,31 @@ except ImportError:
     _dcp_pack_pages_kernel = None
     _dcp_uninterleave_pages_kernel = None
     _dcp_filter_expand_compact_kernel = None
+
+
+class _DynamicReconOp:
+    """Single dynamic-``(start_sp, end_sp)`` SM-P2P DCP reconstruct op (``PCIeDCPKVReconstruct``)."""
+
+    def __init__(
+        self,
+        *,
+        max_superpages: int,
+        local_page_bytes: int,
+        group_bytes: int,
+        runtime,
+        session,
+        device,
+    ) -> None:
+        self.max_superpages = int(max_superpages)
+        self.local_page_bytes = int(local_page_bytes)
+        self.group_bytes = int(group_bytes)
+        self.runtime = runtime
+        if session is not None and torch.device(device).type == "cuda":
+            prepare_kernel = getattr(runtime, "prepare_kernel", None)
+            if callable(prepare_kernel):
+                register_finalizer(session, prepare_kernel)
+        self.handle = next(_DYNAMIC_RECON_HANDLES)
+        _DYNAMIC_RECON_OWNERS[self.handle] = self
 
 
 class _ReconAllGatherOp:
@@ -1069,20 +1127,32 @@ class PreparedDCPKVReconstruct:
             hb_chunks.append((hb_base, n_sp))
             hb_base += n_sp
         self.half_b_chunks = tuple(hb_chunks)
-        unique_sizes = sorted({n for _, n in self.full_chunks} | {n for _, n in self.half_b_chunks})
+        self.is_dynamic_p2p = bool(getattr(runtime, "DYNAMIC_DCP_KV_RECONSTRUCT", False))
+        self._dynamic_op: _DynamicReconOp | None = None
         self._ag_ops: dict[int, _ReconAllGatherOp] = {}
-        for sz in unique_sizes:
-            self._ag_ops[sz] = _ReconAllGatherOp(
-                chunk_sp=sz,
+        if self.is_dynamic_p2p:
+            self._dynamic_op = _DynamicReconOp(
+                max_superpages=self.max_superpages,
                 local_page_bytes=self.local_page_bytes,
-                world_size=self.world_size,
+                group_bytes=self.group_bytes,
                 runtime=runtime,
                 session=session,
-                coordinator=coordinator,
-                name=f"{name}.ag_{sz}",
                 device=device,
-                examples=examples,
             )
+        else:
+            unique_sizes = sorted({n for _, n in self.full_chunks} | {n for _, n in self.half_b_chunks})
+            for sz in unique_sizes:
+                self._ag_ops[sz] = _ReconAllGatherOp(
+                    chunk_sp=sz,
+                    local_page_bytes=self.local_page_bytes,
+                    world_size=self.world_size,
+                    runtime=runtime,
+                    session=session,
+                    coordinator=coordinator,
+                    name=f"{name}.ag_{sz}",
+                    device=device,
+                    examples=examples,
+                )
 
     def _run_window(
         self,
@@ -1174,6 +1244,17 @@ class PreparedDCPKVReconstruct:
             torch.zeros((), dtype=torch.int64, device=dev),
         ).to(torch.int32).view(1)
         start_sp = torch.zeros((1,), dtype=torch.int32, device=dev)
+        if self.is_dynamic_p2p and self._dynamic_op is not None:
+            _dcp_kv_reconstruct_dynamic_op(
+                cache,
+                page_table,
+                dst,
+                start_sp,
+                end_sp,
+                [*dependencies, cache, page_table, start_sp, end_sp],
+                self._dynamic_op.handle,
+            )
+            return dst
         prev_deps = tuple(dependencies)
         for base_sp, n_sp in self.full_chunks:
             recv_dep = self._run_window(
@@ -1208,14 +1289,28 @@ class PreparedDCPKVReconstruct:
         min_pos_b = torch.where(live_b, positions_b.to(torch.int64), big_pos).amin()
         max_pos_b = positions_b.clamp_min(0).to(torch.int64).amax()
         raw_start = torch.div((min_pos_b - 1).clamp_min(0), self.page_tokens, rounding_mode="trunc")
-        max_start = self.max_superpages - self.half_b_sp
         zero64 = torch.zeros((), dtype=torch.int64, device=dev)
-        start_sp = torch.where(has_live, raw_start.clamp(0, max_start), zero64).to(torch.int32).view(1)
         end_sp = torch.where(
             has_live,
             (torch.div(max_pos_b, self.page_tokens, rounding_mode="trunc") + 1).clamp(0, self.max_superpages),
             zero64,
         ).to(torch.int32).view(1)
+        if self.is_dynamic_p2p and self._dynamic_op is not None:
+            start_sp = torch.where(
+                has_live, raw_start.clamp(0, self.max_superpages), zero64
+            ).to(torch.int32).view(1)
+            _dcp_kv_reconstruct_dynamic_op(
+                cache,
+                page_table,
+                dst,
+                start_sp,
+                end_sp,
+                [*dependencies, cache, page_table, start_sp, end_sp],
+                self._dynamic_op.handle,
+            )
+            return dst
+        max_start = self.max_superpages - self.half_b_sp
+        start_sp = torch.where(has_live, raw_start.clamp(0, max_start), zero64).to(torch.int32).view(1)
         prev_deps = tuple(dependencies)
         for base_off, n_sp in self.half_b_chunks:
             recv_dep = self._run_window(

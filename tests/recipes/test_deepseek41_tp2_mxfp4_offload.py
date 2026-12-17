@@ -304,63 +304,156 @@ def test_mxfp4_tp2_auto_predictor_uses_1214_knapsack(tmp_path, monkeypatch):
     assert len(downloads) == 1
 
 
-def test_dcp2_tiered_offload_bootstrap_uses_sm_p2p_never_dma(monkeypatch):
-    sm_calls: list[dict] = []
-    fake_sm_rt = SimpleNamespace(
-        SM_P2P_ALL_GATHER=True,
+def test_dcp_bootstrap_prefers_dynamic_pcie_dcp_kv_reconstruct_never_dma(monkeypatch):
+    from b12x.comm.pcie.pcie_dcp_kv_reconstruct import PCIeDCPKVReconstruct
+
+    recon_calls: list[dict] = []
+    fake_recon_rt = SimpleNamespace(
+        DYNAMIC_DCP_KV_RECONSTRUCT=True,
         USES_DMA_COPY=False,
         shard_capacity=DCP_RECON_MAX_CHUNK_BYTES,
-        all_gather_to_dst=lambda inp, out=None, plan=None: out,
+        reconstruct=lambda *a, **kw: None,
     )
 
-    def _fake_sm_from_group(**kwargs):
-        sm_calls.append(kwargs)
-        return fake_sm_rt
+    def _fake_recon_from_group(**kwargs):
+        recon_calls.append(kwargs)
+        return fake_recon_rt
 
     def _forbid_dma():
-        raise AssertionError("DMA all-reduce target must NEVER be called when tiered_moe_enabled=True")
+        raise AssertionError("DMA all-reduce target must NEVER be called when PCIeDCPKVReconstruct is available")
 
-    monkeypatch.setattr(PCIeSmP2PAllGather, "from_exchange_group", classmethod(lambda cls, **kw: _fake_sm_from_group(**kw)))
+    monkeypatch.setattr(
+        PCIeDCPKVReconstruct,
+        "from_exchange_group",
+        classmethod(lambda cls, **kw: _fake_recon_from_group(**kw)),
+    )
     monkeypatch.setattr(ds41_bootstrap, "_dma_all_reduce_capable_target", _forbid_dma)
 
     fake_dma_prefill = SimpleNamespace(all_gather_to_dst=lambda *a, **kw: None)
-    fake_group = object()
-    fake_ipc = object()
+    for tiered_moe_enabled, dcp_subgroup, dcp_deg in (
+        (True, False, 2),
+        (False, False, 3),
+        (False, False, 4),
+        (False, True, 2),
+    ):
+        fake_group = object()
+        fake_ipc = object()
+        rt, owned = ds41_bootstrap._allocate_dcp_recon_runtime(
+            tiered_moe_enabled=tiered_moe_enabled,
+            dcp_subgroup=dcp_subgroup,
+            prefill_collective=fake_dma_prefill,
+            dcp_group=fake_group,
+            dcp_deg=dcp_deg,
+            device=torch.device("cpu"),
+            dcp_ipc=fake_ipc,
+        )
+        assert rt is fake_recon_rt
+        assert owned is True
+        assert recon_calls[-1] == {
+            "exchange_group": fake_group,
+            "device": torch.device("cpu"),
+            "max_shard_bytes": DCP_RECON_MAX_CHUNK_BYTES,
+            "ipc": fake_ipc,
+            "stream_affine": False,
+        }
 
-    rt, owned = ds41_bootstrap._allocate_dcp_recon_runtime(
-        tiered_moe_enabled=True,
-        dcp_subgroup=False,
-        prefill_collective=fake_dma_prefill,
-        dcp_group=fake_group,
-        dcp_deg=2,
+
+def test_prepared_dcp_kv_reconstruct_dynamic_p2p_full_and_half_b():
+    """Verify PreparedDCPKVReconstruct dispatches 1 dynamic op with zero _ag_ops / transient send/recv."""
+    from b12x.comm.pcie.pcie_dcp_kv_reconstruct import dcp_kv_reconstruct_reference
+
+    world = 3
+    max_sp = 10
+    ratio = 2
+    local_recs = 64
+    num_phys = 16
+    torch.manual_seed(474)
+    page_table = torch.randperm(num_phys, dtype=torch.int32)[:max_sp].unsqueeze(0).contiguous()
+    rank_caches = [
+        torch.randint(0, 256, (num_phys, local_recs * NVFP4_LATENT_RECORD_BYTES), dtype=torch.uint8)
+        for _ in range(world)
+    ]
+
+    recorded_bounds: list[tuple[int, int]] = []
+
+    class _FakeDynamicReconRuntime:
+        DYNAMIC_DCP_KV_RECONSTRUCT = True
+        USES_DMA_COPY = False
+        shard_capacity = DCP_RECON_MAX_CHUNK_BYTES
+
+        def prepare_kernel(self):
+            pass
+
+        def reconstruct(
+            self,
+            cache,
+            pt,
+            dst,
+            start_sp,
+            end_sp,
+            *,
+            max_superpages,
+            local_page_bytes,
+            group_bytes,
+        ):
+            s0 = int(start_sp.item())
+            e0 = int(end_sp.item())
+            recorded_bounds.append((s0, e0))
+            ref = dcp_kv_reconstruct_reference(
+                rank_caches,
+                [pt] * world,
+                start_sp=s0,
+                end_sp=e0,
+                max_superpages=max_superpages,
+                local_page_bytes=local_page_bytes,
+                group_bytes=group_bytes,
+                initial_dst=dst,
+            )
+            dst.view(torch.uint8).reshape(-1).copy_(ref.reshape(-1))
+            return dst
+
+    recon = PreparedDCPKVReconstruct(
+        max_superpages=max_sp,
+        ratio=ratio,
+        record_bytes=NVFP4_LATENT_RECORD_BYTES,
+        world_size=world,
+        runtime=_FakeDynamicReconRuntime(),
+        session=None,
+        coordinator=None,
+        name="dcp3_dynamic_recon",
         device=torch.device("cpu"),
-        dcp_ipc=fake_ipc,
+        half_tokens=2048,
     )
-    assert rt is fake_sm_rt
-    assert owned is True
-    assert len(sm_calls) == 1
-    assert sm_calls[0] == {
-        "exchange_group": fake_group,
-        "device": torch.device("cpu"),
-        "max_bytes": 2 * DCP_RECON_MAX_CHUNK_BYTES,
-        "ipc": fake_ipc,
-        "stream_affine": False,
-    }
+    assert recon.is_dynamic_p2p is True
+    assert recon._ag_ops == {}
+    assert recon._dynamic_op is not None
 
+    # 1. reconstruct_full with only 3 active superpages (positions < 3*384) passes end_sp=3.
+    dst = torch.full(recon.dst_shape, 0x5A, dtype=torch.uint8)
+    positions_3sp = torch.arange(2 * 384 + 17, dtype=torch.int32)
+    recon.reconstruct_full(rank_caches[0], page_table, positions_3sp, dst)
+    assert recorded_bounds[-1] == (0, 3)
+    expected_full = dcp_kv_reconstruct_reference(
+        rank_caches,
+        [page_table] * world,
+        start_sp=0,
+        end_sp=3,
+        max_superpages=max_sp,
+        local_page_bytes=recon.local_page_bytes,
+        group_bytes=recon.group_bytes,
+        initial_dst=torch.full(recon.dst_shape, 0x5A, dtype=torch.uint8),
+    ).reshape(recon.dst_shape)
+    assert torch.equal(dst, expected_full)
 
-def test_dcp2_non_offload_bootstrap_still_reuses_prefill_collective():
-    fake_prefill = SimpleNamespace(all_gather_to_dst=lambda *a, **kw: None)
-    rt, owned = ds41_bootstrap._allocate_dcp_recon_runtime(
-        tiered_moe_enabled=False,
-        dcp_subgroup=False,
-        prefill_collective=fake_prefill,
-        dcp_group=object(),
-        dcp_deg=2,
-        device=torch.device("cpu"),
-        dcp_ipc=object(),
-    )
-    assert rt is fake_prefill
-    assert owned is False
+    # 2. reconstruct_full with all-inactive positions passes end_sp=0 (0 iterations).
+    positions_empty = torch.full((64,), -1, dtype=torch.int32)
+    recon.reconstruct_full(rank_caches[0], page_table, positions_empty, dst)
+    assert recorded_bounds[-1] == (0, 0)
+
+    # 3. reconstruct_half_b reconstructs only Half B's dynamic [start_sp, end_sp) window.
+    positions_b = torch.arange(4 * 384 + 5, 7 * 384 + 10, dtype=torch.int32)
+    recon.reconstruct_half_b(rank_caches[0], page_table, positions_b, dst)
+    assert recorded_bounds[-1] == (4, 8)
 
 
 def test_recon_all_gather_op_and_reconstruct_with_sm_p2p_runtime():
@@ -440,3 +533,20 @@ def test_recon_all_gather_op_and_reconstruct_with_sm_p2p_runtime():
         max_superpages=max_sp,
     )
     assert torch.equal(dst, expected)
+
+
+def test_tp2_mxfp4_omits_wo_values_tiled_for_resident_and_offload(monkeypatch):
+    """TP=2 MXFP4 passes tiled=False (and include_tiled=False to pack_weights) for resident & offload."""
+    from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
+    from hyperflare_recipes.recipes.deepseek41.weights import DeepSeekWeightLoader
+
+    # Verify source-level contract in DeepSeekWeightLoader.load_layer & BlockFP8WeightLoader.load_attention_output.
+    import inspect
+
+    wl_src = inspect.getsource(DeepSeekWeightLoader.load_layer)
+    assert 'wo_kw["tiled"] = False' in wl_src
+    assert "shard.world_size == 2" in wl_src
+    assert "not is_offload" not in wl_src
+
+    bfp8_src = inspect.getsource(BlockFP8WeightLoader.load_attention_output)
+    assert 'pack_kwargs["include_tiled"] = False' in bfp8_src

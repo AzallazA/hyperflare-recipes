@@ -2406,12 +2406,29 @@ def _allocate_dcp_recon_runtime(
 ) -> tuple[object | None, bool]:
     """Allocate or reuse the Active-KV prefill reconstruction runtime for DCP.
 
-    Returns ``(runtime, owned)``. When ``tiered_moe_enabled`` is True, Helios
-    ``model.rs`` forbids combining ``Execution.async_transfers`` with
-    ``Node::Copy(Memory::Peer)`` (``cudaMemcpyAsync`` / ``dma_copy``), so we
-    allocate the zero-DMA SM-P2P ``PCIeSmP2PAllGather`` runtime over ``dcp_ipc``
-    instead of ``PCIeDmaAllReduce``.
+    Returns ``(runtime, owned)``. Prefers the dynamic-``end_sp`` zero-DMA CuTe DSL
+    ``PCIeDCPKVReconstruct`` runtime across all DCP modes (full-world ``TP=2/3/4``
+    and subgroup ``TP=4 DCP=2``, both resident and ``tiered_moe_offload``):
+    - Transfers ONLY live superpages ``[start_sp, end_sp)`` in 1 persistent launch
+      with zero transient ``send_u8``/``recv_u8`` buffers.
+    - Uses ``USES_DMA_COPY = False`` (zero ``Node::Copy(Memory::Peer)``), remaining
+      100% compatible with Helios ``Execution.async_transfers``.
+    - Falls back cleanly to ``PCIeSmP2PAllGather`` (under ``tiered_moe_offload``)
+      or ``prefill_collective``/DMA if ``PCIeDCPKVReconstruct`` is unavailable.
     """
+    try:
+        from b12x.comm.pcie.pcie_dcp_kv_reconstruct import PCIeDCPKVReconstruct
+    except ImportError:
+        PCIeDCPKVReconstruct = None
+    if PCIeDCPKVReconstruct is not None:
+        runtime = PCIeDCPKVReconstruct.from_exchange_group(
+            exchange_group=dcp_group,
+            device=device,
+            max_shard_bytes=DCP_RECON_MAX_CHUNK_BYTES,
+            ipc=dcp_ipc,
+            stream_affine=False,
+        )
+        return runtime, True
     recon_bytes = dcp_deg * DCP_RECON_MAX_CHUNK_BYTES
     if tiered_moe_enabled:
         from b12x.comm.pcie.pcie_sm_allgather import PCIeSmP2PAllGather
