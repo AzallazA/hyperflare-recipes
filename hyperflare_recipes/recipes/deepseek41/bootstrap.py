@@ -1225,11 +1225,16 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
             dcp_counts_per_slot = dcp_owner_rows * dcp_deg * 4
             dcp_slot_512 = _align256(dcp_deg * dcp_owner_rows * DCP_TOPK * 8 + dcp_counts_per_slot)
             dcp_slot_2048 = _align256(dcp_deg * dcp_owner_rows * DCP_BLOCK_TOPK * 8 + dcp_counts_per_slot)
-            total += dcp_topk_signals + 2 * (dcp_slot_512 + dcp_slot_2048)
+            # PCIeSmP2PAllGather for direct raw-int32 owner top-K row broadcast:
+            # signal_bytes(192) = 798,720 B + (dcp_deg - 1) * aligned_shard_capacity.
+            dcp_topk_ag_slab = _align256(798_720) + (dcp_deg - 1) * _align256(
+                dcp_owner_rows * DCP_BLOCK_TOPK * 4
+            )
+            total += dcp_topk_signals + 2 * (dcp_slot_512 + dcp_slot_2048) + dcp_topk_ag_slab
         # Dedicated AG-only DMA channel for RSA dcp_iq_gather: isolates >262K r=1 rsa_dcp fallback
         # (or layers without recon) from concurrent `_start_ffn_gather` on `prefill_collective`.
         if (
-            not config.tiered_moe_offload.enabled
+            not getattr(getattr(config, "tiered_moe_offload", None), "enabled", False)
             and getattr(config, "row_shard_attention", False)
             and getattr(config, "prefill_chunk_size", 0) >= 768
             and world > 1
@@ -2915,18 +2920,24 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             )
             record_numeric_tensor(dcp_local_flat_slots)
             dcp_owned_extra: list[object] = []
+            dcp_topk_allgather = None
             if coordinator is not None and not coordinator.spans_hosts:
-                # Dedicated AllReduce isolates DCP main-stream broadcasts from engram_side / cr_engram on `collective`.
-                skip_unused_twoshot = bool(policy is not None and policy.memory.skip_unused_bf16_twoshot)
-                dcp_reduction_runtime = create_all_reduce_runtime(
-                    dcp_group,
-                    device,
-                    max_tokens=dcp_topk_max_rows,
-                    hidden_size=DCP_BLOCK_TOPK * 4,
-                    ipc=dcp_ipc,
-                    **({"enable_bf16_twoshot": False} if skip_unused_twoshot else {}),
+                # Direct raw-int32 SM-P2P AllGather (zero BF16 encode/decode, zero DMA copy, ~1.1 MiB IPC slab)
+                # works across resident TP=3/4, subgroup TP=4 DCP=2, and tiered_moe_offload TP=2.
+                from b12x.comm.pcie.pcie_sm_allgather import PCIeSmP2PAllGather
+
+                dcp_topk_owner_rows = -(-dcp_topk_max_rows // dcp_deg)
+                dcp_topk_ag_bytes = dcp_deg * dcp_topk_owner_rows * DCP_BLOCK_TOPK * 4
+                dcp_topk_allgather = PCIeSmP2PAllGather.from_exchange_group(
+                    exchange_group=dcp_group,
+                    device=device,
+                    max_bytes=dcp_topk_ag_bytes,
+                    ipc=dcp_small_ipc,
+                    block_limit=16,
+                    stream_affine=False,
                 )
-                dcp_owned_extra.append(dcp_reduction_runtime)
+                dcp_owned_extra.append(dcp_topk_allgather)
+                dcp_reduction_runtime = None if dcp_subgroup else collective
             else:
                 dcp_reduction_runtime = collective
             dcp_recon_runtime = None
@@ -2999,6 +3010,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 owned_extra_runtimes=tuple(dcp_owned_extra),
                 recon_runtime=dcp_recon_runtime,
                 identity_page_table=dcp_identity_page_table,
+                topk_allgather=dcp_topk_allgather,
             )
         engram_readiness = (
             None if (policy is not None and policy.prefill.engram_no_readiness_barrier) else collective

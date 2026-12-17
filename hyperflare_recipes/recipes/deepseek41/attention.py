@@ -3651,6 +3651,7 @@ class PreparedAttention:
                 )
                 self.selectors.append(selector)
             if dcp_local_merge:
+                dcp_topk_ag = getattr(self.dcp_context, "topk_allgather", None)
                 self.dcp_topk_512 = PreparedDCPTopK(
                     selector_rows,
                     512,
@@ -3658,6 +3659,7 @@ class PreparedAttention:
                     shards=self.dcp_context.shards,
                     owner_runtime=self.dcp_context.topk_512,
                     reduction_runtime=self.dcp_context.reduction_runtime,
+                    allgather_runtime=dcp_topk_ag,
                     session=session,
                     coordinator=self.dcp_context.coordinator,
                     name=f"{name}.dcp_topk512",
@@ -3672,6 +3674,7 @@ class PreparedAttention:
                         shards=self.dcp_context.shards,
                         owner_runtime=self.dcp_context.topk_2048,
                         reduction_runtime=self.dcp_context.reduction_runtime,
+                        allgather_runtime=dcp_topk_ag,
                         session=session,
                         coordinator=self.dcp_context.coordinator,
                         name=f"{name}.dcp_topk2048",
@@ -4693,12 +4696,26 @@ class PreparedAttention:
         candidates=None,
         candidate_counts=None,
         gather_request_ids=None,
+        selected_out=None,
         dependencies=(),
     ):
         """Run main-stream DCP top-k merge (K=512 + optional L20 K=2048) and optional KV gather."""
-        global_selected = self.dcp_topk_512(
-            local_selected, local_scores, active_rows, dependencies=dependencies,
+        rows_sel = int(local_selected.shape[0])
+        valid_sel_out = (
+            isinstance(selected_out, torch.Tensor)
+            and selected_out.is_contiguous()
+            and selected_out.dtype == torch.int32
+            and tuple(selected_out.shape) == (rows_sel, 512)
         )
+        topk_out = selected_out if (self.dcp_tiled_mla and valid_sel_out) else None
+        if topk_out is not None:
+            global_selected = self.dcp_topk_512(
+                local_selected, local_scores, active_rows, out=topk_out, dependencies=dependencies,
+            )
+        else:
+            global_selected = self.dcp_topk_512(
+                local_selected, local_scores, active_rows, dependencies=dependencies,
+            )
         global_blocks = None
         if is_producer:
             global_blocks = self.dcp_topk_2048(
@@ -4721,11 +4738,16 @@ class PreparedAttention:
             else None
         )
         # Anchor L20 dcp_topk_2048 before dcp_kv_gather so Inductor cannot reorder
-        # topk_2048.broadcast past L20's MLA/Megakernel Push-v2 AllReduce differently across ranks.
+        # topk_2048 broadcast past L20's MLA/Megakernel Push-v2 AllReduce differently across ranks.
         gather_deps = (
             (global_selected, global_blocks, candidates, candidate_counts)
             if is_producer
             else (global_selected,)
+        )
+        gather_kw = (
+            {"scratch_indices": selected_out}
+            if (valid_sel_out and selected_out is not global_selected)
+            else {}
         )
         gathered_kv_view, scratch_indices = self.dcp_kv_gather(
             global_selected,
@@ -4733,6 +4755,7 @@ class PreparedAttention:
             metadata.page_table,
             request_ids=req_ids,
             dependencies=gather_deps,
+            **gather_kw,
         )
         return scratch_indices, candidates, candidate_counts, gathered_kv_view
 
@@ -5444,6 +5467,7 @@ class PreparedAttention:
                         )
                         for i in range(len(self.selectors))
                     )
+                sel_dst_prefix = selected
                 selected = torch.empty((index_query.shape[0], 512), dtype=torch.int32, device=source.device)
                 dcp_local_merge = bool(self.dcp_enabled and not self.dcp_prefill_recon)
                 selected_scores = (
@@ -5519,6 +5543,7 @@ class PreparedAttention:
                         candidates=candidates,
                         candidate_counts=candidate_counts,
                         gather_request_ids=m.requests.clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous(),
+                        selected_out=sel_dst_prefix,
                     )
                 elif is_producer:
                     candidates = candidate_outputs[0] if len(candidate_outputs) == 1 else torch.cat(candidate_outputs, dim=0)
@@ -5922,6 +5947,7 @@ class PreparedAttention:
                             candidates=candidates,
                             candidate_counts=candidate_counts,
                             gather_request_ids=rank_rows(m.requests).clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous(),
+                            selected_out=selected,
                             dependencies=(local_sel,),
                         )
                     else:
@@ -6047,6 +6073,7 @@ class PreparedAttention:
                             outputs.append(result)
                         else:
                             outputs.append(result)
+                    sel_dst_run = selected
                     selected = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
                     if dcp_local_merge:
                         local_scores = score_outputs[0] if len(score_outputs) == 1 else torch.cat(score_outputs, dim=0)
@@ -6070,6 +6097,7 @@ class PreparedAttention:
                             candidates=candidates,
                             candidate_counts=candidate_counts,
                             gather_request_ids=rank_rows(m.requests).clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous(),
+                            selected_out=sel_dst_run,
                             dependencies=(selected,),
                         )
                     elif is_producer:

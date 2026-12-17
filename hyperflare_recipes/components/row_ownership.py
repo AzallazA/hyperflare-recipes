@@ -14,6 +14,25 @@ from ignition.preparation.tuning import declare, register_finalizer
 
 _OWNERS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
+_AG_OWNERS = weakref.WeakValueDictionary()
+_AG_HANDLES = itertools.count()
+
+
+@torch.library.custom_op("flare::owned_row_allgather", mutates_args=("out",))
+def _owned_row_allgather_op(
+    source: torch.Tensor,
+    out: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    handle: int,
+) -> None:
+    del dependencies
+    operation = _AG_OWNERS[handle]
+    operation.runtime.all_gather_to_dst(source, out=out)
+
+
+@_owned_row_allgather_op.register_fake
+def _fake_owned_row_allgather(source, out, dependencies, handle):
+    pass
 
 
 @torch.library.custom_op("flare::candidate_owner_stage", mutates_args=("indices", "scores"))
@@ -181,6 +200,85 @@ class PreparedOwnedRowBroadcast:
             source.view(torch.uint8), self.rank, send,
             ROWS=self.rows, OWNER_ROWS=self.owner_rows, ROW_BYTES=self.row_bytes, BLOCK=1024, num_warps=4)
         return self.reduce_and_decode(send, output=output)
+
+
+class PreparedOwnedRowAllGather:
+    """Replicate contiguous owned row partitions raw via ``PCIeSmP2PAllGather``.
+
+    Rank ``r`` supplies its owned slice ``[owner_rows, cols]`` (for global rows
+    ``[r * owner_rows : min(rows, (r + 1) * owner_rows)]``) directly in raw payload
+    bytes (e.g. ``int32``, 4 B/elem, zero BF16 encoding/decoding and zero all-reduce
+    zero-padding bloat). When ``rows % world == 0`` and caller passes a contiguous
+    ``output``, writes directly into ``output.view(world, owner_rows, cols)`` with
+    zero copy.
+    """
+
+    def __init__(self, source, output, *, runtime, session=None):
+        if runtime is None or not callable(getattr(runtime, "all_gather_to_dst", None)):
+            raise ValueError("owned-row allgather requires a runtime exposing all_gather_to_dst")
+        world = int(runtime.world_size)
+        if (
+            source.ndim != 2
+            or output.ndim != 2
+            or min(output.shape) <= 0
+            or source.shape != (-(-output.shape[0] // world), output.shape[1])
+            or source.dtype != output.dtype
+            or source.device != output.device
+            or not source.is_contiguous()
+            or not output.is_contiguous()
+        ):
+            raise ValueError("owned-row allgather requires contiguous matching row partitions")
+        shard_bytes = int(source.numel()) * int(source.element_size())
+        if shard_bytes <= 0 or shard_bytes % 16 != 0:
+            raise ValueError(
+                f"owned-row allgather shard bytes ({shard_bytes}) must be a positive multiple of 16"
+            )
+        shard_cap = getattr(runtime, "shard_capacity", shard_bytes)
+        if shard_bytes > shard_cap:
+            raise ValueError(
+                f"owned-row allgather shard bytes ({shard_bytes}) exceeds runtime shard_capacity ({shard_cap})"
+            )
+        self.runtime = runtime
+        self.source, self.output = source, output
+        self.world = world
+        self.rows, self.cols = int(output.shape[0]), int(output.shape[1])
+        self.owner_rows = int(source.shape[0])
+        self.output_layout = (tuple(output.shape), output.dtype)
+        prepare_kernel = getattr(runtime, "prepare_kernel", None)
+        if callable(prepare_kernel) and torch.device(source.device).type == "cuda":
+            register_finalizer(session, prepare_kernel)
+        self.handle = next(_AG_HANDLES)
+        _AG_OWNERS[self.handle] = self
+
+    def functional(self, *, session):
+        del session
+        self.source = self.output = None
+        return self
+
+    def __call__(self, source=None, *, output=None, dependencies=()):
+        owned = (self.source if source is None else source).contiguous()
+        target = self.output if output is None else output
+        if (
+            target is not None
+            and self.rows == self.world * self.owner_rows
+            and target.is_contiguous()
+            and tuple(target.shape) == (self.rows, self.cols)
+            and target.dtype == owned.dtype
+        ):
+            gathered = target.view(self.world, self.owner_rows, self.cols)
+            _owned_row_allgather_op(owned, gathered, [*dependencies, owned], self.handle)
+            return target
+        gathered = torch.empty(
+            (self.world, self.owner_rows, self.cols),
+            dtype=owned.dtype,
+            device=owned.device,
+        )
+        _owned_row_allgather_op(owned, gathered, [*dependencies, owned], self.handle)
+        result = gathered.view(self.world * self.owner_rows, self.cols)[: self.rows]
+        if target is not None:
+            target.copy_(result)
+            return target
+        return result
 
 
 class PreparedGatheredRows:

@@ -601,13 +601,25 @@ class PreparedDCPKVGather:
         page_table: torch.Tensor,
         *,
         request_ids: torch.Tensor | None = None,
+        scratch_indices: torch.Tensor | None = None,
         dependencies: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        scratch_indices = torch.empty(
-            (self.rows, self.topk),
-            dtype=torch.int32,
-            device=global_indices.device,
-        )
+        if scratch_indices is None:
+            scratch_indices = torch.empty(
+                (self.rows, self.topk),
+                dtype=torch.int32,
+                device=global_indices.device,
+            )
+        else:
+            if (
+                tuple(scratch_indices.shape) != (self.rows, self.topk)
+                or scratch_indices.dtype != torch.int32
+                or not scratch_indices.is_contiguous()
+            ):
+                raise ValueError(
+                    f"scratch_indices must be contiguous int32 ({self.rows}, {self.topk}), "
+                    f"got shape={tuple(scratch_indices.shape)} dtype={scratch_indices.dtype}"
+                )
         _dcp_kv_gather_op(
             global_indices.contiguous(),
             latent_cache,
@@ -644,9 +656,10 @@ class _DeclarationBuffers:
 class PreparedDCPTopK:
     """Exact rank-local -> global top-k merge (``K=512`` or ``K=2048``) over ``PCIeDCPTopKOwnerExchange``.
 
-    Converts rank-local record/block indices to global IDs using ``GROUP_TOKENS=16``
-    interleaving, then runs ``PreparedOwnerTopK`` on the **main stream** so every rank
-    receives identical global top-k IDs.
+    Fuses rank-local -> global ``GROUP_TOKENS=16`` index conversion directly inside
+    ``flare::owner_topk_fused`` and broadcasts raw ``int32`` selected IDs via
+    ``PCIeSmP2PAllGather`` when available (falling back cleanly to
+    ``PreparedOwnedRowBroadcast`` on multi-host RoCE).
     """
 
     def __init__(
@@ -657,7 +670,8 @@ class PreparedDCPTopK:
         group_records: int,
         shards: DCPShards,
         owner_runtime,
-        reduction_runtime,
+        reduction_runtime=None,
+        allgather_runtime=None,
         session,
         coordinator,
         name: str,
@@ -685,6 +699,8 @@ class PreparedDCPTopK:
             output,
             owner_runtime=owner_runtime,
             reduction_runtime=reduction_runtime,
+            allgather_runtime=allgather_runtime,
+            group_records=self.group_records,
             session=session,
             coordinator=coordinator,
             name=name,
@@ -697,19 +713,37 @@ class PreparedDCPTopK:
         local_scores: torch.Tensor,
         active: torch.Tensor,
         *,
+        out: torch.Tensor | None = None,
         dependencies: tuple[torch.Tensor, ...] = (),
     ) -> torch.Tensor:
-        global_ids = local_to_global_dcp_index_tensor(
-            local_indices,
-            self.shards.index,
-            self.shards.world,
-            self.group_records,
-        ).contiguous()
-        scores = torch.where(global_ids >= 0, local_scores, -float("inf")).contiguous()
-        rows = int(global_ids.shape[0])
+        if self.owner.converts_l2g:
+            in_ids = local_indices.contiguous()
+            in_scores = local_scores.contiguous()
+        else:
+            in_ids = local_to_global_dcp_index_tensor(
+                local_indices,
+                self.shards.index,
+                self.shards.world,
+                self.group_records,
+            ).contiguous()
+            in_scores = torch.where(in_ids >= 0, local_scores, -float("inf")).contiguous()
+        rows = int(in_ids.shape[0])
+        active_c = active.contiguous()
+        use_out = (
+            isinstance(out, torch.Tensor)
+            and out.is_contiguous()
+            and out.dtype == torch.int32
+            and tuple(out.shape) == (rows, self.topk)
+        )
         if rows == self.tile_rows:
-            return self.owner(global_ids, scores, active.contiguous(), dependencies=dependencies)
-        parts = []
+            return self.owner(
+                in_ids,
+                in_scores,
+                active_c,
+                out=out if use_out else None,
+                dependencies=dependencies,
+            )
+        parts = None if use_out else []
         prev_dep: torch.Tensor | None = None
         for start in range(0, rows, self.tile_rows):
             end = min(rows, start + self.tile_rows)
@@ -717,24 +751,31 @@ class PreparedDCPTopK:
             tile_deps = dependencies if prev_dep is None else (prev_dep,)
             if chunk_n == self.tile_rows:
                 part = self.owner(
-                    global_ids[start:end].contiguous(),
-                    scores[start:end].contiguous(),
-                    active[start:end].contiguous(),
+                    in_ids[start:end].contiguous(),
+                    in_scores[start:end].contiguous(),
+                    active_c[start:end].contiguous(),
+                    out=out[start:end] if use_out else None,
                     dependencies=tile_deps,
                 )
             else:
                 pad = self.tile_rows - chunk_n
-                pad_ids = torch.full((pad, self.topk), -1, dtype=torch.int32, device=global_ids.device)
-                pad_sc = torch.full((pad, self.topk), -float("inf"), dtype=torch.float32, device=scores.device)
-                pad_act = torch.zeros((pad,), dtype=torch.bool, device=active.device)
+                pad_ids = torch.full((pad, self.topk), -1, dtype=torch.int32, device=in_ids.device)
+                pad_sc = torch.full((pad, self.topk), -float("inf"), dtype=torch.float32, device=in_scores.device)
+                pad_act = torch.zeros((pad,), dtype=torch.bool, device=active_c.device)
                 part = self.owner(
-                    torch.cat((global_ids[start:end], pad_ids), dim=0).contiguous(),
-                    torch.cat((scores[start:end], pad_sc), dim=0).contiguous(),
-                    torch.cat((active[start:end], pad_act), dim=0).contiguous(),
+                    torch.cat((in_ids[start:end], pad_ids), dim=0).contiguous(),
+                    torch.cat((in_scores[start:end], pad_sc), dim=0).contiguous(),
+                    torch.cat((active_c[start:end], pad_act), dim=0).contiguous(),
                     dependencies=tile_deps,
                 )[:chunk_n]
+                if use_out:
+                    out[start:end].copy_(part)
+                    part = out[start:end]
             prev_dep = part
-            parts.append(part)
+            if parts is not None:
+                parts.append(part)
+        if use_out:
+            return out
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
 
@@ -1378,6 +1419,7 @@ class DCPContext:
     owned_extra_runtimes: tuple[object, ...] = ()
     recon_runtime: object = None  # Shared prefill_collective (DmaAllReduce) for zero-SM Active-KV reconstruct
     identity_page_table: torch.Tensor | None = None  # [1, max_superpages * world] int32 for linear MXFP4 indexer
+    topk_allgather: object = None  # PCIeSmP2PAllGather for direct raw-int32 owner top-K row broadcast
 
     @property
     def degree(self) -> int:

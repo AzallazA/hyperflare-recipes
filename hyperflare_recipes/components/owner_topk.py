@@ -9,11 +9,18 @@ import triton.language as tl
 
 from hyperflare_recipes.components.candidate_rows import PreparedCandidateRows
 from hyperflare_recipes.components.ordered_row_topk import PreparedOrderedRowTopK, _ordered_key
-from hyperflare_recipes.components.row_ownership import PreparedCandidateOwnerStage, PreparedOwnedRowBroadcast
+from hyperflare_recipes.components.row_ownership import (
+    PreparedCandidateOwnerStage,
+    PreparedOwnedRowAllGather,
+    PreparedOwnedRowBroadcast,
+)
+from ignition.preparation.tuning import register_finalizer
 
 
 _FUSED_BLOCK_SIZE = 512
 _FUSED_SUPPORTED_TOPK = (512, 1024, 2048)
+# Explicit launch config shared by warmup_triton and custom_op direct launch so cache keys match identically.
+_FUSED_LAUNCH_OPTIONS = {"num_warps": 4, "num_ctas": 1, "num_stages": 3}
 
 
 @triton.jit
@@ -68,12 +75,33 @@ def _emit_ids(Out, out_row_base, dst_slot, out_id, mask, ENCODE_BF16: tl.constex
 
 
 @triton.jit
+def _maybe_l2g(
+    id_c,
+    col,
+    WORLD: tl.constexpr,
+    LOCAL_TOPK: tl.constexpr,
+    CONVERT_L2G: tl.constexpr,
+    GROUP_RECS: tl.constexpr,
+):
+    """Optionally map rank-local DCP index to global ID using source rank ``col // LOCAL_TOPK``."""
+    if CONVERT_L2G:
+        valid = id_c >= 0
+        safe = tl.where(valid, id_c.to(tl.int64), 0)
+        peer = (col // LOCAL_TOPK).to(tl.int64)
+        group = safe // GROUP_RECS
+        rem = safe - group * GROUP_RECS
+        gidx = ((group * WORLD + peer) * GROUP_RECS + rem).to(tl.int32)
+        return tl.where(valid, gidx, -1)
+    return tl.where(id_c >= 0, id_c, -1)
+
+
+@triton.jit
 def _fill_pad_neg1(Out, out_row_base, start_slot, K: tl.constexpr,
                    ENCODE_BF16: tl.constexpr, BLOCK_SIZE: tl.constexpr):
     """Fill trailing slots ``[start_slot, K)`` with ``-1`` (or 4 x 255.0 BF16 bytes)."""
     offs = tl.arange(0, BLOCK_SIZE)
     if ENCODE_BF16:
-        total_bytes: tl.constexpr = K * 4
+        total_bytes = K * 4
         b_start = start_slot.to(tl.int64) * 4
         fill_val = tl.full((BLOCK_SIZE,), 255.0, dtype=tl.bfloat16)
         pos = b_start
@@ -106,13 +134,17 @@ def _fused_owner_topk_kernel(
     K: tl.constexpr,
     HAS_COUNTS: tl.constexpr,
     ENCODE_BF16: tl.constexpr,
+    CONVERT_L2G: tl.constexpr,
+    GROUP_RECS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Single-launch bit-exact owner candidate prep + 4-pass 8-bit MSB radix top-K + optional BF16 encode.
+    """Single-launch bit-exact owner candidate prep + 4-pass 8-bit MSB radix top-K + optional L2G & BF16 encode.
 
-    Preserves 100% bit-exact semantics of ``_owner_candidates(_counted) ->
-    PreparedCandidateRows -> PreparedOrderedRowTopK -> _encode_owned_rows``:
+    Preserves 100% bit-exact semantics of ``[local_to_global + score mask ->] _owner_candidates(_counted) ->
+    PreparedCandidateRows -> PreparedOrderedRowTopK [-> _encode_owned_rows]``:
     - Inactive rows emit ``-1`` across all ``K`` slots.
+    - When ``CONVERT_L2G=True``, negative local IDs are canonicalized to ``(-1, -inf)`` and valid
+      local IDs are mapped via ``((id // GROUP_RECS) * WORLD + (col // LOCAL_TOPK)) * GROUP_RECS + (id % GROUP_RECS)``.
     - Ordinary underfull rows (``total_valid <= K`` and zero nonfinite valid scores
       and zero malformed negative-ID padding) compact valid entries in input order
       and pad with ``-1``.
@@ -123,6 +155,8 @@ def _fused_owner_topk_kernel(
     - When ``ENCODE_BF16=True``, grid is ``(ROWS,)``: non-owner rows zero ``Out``
       and owner rows directly encode little-endian uint8 bytes as BF16 integers
       in ``[0, 255]`` into ``Out[global_row, 0:K*4]``.
+    - When ``ENCODE_BF16=False``, grid is ``(OWNER_ROWS,)``: writes raw ``int32`` IDs
+      directly into ``Out[local_row, 0:K]`` for ``PCIeSmP2PAllGather``.
     """
     pid = tl.program_id(0).to(tl.int64)
     my_rank = tl.load(Rank).to(tl.int64)
@@ -134,7 +168,7 @@ def _fused_owner_topk_kernel(
         out_row_base = g_row * (K * 4)
         if (local_row < 0) | (local_row >= OWNER_ROWS):
             zeros = tl.zeros((BLOCK_SIZE,), dtype=tl.bfloat16)
-            total_bytes: tl.constexpr = K * 4
+            total_bytes = K * 4
             for base in range(0, total_bytes, BLOCK_SIZE):
                 c = base + offs
                 tl.store(Out + out_row_base + c.to(tl.int64), zeros, mask=c < total_bytes)
@@ -168,14 +202,22 @@ def _fused_owner_topk_kernel(
         else:
             entry_live = in_bounds
         id_c = tl.load(Indices + row_in_base + col.to(tl.int64), mask=entry_live, other=-1)
-        bits_i32 = tl.load(ScoreBits + row_in_base + col.to(tl.int64), mask=entry_live, other=-8388608)
+        valid_c = in_bounds & (id_c >= 0)
+        if CONVERT_L2G:
+            score_live = entry_live & (id_c >= 0)
+        else:
+            score_live = entry_live
+        bits_i32 = tl.load(ScoreBits + row_in_base + col.to(tl.int64), mask=score_live, other=-8388608)
         bits_u32 = bits_i32.to(tl.uint32, bitcast=True)
 
-        valid_c = in_bounds & (id_c >= 0)
         nonfinite_c = (bits_u32 & 0x7FFFFFFF) >= 0x7F800000
-        malformed_c = in_bounds & (id_c < 0) & ((id_c != -1) | (bits_u32 != 0xFF800000))
+        if CONVERT_L2G:
+            exc_c = valid_c & nonfinite_c
+        else:
+            malformed_c = in_bounds & (id_c < 0) & ((id_c != -1) | (bits_u32 != 0xFF800000))
+            exc_c = (valid_c & nonfinite_c) | malformed_c
         total_valid = total_valid + tl.sum(valid_c.to(tl.int32), 0)
-        total_exc = total_exc + tl.sum(((valid_c & nonfinite_c) | malformed_c).to(tl.int32), 0)
+        total_exc = total_exc + tl.sum(exc_c.to(tl.int32), 0)
 
         key = _ordered_key(bits_u32)
         digit0 = ((key >> 24) & 0xFF).to(tl.int32)
@@ -198,7 +240,8 @@ def _fused_owner_topk_kernel(
             id_c = tl.load(Indices + row_in_base + col.to(tl.int64), mask=entry_live, other=-1)
             valid_c = in_bounds & (id_c >= 0)
             dst_slot = emitted + tl.cumsum(valid_c.to(tl.int32), 0) - 1
-            _emit_ids(Out, out_row_base, dst_slot, id_c, valid_c & (dst_slot < K), ENCODE_BF16)
+            out_id = _maybe_l2g(id_c, col, WORLD, LOCAL_TOPK, CONVERT_L2G, GROUP_RECS)
+            _emit_ids(Out, out_row_base, dst_slot, out_id, valid_c & (dst_slot < K), ENCODE_BF16)
             emitted = emitted + tl.sum(valid_c.to(tl.int32), 0)
         _fill_pad_neg1(Out, out_row_base, emitted, K, ENCODE_BF16, BLOCK_SIZE)
         return
@@ -217,7 +260,7 @@ def _fused_owner_topk_kernel(
             else:
                 entry_live = in_bounds
             id_c = tl.load(Indices + row_in_base + col.to(tl.int64), mask=entry_live, other=-1)
-            out_id = tl.where(id_c >= 0, id_c, -1)
+            out_id = _maybe_l2g(id_c, col, WORLD, LOCAL_TOPK, CONVERT_L2G, GROUP_RECS)
             _emit_ids(Out, out_row_base, col, out_id, in_bounds, ENCODE_BF16)
         _fill_pad_neg1(Out, out_row_base, tl.full((), WIDTH, dtype=tl.int32), K, ENCODE_BF16, BLOCK_SIZE)
         return
@@ -243,8 +286,8 @@ def _fused_owner_topk_kernel(
 
     # Passes 1, 2, 3 narrow prefix through all 32 bits; final prefix == cutoff and final remaining == needed_ties.
     for p in tl.static_range(1, 4):
-        shift_prefix: tl.constexpr = 32 - p * 8
-        shift_digit: tl.constexpr = 32 - (p + 1) * 8
+        shift_prefix = 32 - p * 8
+        shift_digit = 32 - (p + 1) * 8
         hist = tl.zeros((256,), dtype=tl.int32)
         for base in range(0, WIDTH, BLOCK_SIZE):
             col = base + offs
@@ -257,7 +300,12 @@ def _fused_owner_topk_kernel(
                 entry_live = in_bounds & (offset < cnt)
             else:
                 entry_live = in_bounds
-            bits_i32 = tl.load(ScoreBits + row_in_base + col.to(tl.int64), mask=entry_live, other=-8388608)
+            if CONVERT_L2G:
+                id_c = tl.load(Indices + row_in_base + col.to(tl.int64), mask=entry_live, other=-1)
+                score_live = entry_live & (id_c >= 0)
+            else:
+                score_live = entry_live
+            bits_i32 = tl.load(ScoreBits + row_in_base + col.to(tl.int64), mask=score_live, other=-8388608)
             bits_u32 = bits_i32.to(tl.uint32, bitcast=True)
             key = _ordered_key(bits_u32)
             match = in_bounds & ((key >> shift_prefix) == prefix)
@@ -294,7 +342,11 @@ def _fused_owner_topk_kernel(
         else:
             entry_live = in_bounds
         id_c = tl.load(Indices + row_in_base + col.to(tl.int64), mask=entry_live, other=-1)
-        bits_i32 = tl.load(ScoreBits + row_in_base + col.to(tl.int64), mask=entry_live, other=-8388608)
+        if CONVERT_L2G:
+            score_live = entry_live & (id_c >= 0)
+        else:
+            score_live = entry_live
+        bits_i32 = tl.load(ScoreBits + row_in_base + col.to(tl.int64), mask=score_live, other=-8388608)
         bits_u32 = bits_i32.to(tl.uint32, bitcast=True)
         key = _ordered_key(bits_u32)
         gt = in_bounds & (key > cutoff)
@@ -302,7 +354,7 @@ def _fused_owner_topk_kernel(
         tie_rank = ties_seen + tl.cumsum(eq.to(tl.int32), 0)
         accepted = gt | (eq & (tie_rank <= needed_ties))
         dst_slot = emitted + tl.cumsum(accepted.to(tl.int32), 0) - 1
-        out_id = tl.where(id_c >= 0, id_c, -1)
+        out_id = _maybe_l2g(id_c, col, WORLD, LOCAL_TOPK, CONVERT_L2G, GROUP_RECS)
         _emit_ids(Out, out_row_base, dst_slot, out_id, accepted & (dst_slot >= 0) & (dst_slot < K), ENCODE_BF16)
         emitted = emitted + tl.sum(accepted.to(tl.int32), 0)
         ties_seen = ties_seen + tl.sum(eq.to(tl.int32), 0)
@@ -328,6 +380,7 @@ def _owner_topk_fused_cpu(
     local_topk: int,
     topk: int,
     encode_bf16: bool,
+    group_records: int = 0,
 ) -> None:
     """Pure-PyTorch CPU implementation mirroring ``_fused_owner_topk_kernel`` bit-for-bit."""
     width = world * local_topk
@@ -336,6 +389,8 @@ def _owner_topk_fused_cpu(
     indices_c = indices.contiguous()
     active_c = active.contiguous()
     counts_c = None if counts is None else counts.contiguous()
+    convert_l2g = int(group_records) > 0
+    g_recs = int(group_records)
 
     if encode_bf16:
         out.zero_()
@@ -357,6 +412,14 @@ def _owner_topk_fused_cpu(
 
         row_ids = torch.where(entry_live, indices_c[local_row], torch.tensor(-1, dtype=torch.int32))
         row_bits = torch.where(entry_live, score_bits_all[local_row], torch.tensor(0xFF800000, dtype=torch.int64))
+        if convert_l2g:
+            raw_valid = row_ids >= 0
+            safe = torch.where(raw_valid, row_ids.to(torch.int64), torch.zeros_like(row_ids, dtype=torch.int64))
+            grp = torch.div(safe, g_recs, rounding_mode="trunc")
+            rem = safe - grp * g_recs
+            gidx = ((grp * world + peers) * g_recs + rem).to(torch.int32)
+            row_ids = torch.where(raw_valid, gidx, torch.tensor(-1, dtype=torch.int32))
+            row_bits = torch.where(raw_valid, row_bits, torch.tensor(0xFF800000, dtype=torch.int64))
 
         valid = row_ids >= 0
         nonfinite = (row_bits & 0x7FFFFFFF) >= 0x7F800000
@@ -428,9 +491,12 @@ def owner_topk_fused(
     local_topk: int,
     topk: int,
     encode_bf16: bool = True,
+    group_records: int = 0,
 ) -> None:
-    """Single opaque op fusing owner candidate prep, 4-pass MSB radix top-K, and optional BF16 encode."""
+    """Single opaque op fusing owner candidate prep, optional L2G, 4-pass MSB radix top-K, and optional BF16 encode."""
     width = int(world) * int(local_topk)
+    convert_l2g = int(group_records) > 0
+    group_recs_const = int(group_records) if convert_l2g else 1
     if indices.is_cuda:
         has_counts = counts is not None
         counts_arg = counts if has_counts else indices
@@ -450,8 +516,10 @@ def owner_topk_fused(
             K=int(topk),
             HAS_COUNTS=has_counts,
             ENCODE_BF16=bool(encode_bf16),
+            CONVERT_L2G=convert_l2g,
+            GROUP_RECS=group_recs_const,
             BLOCK_SIZE=_FUSED_BLOCK_SIZE,
-            num_warps=4,
+            **_FUSED_LAUNCH_OPTIONS,
         )
     else:
         _owner_topk_fused_cpu(
@@ -467,6 +535,7 @@ def owner_topk_fused(
             local_topk=int(local_topk),
             topk=int(topk),
             encode_bf16=bool(encode_bf16),
+            group_records=int(group_records),
         )
 
 
@@ -484,6 +553,7 @@ def _owner_topk_fused_fake(
     local_topk,
     topk,
     encode_bf16=True,
+    group_records=0,
 ):
     pass
 
@@ -509,8 +579,9 @@ class PreparedOwnerTopK:
     """
 
     def __init__(self, local_indices, local_scores, active, rank, output, *,
-                 owner_runtime, reduction_runtime, session, coordinator, name, buffers,
-                 dependencies=(), local_counts=None, fused: bool | None = None):
+                 owner_runtime, reduction_runtime=None, session, coordinator, name, buffers,
+                 dependencies=(), local_counts=None, fused: bool | None = None,
+                 allgather_runtime=None, group_records: int = 0):
         rows, local_topk = local_indices.shape
         world = owner_runtime.world_size
         if (output.ndim != 2 or output.shape[0] != rows or output.dtype != torch.int32
@@ -518,8 +589,6 @@ class PreparedOwnerTopK:
                 or rank.shape != (1,) or rank.dtype != torch.int64
                 or local_scores.shape != local_indices.shape
                 or local_indices.dtype != torch.int32 or local_scores.dtype != torch.float32
-                or reduction_runtime.world_size != world
-                or reduction_runtime.rank != owner_runtime.rank
                 or any(t.device != local_indices.device or not t.is_contiguous()
                        for t in (local_indices, local_scores, active, rank, output))):
             raise ValueError("owner selection requires matching candidate rows and communication ranks")
@@ -532,14 +601,42 @@ class PreparedOwnerTopK:
                    for tensor in (local_indices, local_scores, active, rank, output)):
                 raise ValueError("candidate count scratch must not overlap inputs or output")
         owner_rows, width, topk = -(-rows // world), local_topk * world, output.shape[1]
+        use_allgather = False
+        if allgather_runtime is not None:
+            if (
+                allgather_runtime.world_size != world
+                or allgather_runtime.rank != owner_runtime.rank
+                or not callable(getattr(allgather_runtime, "all_gather_to_dst", None))
+            ):
+                raise ValueError(
+                    "owner allgather runtime requires matching communication ranks and all_gather_to_dst"
+                )
+            shard_bytes = owner_rows * topk * output.element_size()
+            shard_cap = getattr(allgather_runtime, "shard_capacity", shard_bytes)
+            if shard_bytes > 0 and shard_bytes % 16 == 0 and shard_bytes <= shard_cap:
+                use_allgather = True
+        if not use_allgather:
+            if (
+                reduction_runtime is None
+                or reduction_runtime.world_size != world
+                or reduction_runtime.rank != owner_runtime.rank
+            ):
+                raise ValueError("owner selection requires matching candidate rows and communication ranks")
         self.rows, self.owner_rows, self.width = rows, owner_rows, width
         self.world, self.local_topk, self.topk = world, local_topk, topk
         self.rank, self.active, self.output = rank, active, output
+        self.group_records = int(group_records)
+        if self.group_records < 0:
+            raise ValueError(f"group_records must be non-negative, got {group_records!r}")
         self.use_fused = (
             bool(width <= 32768 and topk in _FUSED_SUPPORTED_TOPK and topk <= width)
             if fused is None
             else bool(fused)
         )
+        self._device = local_indices.device
+        self._has_counts = local_counts is not None
+        self._encode_bf16 = not use_allgather
+        self._compiled_fused = None
         self.transport = PreparedCandidateOwnerStage(local_indices, local_scores,
             runtime=owner_runtime, session=session, coordinator=coordinator, name=name + ".stage",
             dependencies=dependencies, local_counts=local_counts)
@@ -558,9 +655,70 @@ class PreparedOwnerTopK:
                 self.global_scores, self.global_ids, self.lengths, topk=topk, buffers=buffers)
             self.fold = PreparedOrderedRowTopK(self.global_scores, self.lengths, self.global_ids,
                 self.selected_scores, self.selected_ids, session=session, name=name + ".fold", buffers=buffers)
-        self.broadcast = PreparedOwnedRowBroadcast(self.selected_ids, output, rank,
-            runtime=reduction_runtime, session=session, coordinator=coordinator,
-            name=name + ".selected", buffers=buffers)
+        if use_allgather:
+            self.allgather = PreparedOwnedRowAllGather(
+                self.selected_ids,
+                output,
+                runtime=allgather_runtime,
+                session=session,
+            )
+            self.broadcast = None
+        else:
+            self.allgather = None
+            self.broadcast = PreparedOwnedRowBroadcast(self.selected_ids, output, rank,
+                runtime=reduction_runtime, session=session, coordinator=coordinator,
+                name=name + ".selected", buffers=buffers)
+        if self.use_fused and torch.device(self._device).type == "cuda":
+            register_finalizer(session, self._warmup_fused_triton)
+
+    @property
+    def converts_l2g(self) -> bool:
+        """Whether ``flare::owner_topk_fused`` performs rank-local -> global DCP conversion internally."""
+        return bool(self.use_fused and self.group_records > 0)
+
+    def _warmup_fused_triton(self) -> None:
+        """Pre-compile and load ``_fused_owner_topk_kernel`` before CUDA graph capture."""
+        from ignition.preparation.triton import warmup_triton
+
+        dev = torch.device(self._device)
+        if dev.type != "cuda":
+            return
+        indices = torch.empty((self.owner_rows, self.width), dtype=torch.int32, device=dev)
+        score_bits = torch.empty((self.owner_rows, self.width), dtype=torch.int32, device=dev)
+        counts = (
+            torch.empty((self.owner_rows, self.world), dtype=torch.int32, device=dev)
+            if self._has_counts
+            else indices
+        )
+        active = torch.empty((self.rows,), dtype=torch.bool, device=dev)
+        rank = torch.empty((1,), dtype=torch.int64, device=dev)
+        if self._encode_bf16:
+            out = torch.empty((self.rows, self.topk * 4), dtype=torch.bfloat16, device=dev)
+            grid = (self.rows,)
+        else:
+            out = torch.empty((self.owner_rows, self.topk), dtype=torch.int32, device=dev)
+            grid = (self.owner_rows,)
+        compiled = warmup_triton(
+            _fused_owner_topk_kernel,
+            (indices, score_bits, counts, active, rank, out),
+            grid,
+            ROWS=self.rows,
+            OWNER_ROWS=self.owner_rows,
+            WORLD=self.world,
+            LOCAL_TOPK=self.local_topk,
+            WIDTH=self.width,
+            K=self.topk,
+            HAS_COUNTS=self._has_counts,
+            ENCODE_BF16=self._encode_bf16,
+            CONVERT_L2G=self.converts_l2g,
+            GROUP_RECS=self.group_records if self.converts_l2g else 1,
+            BLOCK_SIZE=_FUSED_BLOCK_SIZE,
+            **_FUSED_LAUNCH_OPTIONS,
+        )
+        init_handles = getattr(compiled, "_init_handles", None)
+        if callable(init_handles):
+            init_handles()
+        self._compiled_fused = compiled
 
     def functional(self, *, session):
         self.transport.functional(session=session)
@@ -568,13 +726,16 @@ class PreparedOwnerTopK:
             self.candidates.functional()
         if self.fold is not None:
             self.fold.functional(session=session)
-        self.broadcast.functional(session=session)
+        if self.allgather is not None:
+            self.allgather.functional(session=session)
+        if self.broadcast is not None:
+            self.broadcast.functional(session=session)
         for name in ("active", "output", "packed", "owner_active", "global_scores", "global_ids",
                      "lengths", "selected_scores", "selected_ids"):
             setattr(self, name, None)
         return self
 
-    def __call__(self, local_indices=None, local_scores=None, active=None, *, dependencies=()):
+    def __call__(self, local_indices=None, local_scores=None, active=None, *, out=None, dependencies=()):
         local_indices = self.transport.local_indices if local_indices is None else local_indices
         local_scores = self.transport.local_scores if local_scores is None else local_scores
         if self.transport.counts is None:
@@ -588,14 +749,36 @@ class PreparedOwnerTopK:
                                                      dependencies=dependencies)
         if self.use_fused:
             active_t = self.active if active is None else active
+            out_dst = self.output if (out is None and self.output is not None) else out
+            l2g_recs = self.group_records if self.converts_l2g else 0
+            if self.allgather is not None:
+                owner_out = (
+                    self.selected_ids
+                    if self.selected_ids is not None
+                    else torch.empty((self.owner_rows, self.topk), dtype=torch.int32, device=indices.device)
+                )
+                owner_topk_fused(
+                    indices,
+                    scores,
+                    counts,
+                    active_t,
+                    self.rank,
+                    owner_out,
+                    rows=self.rows,
+                    owner_rows=self.owner_rows,
+                    world=self.world,
+                    local_topk=self.local_topk,
+                    topk=self.topk,
+                    encode_bf16=False,
+                    group_records=l2g_recs,
+                )
+                return self.allgather(owner_out, output=out_dst, dependencies=(owner_out,))
             if self.broadcast.send is not None:
                 send = self.broadcast.send
-                out_dst = self.output
             else:
                 send = torch.empty(
                     (self.rows, self.topk * 4), dtype=torch.bfloat16, device=indices.device
                 )
-                out_dst = None
             owner_topk_fused(
                 indices,
                 scores,
@@ -609,6 +792,7 @@ class PreparedOwnerTopK:
                 local_topk=self.local_topk,
                 topk=self.topk,
                 encode_bf16=True,
+                group_records=l2g_recs,
             )
             return self.broadcast.reduce_and_decode(send, output=out_dst)
         if active is None:
@@ -628,7 +812,11 @@ class PreparedOwnerTopK:
         if self.packed is not None:
             self.candidates()
             self.fold()
+            if self.allgather is not None:
+                return self.allgather(self.selected_ids, output=out)
             return self.broadcast()
         values, ids, lengths = self.candidates(packed, owner_active)
         selected = self.fold(values, lengths, ids)
+        if self.allgather is not None:
+            return self.allgather(selected, output=out)
         return self.broadcast(selected)
