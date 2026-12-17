@@ -395,7 +395,9 @@ def test_prepared_dcp_kv_reconstruct_dynamic_p2p_full_and_half_b():
             max_superpages,
             local_page_bytes,
             group_bytes,
+            planar_index=False,
         ):
+            assert planar_index is False
             s0 = int(start_sp.item())
             e0 = int(end_sp.item())
             recorded_bounds.append((s0, e0))

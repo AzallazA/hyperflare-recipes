@@ -5320,22 +5320,22 @@ class PreparedAttention:
                 **({} if pad_rows is None else {"pad_rows": pad_rows}),
             )
         dcp_kv = (dcp_recon_kv if self.dcp_prefill_recon else self.dcp_consumer_kv_view) if self.dcp_enabled else None
+        use_req_pt = getattr(self, "mla_uses_request_page_table", False)
+        already_mapped = bool(
+            getattr(self, "dedup_map_indexed", False) and self.ratio and selected is not None and selected.is_cuda
+        )
         if getattr(self, "fused_mxfp8_wo", False):
             _, output = self._attend_and_project(
                 query, indices.window_indices[sl], indices.window_lengths[sl],
                 indexed=dcp_kv,
                 indexed_indices=selected[sl] if self.ratio else None,
                 indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
-                page_table=None if self.dcp_enabled else (m.token_page_table[sl] if self.ratio else None),
+                page_table=None if (self.dcp_enabled or already_mapped) else (m.token_page_table[sl] if self.ratio else None),
                 window=window_cache,
                 positions=self.token_offsets[:h],
                 layer_angles=layer_angles,
             )
             return output
-        use_req_pt = getattr(self, "mla_uses_request_page_table", False)
-        already_mapped = bool(
-            getattr(self, "dedup_map_indexed", False) and self.ratio and selected is not None and selected.is_cuda
-        )
         if getattr(self, "mla_fuses_mxfp8_wo", False):
             wo_scratch = self.output_projection.allocate_scratch(query.device)
             self.attention(
@@ -5595,22 +5595,22 @@ class PreparedAttention:
                 **({} if pad_rows is None else {"pad_rows": pad_rows}),
             )
         dcp_kv = (dcp_recon_kv if self.dcp_prefill_recon else self.dcp_consumer_kv_view) if self.dcp_enabled else None
+        use_req_pt = getattr(self, "mla_uses_request_page_table", False)
+        already_mapped = bool(
+            getattr(self, "dedup_map_indexed", False) and self.ratio and selected is not None and selected.is_cuda
+        )
         if getattr(self, "fused_mxfp8_wo", False):
             _, output = self._attend_and_project(
                 query[sl], indices.window_indices[sl], indices.window_lengths[sl],
                 indexed=dcp_kv,
                 indexed_indices=selected[sl] if self.ratio else None,
                 indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
-                page_table=None if self.dcp_enabled else (metadata.token_page_table[sl] if self.ratio else None),
+                page_table=None if (self.dcp_enabled or already_mapped) else (metadata.token_page_table[sl] if self.ratio else None),
                 window=window_cache,
                 positions=self.token_offsets[:h],
                 layer_angles=layer_angles[sl],
             )
             return output
-        use_req_pt = getattr(self, "mla_uses_request_page_table", False)
-        already_mapped = bool(
-            getattr(self, "dedup_map_indexed", False) and self.ratio and selected is not None and selected.is_cuda
-        )
         if getattr(self, "mla_fuses_mxfp8_wo", False):
             wo_scratch = self.output_projection.allocate_scratch(query.device)
             self.attention(
@@ -6176,7 +6176,7 @@ class PreparedAttention:
                 indexed=dcp_gathered_kv if self.dcp_enabled else None,
                 indexed_indices=selected if self.ratio else None,
                 indexed_lengths=index_lengths if self.ratio else None,
-                page_table=None if self.dcp_enabled else (page_table if self.ratio else None),
+                page_table=None if (self.dcp_enabled or already_mapped) else (page_table if self.ratio else None),
                 window=window_cache,
                 positions=self.token_offsets,
                 layer_angles=layer_angles,
