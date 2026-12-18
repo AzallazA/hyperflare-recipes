@@ -240,6 +240,7 @@ jobs:
             tests/recipes/test_deepseek41_row_shard_prefill.py \
             tests/recipes/test_deepseek41_staged.py \
             tests/recipes/test_deepseek41_p2p_stream_wait.py \
+            tests/recipes/test_deepseek41_dcp3.py \
             tests/recipes/test_deepseek41_zero_abi_vram_diet.py \
             tests/recipes/test_ergo_sm103.py \
             tests/mistral5/
