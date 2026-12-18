@@ -3416,21 +3416,16 @@ def test_bootstrap_forward_factories_composite_capture_cleanup_and_fail_closed(m
     from hyperflare_recipes.recipes.deepseek41.decoder import PreparedDecoder
     from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
 
-    # 1. _forward_factories(dcp_context=None) produces keywords accepted by PreparedDecoder.__init__.
+    # 1. _forward_factories(dcp_context=...) produces keywords accepted by PreparedDecoder.__init__.
     target_factory, _ = ds41_boot._forward_factories("bf16", vision=None, dcp_context=None)
     assert "dcp_context" not in target_factory.keywords
     decoder_sig = inspect.signature(PreparedDecoder.__init__)
     decoder_sig.bind_partial(None, **target_factory.keywords)
-
-    # 2. Before PreparedDecoder accepts dcp_context, live --dcp prepare_rank fails closed with NotImplementedError.
-    if "dcp_context" not in decoder_sig.parameters:
-        dcp_cfg = ds41_boot.PreparationConfig(
-            parameters=DeepSeek41Parameters(dcp=True, prefill_chunk=4096),
-            devices=(0, 1, 2),
-            context=1048320,
-        )
-        with pytest.raises(NotImplementedError, match="decoder/attention DCP wiring"):
-            ds41_boot.prepare_rank("/nonexistent", dcp_cfg, rank=0, group=None, core_storage=None)
+    assert "dcp_context" in decoder_sig.parameters
+    dcp_sentinel = object()
+    dcp_factory, _ = ds41_boot._forward_factories("bf16", vision=None, dcp_context=dcp_sentinel)
+    assert dcp_factory.keywords["dcp_context"] is dcp_sentinel
+    decoder_sig.bind_partial(None, **dcp_factory.keywords)
 
     # 3. _allocate_dcp_recon_runtime returns the runtime directly and fails closed when unavailable.
     with monkeypatch.context() as mp:
@@ -4792,3 +4787,838 @@ def test_attention_indices_dcp_fused_decode_prologue_cuda_parity(ratios: tuple[i
             assert torch.equal(gf.index_lengths, gu.index_lengths)
             assert torch.equal(gf.active_width, gu.active_width)
             assert torch.equal(gf.position, gu.position)
+
+
+# ---------------------------------------------------------------------------
+# 6. Staged-Compile & Decoder PreparedLayer DCP Behavioral Tests
+# ---------------------------------------------------------------------------
+
+
+def test_staged_geometry_layout_packs_and_unpacks_force_newest_rows():
+    from hyperflare_recipes.recipes.deepseek41.attention import AttentionIndices
+    from hyperflare_recipes.recipes.deepseek41.staged import (
+        _GeometryLayout,
+        _pack_geometry,
+        _unpack_geometry,
+    )
+
+    positions = [14, 15, 16, 17, 18, 19]
+    page_table = [3, 7]
+    meta = _make_cpu_metadata(positions, page_table)
+    dev = torch.device("cpu")
+
+    # 1) DCP=3 with ratios=(1, 2): has_force_newest_rows=True and exact tensor round-trip.
+    wm_dcp = AttentionIndices(
+        meta,
+        mode="verify",
+        tokens=len(positions),
+        page_size=128 + len(positions),
+        width=128,
+        ratios=(1, 2),
+        fuse_decode_prologue=False,
+        dcp_degree=3,
+        dcp_rank=torch.tensor([1], dtype=torch.int64),
+    )
+    geom_in = wm_dcp(meta)
+    layout_dcp = _GeometryLayout.from_window_metadata(
+        wm_dcp, tokens=len(positions), has_image_mask=False, device=dev,
+    )
+    assert layout_dcp.has_force_newest_rows is True
+    specs = layout_dcp.specs()
+    assert len(specs) == layout_dcp.tensor_count
+    assert specs[-1].shape == (len(positions),)
+    assert specs[-1].dtype == torch.int32
+
+    packed = _pack_geometry(geom_in, None, layout_dcp)
+    assert len(packed) == layout_dcp.tensor_count
+    geom_out, img_out, next_pos = _unpack_geometry(packed, 0, layout_dcp)
+    assert img_out is None
+    assert next_pos == len(packed)
+    assert geom_out.force_newest_rows is not None
+    assert torch.equal(geom_out.force_newest_rows, geom_in.force_newest_rows)
+    assert geom_out.force_newest_rows.tolist() == [0, 0, 1, 1, 1, 1]
+
+    # 2) DCP=3 encoder-only (ratios=(2,), no ratio=1): has_force_newest_rows=False and force_newest_rows=None.
+    wm_enc = AttentionIndices(
+        meta,
+        mode="prefill",
+        tokens=len(positions),
+        page_size=128 + len(positions),
+        width=128,
+        ratios=(2,),
+        fuse_decode_prologue=False,
+        dcp_degree=3,
+        dcp_rank=torch.tensor([1], dtype=torch.int64),
+    )
+    assert wm_enc.force_newest_rows is None
+    assert wm_enc(meta).force_newest_rows is None
+    layout_enc = _GeometryLayout.from_window_metadata(
+        wm_enc, tokens=len(positions), has_image_mask=False, device=dev,
+    )
+    assert layout_enc.has_force_newest_rows is False
+
+    # 3) Non-DCP (dcp_degree=1) with ratios=(1, 2): has_force_newest_rows=False and unpacked is None.
+    wm_std = AttentionIndices(
+        meta,
+        mode="verify",
+        tokens=len(positions),
+        page_size=128 + len(positions),
+        width=128,
+        ratios=(1, 2),
+        fuse_decode_prologue=False,
+        dcp_degree=1,
+    )
+    geom_std = wm_std(meta)
+    layout_std = _GeometryLayout.from_window_metadata(
+        wm_std, tokens=len(positions), has_image_mask=False, device=dev,
+    )
+    assert layout_std.has_force_newest_rows is False
+    packed_std = _pack_geometry(geom_std, None, layout_std)
+    geom_std_out, _, _ = _unpack_geometry(packed_std, 0, layout_std)
+    assert geom_std_out.force_newest_rows is None
+
+
+def test_staged_attention_sig_and_row_shard_sel_rows():
+    from hyperflare_recipes.recipes.deepseek41.staged import (
+        _RowShardCarryLayout,
+        _attention_sig,
+        _rs_sel_rows,
+    )
+
+    def _mk_attn(*, dcp_enabled: bool, slot: int):
+        return SimpleNamespace(
+            mode="decode",
+            ratio=1,
+            window_page_size=128,
+            global_kv=None,
+            selectors=(),
+            is_candidate_producer=False,
+            uses_candidates=True,
+            indexer_query_rows=512,
+            dedup_map_indexed=False,
+            mla_uses_request_page_table=False,
+            mla_fuses_mxfp8_wo=False,
+            mla_fused_q_rope=False,
+            external_tail=True,
+            split_swa_h24=False,
+            concurrent_query=None,
+            use_attn_micro_tiling=False,
+            output_projection=None,
+            dcp_enabled=dcp_enabled,
+            dcp_gather_slot=slot,
+        )
+
+    a_off_0 = _mk_attn(dcp_enabled=False, slot=0)
+    a_off_1 = _mk_attn(dcp_enabled=False, slot=1)
+    a_on_0 = _mk_attn(dcp_enabled=True, slot=0)
+    a_on_1 = _mk_attn(dcp_enabled=True, slot=1)
+
+    assert _attention_sig(a_off_0) == _attention_sig(a_off_1)
+    assert _attention_sig(a_off_0) != _attention_sig(a_on_0)
+    assert _attention_sig(a_on_0) != _attention_sig(a_on_1)
+    assert _attention_sig(a_on_0)[-2:] == (True, 0)
+    assert _attention_sig(a_on_1)[-2:] == (True, 1)
+
+    carry = _RowShardCarryLayout(
+        shard_tokens=3072,
+        half_tokens=9216,
+        world_size=3,
+        hidden=5120,
+        uses_non_zero_copy_paced=False,
+        device=torch.device("cpu"),
+    )
+    dec_std = SimpleNamespace(dcp_context=None, layers=(SimpleNamespace(attention=SimpleNamespace(dcp_enabled=False)),))
+    dec_dcp_ctx = SimpleNamespace(dcp_context=object(), layers=(SimpleNamespace(attention=SimpleNamespace(dcp_enabled=False)),))
+    dec_dcp_layer = SimpleNamespace(dcp_context=None, layers=(SimpleNamespace(attention=SimpleNamespace(dcp_enabled=True)),))
+    dec_recon = SimpleNamespace(
+        dcp_context=object(),
+        layers=(SimpleNamespace(attention=SimpleNamespace(dcp_enabled=True, dcp_prefill_recon=True)),),
+    )
+
+    assert _rs_sel_rows(dec_std, carry) == 3072
+    assert _rs_sel_rows(dec_dcp_ctx, carry) == 9216
+    assert _rs_sel_rows(dec_dcp_layer, carry) == 9216
+    assert _rs_sel_rows(dec_recon, carry) == 3072
+
+
+def test_staged_dcp_recon_kv_and_idx_plumbing():
+    from hyperflare_recipes.recipes.deepseek41.staged import (
+        _CarryLayout,
+        _GeometryLayout,
+        _MetadataLayout,
+        _RowShardCarryLayout,
+        _RowShardLayerStage,
+        _StandardLayerStage,
+    )
+
+    dev = torch.device("cpu")
+    tokens = 4
+    cl = _CarryLayout(
+        tokens=tokens,
+        hidden=8,
+        has_mhc4=False,
+        has_deferred5=False,
+        has_mega_pn=False,
+        qkv_dense_layout=None,
+        device=dev,
+    )
+    ml = _MetadataLayout(
+        tokens=tokens,
+        rows=1,
+        blocks=4,
+        samples=1,
+        max_query_tokens=4,
+        has_rotary_positions=False,
+        has_steering_scale=False,
+        device=dev,
+    )
+    gl = _GeometryLayout(
+        tokens=tokens,
+        width=4,
+        window_page_size=128,
+        ratio_ids=(),
+        packed_angle_keys=(),
+        alias_r1_to_r0=False,
+        angles_realized=False,
+        has_image_mask=False,
+        device=dev,
+        has_force_newest_rows=False,
+    )
+
+    captured = {}
+
+    class _SpyLayer:
+        def __init__(self, ratio: int, latent_pages: int):
+            self.attention = SimpleNamespace(
+                dcp_prefill_recon=True,
+                dcp_recon_latent_pages=latent_pages,
+                ratio=ratio,
+            )
+
+        def __call__(self, incoming, pre_mix, metadata, indices, selection, **kw):
+            del metadata, indices
+            captured["kw"] = kw
+            return incoming, pre_mix, None, selection
+
+    kv_buf = torch.zeros((12, 64 * 288), dtype=torch.uint8)
+    idx_buf = torch.zeros((6, 128 * 68), dtype=torch.uint8)
+
+    for ratio, latent_pages, expect_idx in ((1, 8, True), (2, 12, False)):
+        captured.clear()
+        stage = _StandardLayerStage(
+            _SpyLayer(ratio, latent_pages),
+            carry_layout=cl,
+            meta_layout=ml,
+            geom_layout=gl,
+            in_mode="single",
+            out_mode="single",
+            has_selection=False,
+            has_candidates=False,
+            has_staging=False,
+            has_mma_pads_slot=False,
+            mma_pads_const=None,
+            mma_pads_count=0,
+            has_dcp_recon_kv_slot=True,
+            has_dcp_recon_idx_slot=True,
+            is_aux=False,
+            is_deferred_aux=False,
+            fused_feedback=False,
+            has_suffix_live=False,
+            is_verify_r2_comp=False,
+            has_engram_proj_in=False,
+            has_engram_s1_in=False,
+            has_engram_s1_out=False,
+            has_engram_proj_out=False,
+        )
+        args = [
+            *cl.allocate(dev),
+            *cl.allocate(dev),
+            *[torch.zeros(s.shape, dtype=s.dtype, device=dev) for s in ml.specs()],
+            *[torch.zeros(s.shape, dtype=s.dtype, device=dev) for s in gl.specs()],
+            kv_buf,
+            idx_buf,
+        ]
+        stage(*args)
+        assert captured["kw"]["dcp_recon_kv"].shape == (latent_pages, 64 * 288)
+        if expect_idx:
+            assert captured["kw"]["dcp_recon_index"] is idx_buf
+        else:
+            assert "dcp_recon_index" not in captured["kw"]
+
+    rs_cl = _RowShardCarryLayout(
+        shard_tokens=2, half_tokens=6, world_size=3, hidden=8, uses_non_zero_copy_paced=False, device=dev
+    )
+    captured.clear()
+    rs_stage = _RowShardLayerStage(
+        _SpyLayer(1, 8),
+        bound_wg=None,
+        prev_cr_mlp_1a=None,
+        prev_cr_mlp_1b=None,
+        rs_carry_layout=rs_cl,
+        meta_layout=ml,
+        geom_layout=gl,
+        shard_layout=None,
+        in_mode="rs_two",
+        out_mode="rs_two",
+        prev_defer_mlp_b=False,
+        prev_pace_mlp_b=False,
+        prev_pace_mlp_b_zero_copy=False,
+        has_wg=False,
+        wg_has_woa_slots=False,
+        has_next_wg=False,
+        has_early_woa_in=False,
+        cur_woa_waited=False,
+        early_woa_out=False,
+        eng_l1_layout=None,
+        has_dcp_recon_kv=True,
+        has_dcp_recon_idx=True,
+    )
+    rs_args = [
+        *[torch.zeros(s.shape, dtype=s.dtype, device=dev) for s in rs_cl.specs()],
+        *[torch.zeros(s.shape, dtype=s.dtype, device=dev) for s in ml.specs()],
+        *[torch.zeros(s.shape, dtype=s.dtype, device=dev) for s in gl.specs()],
+        torch.zeros((2, 512), dtype=torch.int32),
+        torch.zeros((2, 512), dtype=torch.int32),
+        kv_buf,
+        idx_buf,
+    ]
+    rs_stage(*rs_args)
+    assert captured["kw"]["dcp_recon_kv"].shape == (8, 64 * 288)
+    assert captured["kw"]["dcp_recon_index"] is idx_buf
+
+
+def test_suffix128_tiled_follower_gather_reuse_and_fallback():
+    """Verify suffix128 persists non-identity contiguous-packed scratch_indices in DCPContext
+    slots (0, 1) on source layers (L20/24/28/32/36) and reads them directly on followers."""
+    from hyperflare_recipes.recipes.deepseek41.attention import PreparedAttention
+    from hyperflare_recipes.recipes.deepseek41.dcp import DCP_PREFILL_TILE_ROWS
+    from hyperflare_recipes.recipes.deepseek41.staged import _attention_sig
+
+    slot_views = (
+        torch.full((64 * 8, DCP_GATHER_INDEXED_PAGE_SIZE * NVFP4_LATENT_RECORD_BYTES), 0x11, dtype=torch.uint8),
+        torch.full((64 * 8, DCP_GATHER_INDEXED_PAGE_SIZE * NVFP4_LATENT_RECORD_BYTES), 0x22, dtype=torch.uint8),
+    )
+
+    def _run_l20_l39(tokens: int) -> tuple[int, list[tuple[int, int, torch.Tensor, torch.Tensor]]]:
+        tile = dcp_tile_rows(tokens, DCP_PREFILL_TILE_ROWS)
+        gather_count = 0
+        mla_calls: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
+        source_layers = {20, 24, 28, 32, 36}
+        persistent_tile_idx = torch.full((2, tile, 512), -99, dtype=torch.int32)
+        global_selected = torch.randint(-1, 500, (tokens, 512), dtype=torch.int32)
+        query_block = torch.zeros((tokens, 4, 8), dtype=torch.bfloat16)
+        win_idx = torch.zeros((tokens, 1), dtype=torch.int32)
+        win_len = torch.ones((tokens,), dtype=torch.int32)
+        idx_len = torch.full((tokens,), 512, dtype=torch.int32)
+        metadata = SimpleNamespace(
+            page_table=torch.zeros((1, 4), dtype=torch.int32),
+            requests=torch.zeros((tokens,), dtype=torch.int32),
+        )
+        can_persist = tokens <= 2 * tile
+        persist_views = (persistent_tile_idx[0], persistent_tile_idx[1]) if can_persist else None
+
+        for layer_idx in range(20, 40):
+            is_source = layer_idx in source_layers
+            reuse = (not is_source) and can_persist
+            layer_seed = layer_idx * 1000
+
+            def _make_gather(slot: int, _seed: int = layer_seed):
+                def _gather(gidx, cache, pt, *, request_ids=None, scratch_indices=None, dependencies=()):
+                    del cache, pt, request_ids, dependencies
+                    nonlocal gather_count
+                    gather_count += 1
+                    remapped = torch.where(
+                        gidx >= 0,
+                        (torch.arange(tile * 512, dtype=torch.int32).flip(0).view(tile, 512) + _seed) % (tile * 512),
+                        -1,
+                    )
+                    if scratch_indices is not None:
+                        scratch_indices.copy_(remapped)
+                        return slot_views[slot], scratch_indices
+                    return slot_views[slot], remapped
+
+                return _gather
+
+            def _make_attn(l_idx: int):
+                def _attn(q, wi, wl, *, indexed, indexed_indices, indexed_lengths, page_table, window):
+                    del wi, wl, indexed_lengths, page_table, window
+                    mla_calls.append((l_idx, int(q.shape[0]), indexed, indexed_indices.clone()))
+                    return torch.zeros_like(q)
+
+                return _attn
+
+            fake_attn = SimpleNamespace(
+                dcp_mla_tile_rows=tile,
+                dcp_gather_slot=0,
+                dcp_tiled_persist_indices=is_source and can_persist,
+                dcp_tiled_follower_reuse=reuse,
+                dcp_tile_scratch_indices=persist_views,
+                dcp_consumer_kv_views=slot_views,
+                dcp_kv_gather_tiles=() if reuse else (_make_gather(0), _make_gather(1)),
+                dcp_latent_cache=None,
+                row_shard_attention=False,
+                mla_fused_q_rope=False,
+                attention=_make_attn(layer_idx),
+            )
+            out = PreparedAttention._dcp_run_tiled_mla(
+                fake_attn,
+                query_block,
+                win_idx,
+                win_len,
+                global_selected=global_selected,
+                idx_len=idx_len,
+                metadata=metadata,
+                window_cache=None,
+                layer_angles=None,
+            )
+            assert out.shape == query_block.shape
+        return gather_count, mla_calls
+
+    gathers_128, calls_128 = _run_l20_l39(128)
+    assert gathers_128 == 10
+    assert len(calls_128) == 20 * 2
+    for group_idx in range(5):
+        base = group_idx * 4 * 2
+        src_t0_kv, src_t0_idx = calls_128[base][2], calls_128[base][3]
+        src_t1_kv, src_t1_idx = calls_128[base + 1][2], calls_128[base + 1][3]
+        for follower_off in (1, 2, 3):
+            assert calls_128[base + follower_off * 2][2] is src_t0_kv
+            assert torch.equal(calls_128[base + follower_off * 2][3], src_t0_idx)
+            assert calls_128[base + follower_off * 2 + 1][2] is src_t1_kv
+            assert torch.equal(calls_128[base + follower_off * 2 + 1][3], src_t1_idx)
+    assert not torch.equal(calls_128[0][3], calls_128[8][3])
+
+    sig_src = _attention_sig(SimpleNamespace(dcp_tiled_persist_indices=True, dcp_tiled_follower_reuse=False))
+    sig_fol = _attention_sig(SimpleNamespace(dcp_tiled_persist_indices=False, dcp_tiled_follower_reuse=True))
+    sig_std = _attention_sig(SimpleNamespace(dcp_tiled_persist_indices=False, dcp_tiled_follower_reuse=False))
+    assert len({sig_src, sig_fol, sig_std}) == 3
+
+    gathers_192, calls_192 = _run_l20_l39(192)
+    assert gathers_192 == 20 * 3
+    assert len(calls_192) == 20 * 3
+
+
+def test_disjoint_sm_p2p_recon_unlocks_prefill_dma_overlap():
+    """Behavioral verification of PreparedLayer row-sharded prefill DMA overlap:
+    executes PreparedLayer.__call__ with spy collectives across dynamic SM-P2P DCP recon
+    and non-DCP, verifying actual scheduling order and dependency tuples (no source-text
+    assertions), plus _attention_sig and _forward_factories binding."""
+    import inspect
+
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds41_boot
+    from hyperflare_recipes.recipes.deepseek41 import decoder as ds41_decoder
+    from hyperflare_recipes.recipes.deepseek41.decoder import PreparedDecoder, PreparedLayer, RouterScratch
+    from hyperflare_recipes.recipes.deepseek41.staged import _attention_sig
+
+    # Optional flashinfer#580 check when installed (stays green on stock flashinfer@main CPU CI).
+    try:
+        from b12x.comm.pcie.pcie_dcp_kv_reconstruct import PCIeDCPKVReconstruct
+    except ImportError:
+        PCIeDCPKVReconstruct = None
+    if PCIeDCPKVReconstruct is not None:
+        assert PCIeDCPKVReconstruct.USES_DMA_COPY is False
+
+    # Confirm _forward_factories forwards dcp_context into PreparedDecoder.__init__ cleanly.
+    sentinel_ctx = object()
+    target_factory, _ = ds41_boot._forward_factories("bf16", vision=None, dcp_context=sentinel_ctx)
+    assert target_factory.keywords["dcp_context"] is sentinel_ctx
+    inspect.signature(PreparedDecoder.__init__).bind_partial(None, **target_factory.keywords)
+
+    def _run_layer(*, dcp_prefill_recon: bool):
+        world, st, hidden, top_k = 3, 4, 16, 2
+        half = world * st
+        tokens = 2 * half
+        events: list[str] = []
+        kv_gather_deps: dict[str, tuple] = {}
+        mla_source_kwargs: dict[int, dict] = {}
+        att_outputs: dict[int, torch.Tensor] = {}
+
+        class _SpyCollective:
+            def __init__(self, tag, fn):
+                self.tag = tag
+                self.fn = fn
+
+            def start(self, source, *, dependencies=(), anchors=()):
+                del dependencies, anchors
+                events.append(f"{self.tag}.start")
+                return SimpleNamespace(source=source, output=self.fn(source))
+
+            def finish(self, pending, dependency):
+                del dependency
+                events.append(f"{self.tag}.finish")
+                return pending.output
+
+        class _SpySyncGather:
+            single = False
+
+            def __init__(self, tag):
+                self.tag = tag
+
+            def __call__(self, source, *, dependencies=()):
+                events.append(self.tag)
+                kv_gather_deps[self.tag] = tuple(dependencies)
+                return source.repeat(1, world)
+
+        layer = PreparedLayer.__new__(PreparedLayer)
+        layer.row_shard_dma = True
+        layer.row_shard_attention = True
+        layer.pipelined_attn_hc = False
+        layer.pipelined_attn = "mla_wo"
+        layer.p2p_kv_gather = True
+        layer.kv_split_gather = False
+        layer.defer_ffna_behind_kvb = False
+        layer.world_size = world
+        layer.defer_mlp_b = False
+        layer.half_tokens = half
+        layer.shard_tokens = st
+        layer.shard_rows_a = torch.arange(0, st, dtype=torch.int64)
+        layer.shard_rows_b = torch.arange(half, half + st, dtype=torch.int64)
+        layer.shard_offset_a = torch.tensor([0], dtype=torch.int32)
+        layer.shard_offset_b = torch.tensor([half], dtype=torch.int32)
+        layer.engram = None
+        layer.has_image_mask = False
+        layer.attn_quantizer_plan = None
+        layer.ffn_quantizer_plan = None
+        layer.ffn_local_shapes = None
+        layer.ffn_meta_scale_cols = 0
+        layer.attn_gather_0 = layer.attn_gather_1 = None
+        layer.cr_attn_gather_0 = layer.cr_attn_gather_1 = None
+        layer.att_reduce_0 = layer.att_reduce_1 = None
+        layer.cr_att_0 = layer.cr_att_1 = None
+        layer.cr_kv_gather_0 = layer.cr_kv_gather_1 = None
+        layer.kv_gather_0 = _SpySyncGather("kv_gather_0")
+        layer.kv_gather_1 = _SpySyncGather("kv_gather_1")
+        layer.kv_uses_separate_dma = False
+        layer.wg_decouple_wob = False
+        layer.dsa_r2_hoist_kva = False
+        layer.defer_cr_mlp1_include_compressors = False
+
+        hc_call = [0]
+
+        def _attn_hc(*args, **kwargs):
+            del args, kwargs
+            tag = "A" if hc_call[0] == 0 else "B"
+            hc_call[0] += 1
+            events.append(f"attn_hc_{tag}")
+            return (
+                torch.zeros((st, 4, hidden), dtype=torch.bfloat16),
+                torch.zeros((st, 4), dtype=torch.float32),
+                torch.zeros((st, 4, 4), dtype=torch.float32),
+                torch.full((st, hidden), 1.0 if tag == "A" else 2.0, dtype=torch.bfloat16),
+            )
+
+        def _mla_wo_local(norm_sh, *, indices, shard_rows, **kw):
+            del norm_sh, indices, kw
+            tag = "A" if int(shard_rows[0].item()) == 0 else "B"
+            events.append(f"mla_wo_local_{tag}")
+            return (
+                torch.zeros((st, 4, 8), dtype=torch.bfloat16),
+                torch.zeros((st, 512), dtype=torch.bfloat16),
+                torch.zeros((st, 4, 8), dtype=torch.bfloat16),
+                torch.zeros((st, 4), dtype=torch.bfloat16),
+                None,
+            )
+
+        def _mla_wo_source(q_sh, kv_full, iq, iw, meta, sel, *, half_idx, **kw):
+            del q_sh, kv_full, iq, iw, meta, sel
+            events.append(f"mla_wo_source_{half_idx}")
+            mla_source_kwargs[half_idx] = dict(kw)
+            after_fn = kw.get("after_recon_fn")
+            if after_fn is not None:
+                after_fn(torch.zeros((1,), dtype=torch.uint8))
+            att_out = torch.full((st, hidden), 3.0 if half_idx == 0 else 4.0, dtype=torch.bfloat16)
+            att_outputs[half_idx] = att_out
+            return att_out, None
+
+        layer.attention_hc = _attn_hc
+        layer.attention = SimpleNamespace(
+            mode="prefill",
+            dcp_prefill_recon=dcp_prefill_recon,
+            dcp_index_recon=None,
+            global_kv=SimpleNamespace(compressor=SimpleNamespace(init_pending=lambda m, d: None)),
+            index_side=None,
+            init_window_cache=lambda metadata, dev: "wc",
+            run_shard_mla_wo_local=_mla_wo_local,
+            run_shard_mla_wo_source=_mla_wo_source,
+            commit=lambda lengths, records, metadata: events.append("attn_commit"),
+        )
+        layer.ffn_hc = lambda att, res, post, comb, *, pre_mix, pre_out: (res, post, comb, att)
+        layer.router_projection = lambda norm: torch.zeros((norm.shape[0], 8), dtype=torch.float32)
+        layer.router = lambda logits, **kw: RouterScratch(
+            torch.zeros((logits.shape[0], top_k), dtype=torch.float32),
+            torch.zeros((logits.shape[0], top_k), dtype=torch.int32),
+            torch.ones((logits.shape[0], top_k), dtype=torch.float32),
+        )
+        layer.cr_ffn_vals_0 = _SpyCollective("ffn_vals_0", lambda sh: sh.repeat(world, 1))
+        layer.cr_ffn_meta_0 = _SpyCollective("ffn_meta_0", lambda sh: sh.repeat(world, 1))
+        layer.cr_ffn_vals_1 = _SpyCollective("ffn_vals_1", lambda sh: sh.repeat(world, 1))
+        layer.cr_ffn_meta_1 = _SpyCollective("ffn_meta_1", lambda sh: sh.repeat(world, 1))
+        layer.experts = lambda vals, ids, weights, **kw: vals
+        layer.shared = lambda vals, **kw: vals
+        layer.cr_mlp_0 = _SpyCollective("mlp_rs_0", lambda full: full[:st].clone())
+        layer.cr_mlp_1 = _SpyCollective("mlp_rs_1", lambda full: full[:st].clone())
+        layer.post = lambda mlp_sh, res, post, comb: res
+
+        metadata = Metadata.allocate(tokens, 1, 10, "cpu")
+        metadata.live_counts[0] = tokens
+        metadata.lengths[0] = tokens
+        src_a = torch.zeros((st, 4, hidden), dtype=torch.bfloat16)
+        src_b = torch.zeros((st, 4, hidden), dtype=torch.bfloat16)
+        pm_a = torch.zeros((st, 4), dtype=torch.float32)
+        pm_b = torch.zeros((st, 4), dtype=torch.float32)
+        dcp_kv = torch.zeros((4, 64 * 288), dtype=torch.uint8) if dcp_prefill_recon else None
+        layer(
+            (src_a, src_b),
+            (pm_a, pm_b),
+            metadata,
+            SimpleNamespace(),
+            (None, None, None),
+            dcp_recon_kv=dcp_kv,
+        )
+        return events, kv_gather_deps, mla_source_kwargs, att_outputs
+
+    # 1. Dynamic SM-P2P recon: ffn_a overlaps freely BEFORE kv_gather_1, kv_gather_1 depends only
+    #    on kv_a_dep (len=1), while Half-B keeps recon_deps=(att_a, kv_b_dep).
+    ev_sm, deps_sm, kw_sm, att_sm = _run_layer(dcp_prefill_recon=True)
+    assert ev_sm.index("ffn_vals_0.start") < ev_sm.index("kv_gather_1")
+    assert len(deps_sm["kv_gather_1"]) == 1
+    assert "recon_deps" in kw_sm[1] and kw_sm[1]["recon_deps"][0] is att_sm[0]
+    assert "after_recon_fn" not in kw_sm[1]
+
+    # 2. Non-DCP: no recon_deps or after_recon_fn, ffn_a runs before kv_gather_1, kv_gather_1 len=1.
+    ev_std, deps_std, kw_std, _ = _run_layer(dcp_prefill_recon=False)
+    assert ev_std.index("ffn_vals_0.start") < ev_std.index("kv_gather_1")
+    assert len(deps_std["kv_gather_1"]) == 1
+    assert "recon_deps" not in kw_std[1] and "after_recon_fn" not in kw_std[1]
+
+    # 3. _attention_sig separates dynamic SM-P2P recon source vs follower vs non-DCP while keeping non-DCP slot-invariant.
+    sig_dyn = _attention_sig(
+        SimpleNamespace(
+            global_kv=SimpleNamespace(compressor=None),
+            dcp_prefill_recon=True,
+            dcp_recon_latent_pages=24,
+        )
+    )
+    sig_fol = _attention_sig(
+        SimpleNamespace(
+            global_kv=None,
+            dcp_prefill_recon=True,
+            dcp_recon_latent_pages=24,
+        )
+    )
+    sig_non_dcp_0 = _attention_sig(SimpleNamespace(dcp_enabled=False, dcp_gather_slot=0))
+    sig_non_dcp_1 = _attention_sig(SimpleNamespace(dcp_enabled=False, dcp_gather_slot=1))
+    assert len({sig_dyn, sig_fol, sig_non_dcp_0}) == 3
+    assert sig_non_dcp_0 == sig_non_dcp_1
+    assert ds41_decoder.PreparedLayer is PreparedLayer
+
+
+def test_decoder_dcp_slot_parity_clamped_max_gather_rows_and_l0_l2_shared_wm(monkeypatch):
+    """Verify PreparedDecoder shares DCP window_metadata across L0 (ratio=0) and L2 (ratio=2)
+    and clamps DCP_PREFILL_TILE_ROWS with dcp_context.max_gather_rows for slot parity."""
+    from dataclasses import dataclass
+
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41 import decoder as ds41_decoder
+    from hyperflare_recipes.recipes.deepseek41.attention import PreparedAttention
+    from hyperflare_recipes.recipes.deepseek41.dcp import DCPContext, DCPShards
+
+    seen_layers: list[tuple[int, object, int]] = []
+    accepted_attn_layers: list[int] = []
+
+    class _StopAtQB(RuntimeError):
+        pass
+
+    class _StopWeights(dict):
+        def __getitem__(self, key):
+            if key == "q_b":
+                raise _StopAtQB("accepted shared window_metadata")
+            return super().__getitem__(key)
+
+    class _SpyPreparedLayer:
+        def __init__(
+            self,
+            index,
+            layer_w,
+            tables,
+            layer_scratch,
+            layer_meta,
+            layer_pool,
+            rotary,
+            *args,
+            window_metadata=None,
+            dcp_context=None,
+            dcp_gather_slot=0,
+            **kwargs,
+        ):
+            del layer_w, tables, rotary, args, kwargs
+            seen_layers.append((index, window_metadata, dcp_gather_slot))
+            # Verify real PreparedAttention accepts PreparedDecoder's live shared DCP
+            # window_metadata during __init__ (before window_metadata.functional()) on BOTH
+            # L0 (ratio=0) and L2 (ratio=2).
+            if index in (0, 2):
+                with pytest.raises(_StopAtQB, match="accepted shared window_metadata"):
+                    PreparedAttention(
+                        index,
+                        _StopWeights(),
+                        layer_scratch.embedding,
+                        layer_scratch,
+                        layer_meta,
+                        layer_pool,
+                        None,
+                        mode="prefill",
+                        world=3,
+                        session=None,
+                        name=f"shared_wm_l{index}",
+                        workspace=None,
+                        window_metadata=window_metadata,
+                        dcp_context=dcp_context,
+                    )
+                accepted_attn_layers.append(index)
+            self.index = index
+            self.window_metadata = window_metadata
+            self.dcp_context = dcp_context
+            self.dcp_gather_slot = dcp_gather_slot
+            self.attention = SimpleNamespace(
+                dcp_enabled=dcp_context is not None and index >= 2,
+                dcp_prefill_recon=False,
+                dcp_gather_slot=dcp_gather_slot,
+            )
+
+        def functional(self, **kw):
+            del kw
+            return self
+
+    class _FakeBoundary:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+
+        def functional(self, **kw):
+            del kw
+            return self
+
+    monkeypatch.setattr(ds41_decoder, "PreparedLayer", _SpyPreparedLayer)
+    monkeypatch.setattr(ds41_decoder, "PreparedDecoderBoundary", _FakeBoundary)
+    monkeypatch.setattr(
+        ds41_decoder,
+        "PreparedTableRequests",
+        lambda *a, **kw: SimpleNamespace(supports_split_publish=False, layer_ids=(), operations=()),
+    )
+    monkeypatch.setattr(ds41_decoder, "_link_fused_mhc_layers", lambda *a, **kw: None)
+    monkeypatch.setattr(ds41_decoder, "_link_cute_megakernel_post_norm_layers", lambda *a, **kw: None)
+    monkeypatch.setattr(ds41_decoder, "configure_engram_side", lambda *a, **kw: None)
+    monkeypatch.setattr(ds41_decoder, "register_finalizer", lambda *a, **kw: None)
+    monkeypatch.setattr(ds41_decoder.PreparedDecoder, "_prepare_head", lambda *a, **kw: None)
+    monkeypatch.setattr(ds41_decoder, "PreparedEmbedding", lambda *a, **kw: SimpleNamespace(functional=lambda **k: None))
+    monkeypatch.setattr(ds41_decoder, "Rotary", lambda *a, **kw: SimpleNamespace(frequencies={False: None, True: None}))
+
+    @dataclass(frozen=True)
+    class _FakeLayerW:
+        engram: object
+        attention: dict
+
+    tokens = 96
+    # max_gather_rows=32 (< DCP_PREFILL_TILE_ROWS=64): dcp_tile_rows(96, 32) = 32 -> 3 tiles (odd flip!).
+    # Without clamping to max_gather_rows, dcp_tile_rows(96, 64) = 48 -> 2 tiles (even -> wrong slot parity!).
+    dcp_ctx = DCPContext(
+        shards=DCPShards.on(0, 3, torch.device("cpu")),
+        kv_gather=SimpleNamespace(max_rows=32, topk=512, record_bytes=288, device=torch.device("cpu")),
+        topk_512=object(),
+        topk_2048=object(),
+        reduction_runtime=object(),
+        coordinator=None,
+    )
+    meta = _make_cpu_metadata(list(range(tokens)), [0, 1])
+    ratios = [0, 0, 2, 2, 2]
+    layers = tuple(
+        _FakeLayerW(engram=None, attention={"compressor": object(), "index_q": object()} if i == 2 else {})
+        for i in range(len(ratios))
+    )
+    cfg = SimpleNamespace(
+        decoder_start=4,
+        sources=(SimpleNamespace(layer=2, ratio=2),),
+        text={
+            "compress_ratios": ratios,
+            "rms_norm_eps": 1e-6,
+            "kv_source_layer_ids": [2],
+            "index_source_layer_ids": [2],
+            "candidate_source_layer_id": 20,
+            "vocab_size": 129280,
+            "hidden_size": 5120,
+            "num_attention_heads": 64,
+            "qk_rope_head_dim": 64,
+            "max_position_embeddings": 1048576,
+            "rope_theta": 10000.0,
+        },
+        source=lambda _l: SimpleNamespace(layer=2),
+        draft=SimpleNamespace(target_layers=()),
+    )
+    weights = SimpleNamespace(
+        config=cfg,
+        draft=None,
+        layers=layers,
+        replicated_attention=None,
+        shard=TensorParallelShard(0, 3),
+        embedding=torch.zeros((16, 5120), dtype=torch.bfloat16),
+        norm=torch.ones(5120, dtype=torch.bfloat16),
+        head=torch.zeros((16, 5120), dtype=torch.bfloat16),
+    )
+    scratch = SimpleNamespace(
+        embedding=torch.zeros((tokens, 5120), dtype=torch.bfloat16),
+        hidden=torch.zeros((tokens, 5120), dtype=torch.bfloat16),
+        residual=torch.zeros((tokens, 4, 5120), dtype=torch.bfloat16),
+        attention=SimpleNamespace(output=torch.zeros((tokens, 5120), dtype=torch.bfloat16)),
+        query=torch.zeros((tokens, 32, 192), dtype=torch.bfloat16),
+        attended=torch.zeros((tokens, 32, 512), dtype=torch.bfloat16),
+        local_logits=torch.zeros((tokens, 16), dtype=torch.float32),
+        logits=torch.zeros((tokens, 16), dtype=torch.float32),
+    )
+    pool = SimpleNamespace(
+        config=cfg,
+        pages={"layer2.latent_page": torch.zeros((2, 64 * 288), dtype=torch.uint8)},
+        window=lambda _layer, draft=False: torch.zeros((1, (128 + tokens) * 528), dtype=torch.uint8),
+    )
+    tables = SimpleNamespace(sources=(), prefetch_mailboxes=None)
+    dec = ds41_decoder.PreparedDecoder(
+        weights,
+        tables,
+        scratch,
+        meta,
+        pool,
+        mode="prefill",
+        runtime=None,
+        vocabulary_runtime=None,
+        coordinator=None,
+        session=None,
+        name="dcp_slot_parity_test",
+        workspace=None,
+        dcp_context=dcp_ctx,
+    )
+    assert len(seen_layers) == 5
+    # L0/L1 get slot 0 (ratio==0), then tiled L2/L3/L4 with 3 tiles/layer alternate 0 -> 1 -> 0!
+    assert [slot for _, _, slot in seen_layers] == [0, 0, 0, 1, 0]
+    # L0 (ratio=0) and L2 (ratio=2) receive the exact same shared DCP window_metadata object.
+    shared_wm = dec.window_metadata
+    assert seen_layers[0][1] is shared_wm and seen_layers[2][1] is shared_wm
+    assert shared_wm.dcp_degree == 3
+    assert accepted_attn_layers == [0, 2]
+
+    # _resolve_dcp_recon_index allocates layer-local index scratch only for non-shared
+    # ratio!=1 layers (L2/L8/L14) and keeps shared ratio==1 (L20) fail-closed when omitted.
+    attn_r2 = SimpleNamespace(
+        dcp_prefill_recon=True,
+        dcp_index_recon=SimpleNamespace(dst_shape=(4, 64 * 68)),
+        ratio=2,
+    )
+    local_r2 = ds41_decoder._resolve_dcp_recon_index(attn_r2, None, torch.device("cpu"))
+    assert local_r2 is not None and tuple(local_r2.shape) == (4, 64 * 68) and local_r2.dtype == torch.uint8
+
+    attn_r1 = SimpleNamespace(
+        dcp_prefill_recon=True,
+        dcp_index_recon=SimpleNamespace(dst_shape=(4, 128 * 68)),
+        ratio=1,
+    )
+    assert ds41_decoder._resolve_dcp_recon_index(attn_r1, None, torch.device("cpu")) is None
+    shared_r1 = torch.zeros((4, 128 * 68), dtype=torch.uint8)
+    assert ds41_decoder._resolve_dcp_recon_index(attn_r1, shared_r1, torch.device("cpu")) is shared_r1

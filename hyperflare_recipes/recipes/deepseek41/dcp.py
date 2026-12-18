@@ -25,12 +25,10 @@ block-expansion helpers, and runtime operators across ``D`` in ``{2, 3, 4}`` ran
   index prefill reconstruction (AoS 288 B/rec NVFP4 latents and planar SoA
   68 B/rec MXFP4 index pages).
 
-CLI parameters, policy, contract scaling, bootstrap lifecycle, and
-``PreparedAttention`` DCP decode/verify/prefill paths are wired for
-``DCPContext``; decoder and staged-compilation wiring lands in ``#508`` across
-the 38 MLA consumer layers, 4 KV-source layers (L2, L8, L14 at ``ratio=2``;
-L20 at ``ratio=1``), and 8 index-source layers (L2, L8, L14, L20, L24, L28,
-L32, L36).
+Recipe integration wires ``DCPContext`` and these operators end-to-end across
+CLI/policy/contract/bootstrap, attention, decoder, and staged compilation for
+the 38 MLA consumer layers, 4 KV-source layers (L2, L8, L14 at ``ratio=2``; L20
+at ``ratio=1``), and 8 index-source layers (L2, L8, L14, L20, L24, L28, L32, L36).
 """
 
 from __future__ import annotations

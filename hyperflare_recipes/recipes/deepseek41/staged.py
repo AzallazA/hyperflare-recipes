@@ -341,6 +341,7 @@ class _GeometryLayout:
     angles_realized: bool
     has_image_mask: bool
     device: torch.device
+    has_force_newest_rows: bool = False
 
     @classmethod
     def from_window_metadata(
@@ -368,6 +369,7 @@ class _GeometryLayout:
         alias_r1 = bool(can_fuse_angles and (True, 1) in keys and (True, 0) in keys)
         packed_keys = tuple(sorted(k for k in keys if not (alias_r1 and k == (True, 1))))
         angles_realized = bool(can_fuse_angles or can_fuse_uncomp_only)
+        has_force_newest_rows = bool(getattr(window_metadata, "dcp_degree", 1) > 1 and 1 in ratio_ids)
         return cls(
             tokens=int(tokens),
             width=int(window_metadata.width),
@@ -378,6 +380,7 @@ class _GeometryLayout:
             angles_realized=angles_realized,
             has_image_mask=bool(has_image_mask),
             device=device,
+            has_force_newest_rows=has_force_newest_rows,
         )
 
     @property
@@ -387,6 +390,7 @@ class _GeometryLayout:
             + 5 * len(self.ratio_ids)
             + len(self.packed_angle_keys)
             + (1 if self.has_image_mask else 0)
+            + (1 if self.has_force_newest_rows else 0)
         )
 
     def specs(self) -> tuple[StageTensorSpec, ...]:
@@ -411,6 +415,8 @@ class _GeometryLayout:
             out.append(StageTensorSpec((t, 64), torch.float32, d))
         if self.has_image_mask:
             out.append(StageTensorSpec((t,), torch.bool, d))
+        if self.has_force_newest_rows:
+            out.append(StageTensorSpec((t,), torch.int32, d))
         return tuple(out)
 
 
@@ -433,6 +439,8 @@ def _pack_geometry(
         items.append(angles[k])
     if layout.has_image_mask:
         items.append(image_mask)
+    if layout.has_force_newest_rows:
+        items.append(indices.force_newest_rows)
     return tuple(items)
 
 
@@ -464,6 +472,10 @@ def _unpack_geometry(
     if layout.has_image_mask:
         image_mask = args[cur]
         cur += 1
+    force_newest_rows = None
+    if layout.has_force_newest_rows:
+        force_newest_rows = args[cur]
+        cur += 1
     geom = AttentionGeometry(
         window_slots=w_slots,
         window_indices=w_indices,
@@ -476,6 +488,7 @@ def _unpack_geometry(
         image_mask=image_mask,
         pre_mix=None,
         raw_positions=None,
+        force_newest_rows=force_newest_rows,
     )
     return geom, image_mask, cur
 
@@ -897,6 +910,12 @@ def _attention_sig(attn) -> tuple:
         bool(getattr(attn, "use_attn_micro_tiling", False)),
         supports_split_wo,
         getattr(getattr(attn, "output_projection", None), "scratch", None) is None,
+        bool(getattr(attn, "dcp_prefill_recon", False)),
+        int(getattr(attn, "dcp_recon_latent_pages", 0)) if getattr(attn, "dcp_prefill_recon", False) else 0,
+        bool(getattr(attn, "dcp_tiled_persist_indices", False)),
+        bool(getattr(attn, "dcp_tiled_follower_reuse", False)),
+        bool(getattr(attn, "dcp_enabled", False)),
+        int(getattr(attn, "dcp_gather_slot", 0)) if getattr(attn, "dcp_enabled", False) else 0,
     )
 
 
@@ -1795,6 +1814,8 @@ class _StandardLayerStage:
         has_mma_pads_slot: bool,
         mma_pads_const,
         mma_pads_count: int,
+        has_dcp_recon_kv_slot: bool = False,
+        has_dcp_recon_idx_slot: bool = False,
         is_aux: bool,
         is_deferred_aux: bool,
         fused_feedback: bool,
@@ -1818,6 +1839,8 @@ class _StandardLayerStage:
         self.has_mma_pads_slot = bool(has_mma_pads_slot)
         self.mma_pads_const = mma_pads_const
         self.mma_pads_count = int(mma_pads_count)
+        self.has_dcp_recon_kv_slot = bool(has_dcp_recon_kv_slot)
+        self.has_dcp_recon_idx_slot = bool(has_dcp_recon_idx_slot)
         self.is_aux = bool(is_aux)
         self.is_deferred_aux = bool(is_deferred_aux)
         self.fused_feedback = bool(fused_feedback)
@@ -1874,6 +1897,16 @@ class _StandardLayerStage:
         else:
             mma_pads = self.mma_pads_const
 
+        dcp_recon_kv = None
+        if self.has_dcp_recon_kv_slot:
+            dcp_recon_kv = args[pos]
+            pos += 1
+
+        dcp_recon_idx = None
+        if self.has_dcp_recon_idx_slot:
+            dcp_recon_idx = args[pos]
+            pos += 1
+
         aux_dst = None
         suffix_live = None
         if self.is_aux:
@@ -1924,6 +1957,13 @@ class _StandardLayerStage:
             layer_kw["residual_handoff"] = residual_handoff
         if mma_pads is not None:
             layer_kw["mma_pads"] = mma_pads
+        if dcp_recon_kv is not None and getattr(self.layer.attention, "dcp_prefill_recon", False):
+            need_pages = int(getattr(self.layer.attention, "dcp_recon_latent_pages", 0))
+            layer_kw["dcp_recon_kv"] = (
+                dcp_recon_kv[:need_pages] if (0 < need_pages < dcp_recon_kv.shape[0]) else dcp_recon_kv
+            )
+            if dcp_recon_idx is not None and getattr(self.layer.attention, "ratio", 0) == 1:
+                layer_kw["dcp_recon_index"] = dcp_recon_idx
         f_dst = _carry_fields(dst_bundle, cl)
         if self.out_mode == "mega_pn":
             layer_kw["mega_post_norm_out"] = (
@@ -2042,6 +2082,10 @@ def _build_standard_body_stages(
     staging_slot: str | None,
     mma_pad_specs: tuple[StageTensorSpec, ...],
     mma_pad_slot: str | None,
+    dcp_recon_kv_slot: str | None = None,
+    dcp_recon_kv_spec: StageTensorSpec | None = None,
+    dcp_recon_idx_slot: str | None = None,
+    dcp_recon_idx_spec: StageTensorSpec | None = None,
     aux_slot: str | None,
     suffix_live_slot: str | None,
     comp_rec_slot: str | None,
@@ -2139,6 +2183,12 @@ def _build_standard_body_stages(
         if mma_pad_slot is not None and mma_pad_specs:
             reads.append(mma_pad_slot)
             example_args.extend(mma_pad_specs)
+        if dcp_recon_kv_slot is not None and dcp_recon_kv_spec is not None:
+            reads.append(dcp_recon_kv_slot)
+            example_args.append(dcp_recon_kv_spec)
+        if dcp_recon_idx_slot is not None and dcp_recon_idx_spec is not None:
+            reads.append(dcp_recon_idx_slot)
+            example_args.append(dcp_recon_idx_spec)
         if is_aux and aux_slot is not None and aux_slice_spec is not None:
             col = decoder.aux_layers.index(idx)
             reads.append((aux_slot, col))
@@ -2196,8 +2246,11 @@ def _build_standard_body_stages(
             meta_layout.has_steering_scale,
             meta_layout.has_rotary_positions,
             geom_layout.has_image_mask,
+            geom_layout.has_force_newest_rows,
             sel_slot is not None,
             len(mma_pad_specs),
+            tuple(dcp_recon_kv_spec.shape) if (dcp_recon_kv_slot is not None and dcp_recon_kv_spec is not None) else (),
+            tuple(dcp_recon_idx_spec.shape) if (dcp_recon_idx_slot is not None and dcp_recon_idx_spec is not None) else (),
             bool(getattr(decoder, "fused_feedback", False)),
         )
         role = _layer_role_label(layer, is_aux=is_aux, has_next_wg=False, row_shard=False)
@@ -2220,6 +2273,8 @@ def _build_standard_body_stages(
                     has_mma_pads_slot=mma_pad_slot is not None,
                     mma_pads_const=decoder._mma_pads,
                     mma_pads_count=len(mma_pad_specs),
+                    has_dcp_recon_kv_slot=dcp_recon_kv_slot is not None and dcp_recon_kv_spec is not None,
+                    has_dcp_recon_idx_slot=dcp_recon_idx_slot is not None and dcp_recon_idx_spec is not None,
                     is_aux=is_aux,
                     is_deferred_aux=is_deferred_aux,
                     fused_feedback=bool(decoder.fused_feedback),
@@ -3444,6 +3499,7 @@ def _build_verify_or_packed_stages(
             meta_layout.has_steering_scale,
             meta_layout.has_rotary_positions,
             geom_layout.has_image_mask,
+            geom_layout.has_force_newest_rows,
             len(mma_pad_specs),
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
@@ -3497,6 +3553,7 @@ def _build_verify_or_packed_stages(
             meta_layout.has_steering_scale,
             meta_layout.has_rotary_positions,
             geom_layout.has_image_mask,
+            geom_layout.has_force_newest_rows,
             len(mma_pad_specs),
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
@@ -3640,6 +3697,7 @@ def _build_verify_or_packed_stages(
         meta_layout.has_steering_scale,
         meta_layout.has_rotary_positions,
         geom_layout.has_image_mask,
+        geom_layout.has_force_newest_rows,
         len(mma_pad_specs),
         bool(getattr(decoder, "defer_l15_engram_publish", False)),
         getattr(decoder, "_host_rows_task", None) is not None,
@@ -3790,6 +3848,8 @@ class _GenerationStemStage:
         has_candidates: bool,
         candidate_width: int,
         has_aux: bool,
+        dcp_recon_kv_shape: tuple[int, int] | None = None,
+        dcp_recon_idx_shape: tuple[int, int] | None = None,
     ):
         self.gen = gen
         self.carry_layout = carry_layout
@@ -3803,6 +3863,8 @@ class _GenerationStemStage:
         self.has_candidates = has_candidates
         self.candidate_width = candidate_width
         self.has_aux = has_aux
+        self.dcp_recon_kv_shape = dcp_recon_kv_shape
+        self.dcp_recon_idx_shape = dcp_recon_idx_shape
         self._publish_grammar = bool(
             gen.sample and getattr(gen.batch.requests, "grammar_delivery", None) is not None
         )
@@ -3861,6 +3923,10 @@ class _GenerationStemStage:
             out.append(staging)
         if mma_pads is not None:
             out.extend(mma_pads)
+        if self.dcp_recon_kv_shape is not None:
+            out.append(torch.empty(self.dcp_recon_kv_shape, dtype=torch.uint8, device=metadata.token_ids.device))
+        if self.dcp_recon_idx_shape is not None:
+            out.append(torch.empty(self.dcp_recon_idx_shape, dtype=torch.uint8, device=metadata.token_ids.device))
         out.extend(aux_tensors)
         for cons in sorted(eng_s1_by_cons):
             out.append(eng_s1_by_cons[cons])
@@ -3891,6 +3957,8 @@ class _GenerationTailStage:
         has_mma_pads_slot: bool,
         mma_pads_const,
         mma_pads_count: int,
+        has_dcp_recon_kv_slot: bool = False,
+        has_dcp_recon_idx_slot: bool = False,
         has_aux: bool,
         l39_is_aux: bool,
         l39_is_deferred_aux: bool,
@@ -3926,6 +3994,8 @@ class _GenerationTailStage:
         self.has_mma_pads_slot = bool(has_mma_pads_slot)
         self.mma_pads_const = mma_pads_const
         self.mma_pads_count = int(mma_pads_count)
+        self.has_dcp_recon_kv_slot = bool(has_dcp_recon_kv_slot)
+        self.has_dcp_recon_idx_slot = bool(has_dcp_recon_idx_slot)
         self.has_aux = bool(has_aux)
         self.l39_is_aux = bool(l39_is_aux)
         self.l39_is_deferred_aux = bool(l39_is_deferred_aux)
@@ -3963,6 +4033,16 @@ class _GenerationTailStage:
         else:
             mma_pads = self.mma_pads_const
 
+        dcp_recon_kv = None
+        if self.has_dcp_recon_kv_slot:
+            dcp_recon_kv = args[pos]
+            pos += 1
+
+        dcp_recon_idx = None
+        if self.has_dcp_recon_idx_slot:
+            dcp_recon_idx = args[pos]
+            pos += 1
+
         aux_buf = None
         suffix_live = None
         if self.has_aux:
@@ -3985,6 +4065,13 @@ class _GenerationTailStage:
             l_kw["residual_handoff"] = residual_handoff
         if mma_pads is not None:
             l_kw["mma_pads"] = mma_pads
+        if dcp_recon_kv is not None and getattr(self.last_layer.attention, "dcp_prefill_recon", False):
+            need_pages = int(getattr(self.last_layer.attention, "dcp_recon_latent_pages", 0))
+            l_kw["dcp_recon_kv"] = (
+                dcp_recon_kv[:need_pages] if (0 < need_pages < dcp_recon_kv.shape[0]) else dcp_recon_kv
+            )
+            if dcp_recon_idx is not None and getattr(self.last_layer.attention, "ratio", 0) == 1:
+                l_kw["dcp_recon_index"] = dcp_recon_idx
 
         incoming, pre_mix, _, _ = self.last_layer(
             incoming,
@@ -4259,6 +4346,7 @@ def _suffix128_boundary_writes_and_stages(
         bool(l39_is_deferred_aux),
         suffix_meta_layout.has_steering_scale,
         suffix_geom_layout.has_image_mask,
+        suffix_geom_layout.has_force_newest_rows,
         _layer_structural_signature(
             decoder.layers[last_idx],
             in_mode=last_in_mode,
@@ -4376,6 +4464,33 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             enc_has_sel = _decoder_uses_selection(enc_layers)
             enc_has_cands = _decoder_uses_candidates(enc_layers)
             enc_cand_w = _candidate_width_for_decoder(decoder) if enc_has_cands else 0
+            enc_dcp_recon_shape = (
+                tuple(decoder.dcp_recon_kv_shape)
+                if (
+                    getattr(decoder, "dcp_recon_kv_shape", None) is not None
+                    and any(getattr(layer.attention, "dcp_prefill_recon", False) for layer in enc_layers)
+                )
+                else None
+            )
+            enc_dcp_recon_spec = (
+                StageTensorSpec(enc_dcp_recon_shape, torch.uint8, dev) if enc_dcp_recon_shape is not None else None
+            )
+            enc_dcp_recon_idx_shape = (
+                tuple(decoder.dcp_recon_index_shape)
+                if (
+                    getattr(decoder, "dcp_recon_index_shape", None) is not None
+                    and any(
+                        getattr(layer.attention, "dcp_prefill_recon", False) and getattr(layer.attention, "ratio", 0) == 1
+                        for layer in enc_layers
+                    )
+                )
+                else None
+            )
+            enc_dcp_recon_idx_spec = (
+                StageTensorSpec(enc_dcp_recon_idx_shape, torch.uint8, dev)
+                if enc_dcp_recon_idx_shape is not None
+                else None
+            )
             enc_base_exclude = tuple(sorted(set(base_exclude) | {"cute_megakernel"}))
 
             stem_writes: list[tuple[str, int]] = [
@@ -4388,6 +4503,10 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 stem_writes.append(("raw_hist", 1))
             if enc_has_sel:
                 stem_writes.append(("sel", 3 if enc_has_cands else 1))
+            if enc_dcp_recon_spec is not None:
+                stem_writes.append(("dcp_recon_kv", 1))
+            if enc_dcp_recon_idx_spec is not None:
+                stem_writes.append(("dcp_recon_idx", 1))
             for cons in sorted(s1_prod_to_cons.values()):
                 stem_writes.append((f"eng_s1_{cons}", 1))
             for cons in sorted(proj_prod_to_cons.values()):
@@ -4404,9 +4523,12 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 enc_has_sel,
                 enc_has_cands,
                 enc_cand_w,
+                enc_dcp_recon_shape,
+                enc_dcp_recon_idx_shape,
                 self._meta_layout.has_steering_scale,
                 self._meta_layout.has_rotary_positions,
                 self._geom_layout.has_image_mask,
+                self._geom_layout.has_force_newest_rows,
                 getattr(decoder.table_requests, "lookahead_inputs", None) is not None,
                 getattr(decoder, "vision", None) is not None,
                 bool(getattr(decoder, "defer_l15_engram_publish", False)),
@@ -4432,6 +4554,8 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                         has_candidates=enc_has_cands,
                         candidate_width=enc_cand_w,
                         has_aux=False,
+                        dcp_recon_kv_shape=enc_dcp_recon_shape,
+                        dcp_recon_idx_shape=enc_dcp_recon_idx_shape,
                     ),
                     example_args=None,
                     variant="shared",
@@ -4455,6 +4579,10 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 staging_slot=None,
                 mma_pad_specs=(),
                 mma_pad_slot=None,
+                dcp_recon_kv_slot="dcp_recon_kv" if enc_dcp_recon_spec is not None else None,
+                dcp_recon_kv_spec=enc_dcp_recon_spec,
+                dcp_recon_idx_slot="dcp_recon_idx" if enc_dcp_recon_idx_spec is not None else None,
+                dcp_recon_idx_spec=enc_dcp_recon_idx_spec,
                 aux_slot=None,
                 suffix_live_slot=None,
                 comp_rec_slot=None,
@@ -4496,6 +4624,10 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 bndry_drop.append("raw_hist")
             if enc_has_sel:
                 bndry_drop.append("sel")
+            if enc_dcp_recon_spec is not None:
+                bndry_drop.append("dcp_recon_kv")
+            if enc_dcp_recon_idx_spec is not None:
+                bndry_drop.append("dcp_recon_idx")
             bndry_sig = (
                 "nondma_bndry",
                 tokens,
@@ -4511,8 +4643,10 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 suffix_has_aux,
                 self._meta_layout.has_steering_scale,
                 self._geom_layout.has_image_mask,
+                self._geom_layout.has_force_newest_rows,
                 self._suffix_meta_layout.has_steering_scale,
                 self._suffix_geom_layout.has_image_mask,
+                self._suffix_geom_layout.has_force_newest_rows,
             )
             stages.append(
                 CompiledStage(
@@ -4557,6 +4691,33 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             if decoder._mma_pads is None and decoder.mma_pad_layouts
             else ()
         )
+        full_dcp_recon_shape = (
+            tuple(decoder.dcp_recon_kv_shape)
+            if (
+                getattr(decoder, "dcp_recon_kv_shape", None) is not None
+                and any(getattr(layer.attention, "dcp_prefill_recon", False) for layer in decoder.layers)
+            )
+            else None
+        )
+        full_dcp_recon_spec = (
+            StageTensorSpec(full_dcp_recon_shape, torch.uint8, dev) if full_dcp_recon_shape is not None else None
+        )
+        full_dcp_recon_idx_shape = (
+            tuple(decoder.dcp_recon_index_shape)
+            if (
+                getattr(decoder, "dcp_recon_index_shape", None) is not None
+                and any(
+                    getattr(layer.attention, "dcp_prefill_recon", False) and getattr(layer.attention, "ratio", 0) == 1
+                    for layer in decoder.layers
+                )
+            )
+            else None
+        )
+        full_dcp_recon_idx_spec = (
+            StageTensorSpec(full_dcp_recon_idx_shape, torch.uint8, dev)
+            if full_dcp_recon_idx_shape is not None
+            else None
+        )
 
         stem_writes = [
             ("carry_a", carry_layout.tensor_count),
@@ -4570,6 +4731,10 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             stem_writes.append(("sel", 3 if has_cands else 1))
         if mma_pad_specs:
             stem_writes.append(("mma_pads", len(mma_pad_specs)))
+        if full_dcp_recon_spec is not None:
+            stem_writes.append(("dcp_recon_kv", 1))
+        if full_dcp_recon_idx_spec is not None:
+            stem_writes.append(("dcp_recon_idx", 1))
         if has_aux:
             stem_writes.append(("aux", 1))
         for cons in sorted(s1_prod_to_cons.values()):
@@ -4593,8 +4758,11 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             self._meta_layout.has_steering_scale,
             self._meta_layout.has_rotary_positions,
             self._geom_layout.has_image_mask,
+            self._geom_layout.has_force_newest_rows,
             getattr(decoder.table_requests, "lookahead_inputs", None) is not None,
             len(mma_pad_specs),
+            full_dcp_recon_shape,
+            full_dcp_recon_idx_shape,
             getattr(decoder, "vision", None) is not None,
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
@@ -4619,6 +4787,8 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                     has_candidates=has_cands,
                     candidate_width=cand_w,
                     has_aux=has_aux,
+                    dcp_recon_kv_shape=full_dcp_recon_shape,
+                    dcp_recon_idx_shape=full_dcp_recon_idx_shape,
                 ),
                 example_args=None,
                 variant=variant,
@@ -4643,6 +4813,10 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             staging_slot=None,
             mma_pad_specs=mma_pad_specs,
             mma_pad_slot="mma_pads" if mma_pad_specs else None,
+            dcp_recon_kv_slot="dcp_recon_kv" if full_dcp_recon_spec is not None else None,
+            dcp_recon_kv_spec=full_dcp_recon_spec,
+            dcp_recon_idx_slot="dcp_recon_idx" if full_dcp_recon_idx_spec is not None else None,
+            dcp_recon_idx_spec=full_dcp_recon_idx_spec,
             aux_slot="aux" if has_aux else None,
             suffix_live_slot=None,
             comp_rec_slot=None,
@@ -4683,6 +4857,12 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
         if mma_pad_specs:
             tail_reads.append("mma_pads")
             tail_specs.extend(mma_pad_specs)
+        if full_dcp_recon_spec is not None:
+            tail_reads.append("dcp_recon_kv")
+            tail_specs.append(full_dcp_recon_spec)
+        if full_dcp_recon_idx_spec is not None:
+            tail_reads.append("dcp_recon_idx")
+            tail_specs.append(full_dcp_recon_idx_spec)
         if has_aux:
             tail_reads.append("aux")
             n_aux = len(decoder.aux_layers)
@@ -4715,9 +4895,12 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             l39_is_aux,
             l39_is_deferred_aux,
             len(mma_pad_specs),
+            full_dcp_recon_shape,
+            full_dcp_recon_idx_shape,
             self._meta_layout.has_steering_scale,
             self._meta_layout.has_rotary_positions,
             self._geom_layout.has_image_mask,
+            self._geom_layout.has_force_newest_rows,
             _layer_structural_signature(
                 decoder.layers[last_idx],
                 in_mode=last_in_mode,
@@ -4741,6 +4924,8 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                     has_mma_pads_slot=bool(mma_pad_specs),
                     mma_pads_const=decoder._mma_pads,
                     mma_pads_count=len(mma_pad_specs),
+                    has_dcp_recon_kv_slot=full_dcp_recon_spec is not None,
+                    has_dcp_recon_idx_slot=full_dcp_recon_idx_spec is not None,
                     has_aux=has_aux,
                     l39_is_aux=l39_is_aux,
                     l39_is_deferred_aux=l39_is_deferred_aux,
@@ -5131,6 +5316,23 @@ def _unpack_engram_l1_state(args: tuple, pos: int, layout: _EngramL1PayloadLayou
     return res, cur
 
 
+def _rs_sel_rows(decoder, rs_carry_layout: _RowShardCarryLayout) -> int:
+    """Return row count for row-sharded ``rs_sel`` carry buffers.
+
+    Legacy tiled RSA DCP gathers ``half_tokens`` index queries across ranks; Active-KV
+    ``dcp_prefill_recon`` runs rank-local ``shard_tokens`` selection identical to non-DCP RSA.
+    """
+    layers = getattr(decoder, "layers", ())
+    has_recon = any(getattr(getattr(layer, "attention", None), "dcp_prefill_recon", False) for layer in layers)
+    if has_recon:
+        return int(rs_carry_layout.shard_tokens)
+    is_dcp = getattr(decoder, "dcp_context", None) is not None or any(
+        getattr(getattr(layer, "attention", None), "dcp_enabled", False)
+        for layer in layers
+    )
+    return int(rs_carry_layout.half_tokens) if is_dcp else int(rs_carry_layout.shard_tokens)
+
+
 class _RowShardStemStage:
     """Row-sharded DMA stem: ``batch.validate + batch.begin + embed + window_metadata + shard_inputs + L0``."""
 
@@ -5148,6 +5350,8 @@ class _RowShardStemStage:
         l0_early_woa_out: bool,
         eng_l1_layout: _EngramL1PayloadLayout,
         has_raw_history: bool,
+        dcp_recon_kv_shape: tuple[int, int] | None = None,
+        dcp_recon_idx_shape: tuple[int, int] | None = None,
     ):
         self.batch = gen.batch
         self.validation = gen.validation
@@ -5159,6 +5363,7 @@ class _RowShardStemStage:
         self.sequence = gen.sequence
         self.layer0 = gen.decoder.layers[0]
         self.has_image_mask = bool(geom_layout.has_image_mask)
+        self.sel_rows = _rs_sel_rows(gen.decoder, rs_carry_layout)
         self.rs_carry_layout = rs_carry_layout
         self.meta_layout = meta_layout
         self.geom_layout = geom_layout
@@ -5169,6 +5374,8 @@ class _RowShardStemStage:
         self.l0_early_woa_out = bool(l0_early_woa_out)
         self.eng_l1_layout = eng_l1_layout
         self.has_raw_history = bool(has_raw_history)
+        self.dcp_recon_kv_shape = dcp_recon_kv_shape
+        self.dcp_recon_idx_shape = dcp_recon_idx_shape
         dec = gen.decoder
         enc_count = len(dec.layers) if dec.encoder_only else int(dec.weights.config.decoder_start)
         self.enc_count = int(enc_count)
@@ -5405,10 +5612,10 @@ class _RowShardStemStage:
             if isinstance(l15_anchor, torch.Tensor) and isinstance(l15_release, torch.Tensor):
                 _engram_order_after([l15_anchor], [l15_release])
 
-        s_tok = self.rs_carry_layout.shard_tokens
+        sel_rows = self.sel_rows
         rs_sel = (
-            torch.empty((s_tok, 512), dtype=torch.int32, device=dev),
-            torch.empty((s_tok, 512), dtype=torch.int32, device=dev),
+            torch.empty((sel_rows, 512), dtype=torch.int32, device=dev),
+            torch.empty((sel_rows, 512), dtype=torch.int32, device=dev),
         )
 
         out: list[torch.Tensor] = list(rs_carry)
@@ -5425,6 +5632,10 @@ class _RowShardStemStage:
             out.extend(wg_b)
         if not self.eng_l1_layout.is_empty:
             out.extend(_pack_engram_l1_state(eng1_state, self.eng_l1_layout))
+        if self.dcp_recon_kv_shape is not None:
+            out.append(torch.empty(self.dcp_recon_kv_shape, dtype=torch.uint8, device=dev))
+        if self.dcp_recon_idx_shape is not None:
+            out.append(torch.empty(self.dcp_recon_idx_shape, dtype=torch.uint8, device=dev))
         return tuple(out)
 
 
@@ -5454,6 +5665,8 @@ class _RowShardLayerStage:
         cur_woa_waited: bool,
         early_woa_out: bool,
         eng_l1_layout: _EngramL1PayloadLayout | None,
+        has_dcp_recon_kv: bool = False,
+        has_dcp_recon_idx: bool = False,
     ):
         self.layer = layer
         self.bound_wg = bound_wg
@@ -5475,6 +5688,8 @@ class _RowShardLayerStage:
         self.cur_woa_waited = bool(cur_woa_waited)
         self.early_woa_out = bool(early_woa_out)
         self.eng_l1_layout = eng_l1_layout
+        self.has_dcp_recon_kv = bool(has_dcp_recon_kv)
+        self.has_dcp_recon_idx = bool(has_dcp_recon_idx)
 
     def __call__(self, *args):
         pos = 0
@@ -5520,6 +5735,15 @@ class _RowShardLayerStage:
         if self.eng_l1_layout is not None and not self.eng_l1_layout.is_empty:
             eng_kw, pos = _unpack_engram_l1_state(args, pos, self.eng_l1_layout)
 
+        rs_dcp_kv = None
+        if self.has_dcp_recon_kv:
+            rs_dcp_kv = args[pos]
+            pos += 1
+        rs_dcp_idx = None
+        if self.has_dcp_recon_idx:
+            rs_dcp_idx = args[pos]
+            pos += 1
+
         incoming, pre_mix = _rs_reconstruct_incoming(
             cf,
             in_mode=self.in_mode,
@@ -5541,6 +5765,13 @@ class _RowShardLayerStage:
         }
         if shard_inputs is not None:
             layer_kw["shard_inputs"] = shard_inputs
+        if rs_dcp_kv is not None and getattr(self.layer.attention, "dcp_prefill_recon", False):
+            need_pages = int(getattr(self.layer.attention, "dcp_recon_latent_pages", 0))
+            layer_kw["dcp_recon_kv"] = (
+                rs_dcp_kv[:need_pages] if (0 < need_pages < rs_dcp_kv.shape[0]) else rs_dcp_kv
+            )
+            if rs_dcp_idx is not None and getattr(self.layer.attention, "ratio", 0) == 1:
+                layer_kw["dcp_recon_index"] = rs_dcp_idx
         if self.has_wg:
             layer_kw.update(
                 weight_gather=self.bound_wg,
@@ -5609,6 +5840,8 @@ class _RowShardEngramPairStage:
         engram_project_a,
         expected_chunks_b: int,
         use_gather_b: bool,
+        has_dcp_recon_kv: bool = False,
+        has_dcp_recon_idx: bool = False,
     ):
         self.layer_a = layer_a
         self.layer_b = layer_b
@@ -5638,6 +5871,8 @@ class _RowShardEngramPairStage:
         self.engram_project_a = engram_project_a
         self.expected_chunks_b = int(expected_chunks_b)
         self.use_gather_b = bool(use_gather_b)
+        self.has_dcp_recon_kv = bool(has_dcp_recon_kv)
+        self.has_dcp_recon_idx = bool(has_dcp_recon_idx)
 
     def __call__(self, *args):
         pos = 0
@@ -5664,6 +5899,15 @@ class _RowShardEngramPairStage:
             pos += wg_len
             mid_wg = args[pos : pos + wg_len]
             pos += wg_len
+
+        rs_dcp_kv = None
+        if self.has_dcp_recon_kv:
+            rs_dcp_kv = args[pos]
+            pos += 1
+        rs_dcp_idx = None
+        if self.has_dcp_recon_idx:
+            rs_dcp_idx = args[pos]
+            pos += 1
 
         incoming, pre_mix = _rs_reconstruct_incoming(
             cf,
@@ -5708,6 +5952,13 @@ class _RowShardEngramPairStage:
         }
         if shard_inputs is not None:
             kw_a["shard_inputs"] = shard_inputs
+        if rs_dcp_kv is not None and getattr(self.layer_a.attention, "dcp_prefill_recon", False):
+            need_pages_a = int(getattr(self.layer_a.attention, "dcp_recon_latent_pages", 0))
+            kw_a["dcp_recon_kv"] = (
+                rs_dcp_kv[:need_pages_a] if (0 < need_pages_a < rs_dcp_kv.shape[0]) else rs_dcp_kv
+            )
+            if rs_dcp_idx is not None and getattr(self.layer_a.attention, "ratio", 0) == 1:
+                kw_a["dcp_recon_index"] = rs_dcp_idx
         if ffn_eng_a:
             kw_a["ffn_engram_overlaps"] = ffn_eng_a
         if ffn_pw_a:
@@ -5757,6 +6008,13 @@ class _RowShardEngramPairStage:
         }
         if shard_inputs is not None:
             kw_b["shard_inputs"] = shard_inputs
+        if rs_dcp_kv is not None and getattr(self.layer_b.attention, "dcp_prefill_recon", False):
+            need_pages_b = int(getattr(self.layer_b.attention, "dcp_recon_latent_pages", 0))
+            kw_b["dcp_recon_kv"] = (
+                rs_dcp_kv[:need_pages_b] if (0 < need_pages_b < rs_dcp_kv.shape[0]) else rs_dcp_kv
+            )
+            if rs_dcp_idx is not None and getattr(self.layer_b.attention, "ratio", 0) == 1:
+                kw_b["dcp_recon_index"] = rs_dcp_idx
         if "projected" in eng_state:
             kw_b["engram_projected"] = eng_state["projected"]
         elif self.use_gather_b:
@@ -6042,6 +6300,16 @@ class _RowShardMonolithicEncoderBoundaryStage:
             c: {"partial": None, "chunks": [], "proj_weight_chunks": [], "expected_chunks": decoder.engram_consumers[c][0]}
             for c in decoder.engram_consumers
         }
+        dcp_recon_kv = (
+            torch.empty(decoder.dcp_recon_kv_shape, dtype=torch.uint8, device=dev)
+            if getattr(decoder, "dcp_recon_kv_shape", None) is not None
+            else None
+        )
+        dcp_recon_suffix_index = (
+            torch.empty(decoder.dcp_recon_index_shape, dtype=torch.uint8, device=dev)
+            if getattr(decoder, "dcp_recon_index_shape", None) is not None
+            else None
+        )
         for index in range(decoder_start):
             layer = decoder.layers[index]
             engram_projected = engram_gathered = engram_proj_weight_chunks = engram_prefetched_blk0 = engram_prefetched_blk1 = None
@@ -6077,6 +6345,13 @@ class _RowShardMonolithicEncoderBoundaryStage:
                 layer_kw["engram_prefetched_blk0"] = engram_prefetched_blk0
             if engram_prefetched_blk1 is not None:
                 layer_kw["engram_prefetched_blk1"] = engram_prefetched_blk1
+            if dcp_recon_kv is not None and getattr(layer.attention, "dcp_prefill_recon", False):
+                need_pages = int(getattr(layer.attention, "dcp_recon_latent_pages", 0))
+                layer_kw["dcp_recon_kv"] = (
+                    dcp_recon_kv[:need_pages] if (0 < need_pages < dcp_recon_kv.shape[0]) else dcp_recon_kv
+                )
+                if dcp_recon_suffix_index is not None and getattr(layer.attention, "ratio", 0) == 1:
+                    layer_kw["dcp_recon_index"] = dcp_recon_suffix_index
             engram_project = (
                 (decoder.engram_projects[index][1], engram_states[decoder.engram_projects[index][0]])
                 if index in decoder.engram_projects
@@ -6266,8 +6541,10 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 suffix_has_aux,
                 self._meta_layout.has_steering_scale,
                 self._geom_layout.has_image_mask,
+                self._geom_layout.has_force_newest_rows,
                 self._suffix_meta_layout.has_steering_scale,
                 self._suffix_geom_layout.has_image_mask,
+                self._suffix_geom_layout.has_force_newest_rows,
             )
             mono_stage = CompiledStage(
                 key=f"ds41_rs_mono_enc_c{tokens}_{_short_sig_tag(mono_sig)}",
@@ -6346,6 +6623,27 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
         raw_hist_spec = _raw_history_spec(decoder, self._meta_layout.rows, dev)
         eng_l1_layout, eng_l1_specs = _infer_engram_l1_layout(decoder, dev, policy=self._policy)
         l0_out_mode = _row_shard_out_mode(enc_layers[0])
+        rs_dcp_kv_shape = (
+            tuple(decoder.dcp_recon_kv_shape)
+            if (
+                getattr(decoder, "dcp_recon_kv_shape", None) is not None
+                and any(getattr(layer.attention, "dcp_prefill_recon", False) for layer in enc_layers)
+            )
+            else None
+        )
+        rs_dcp_kv_spec = StageTensorSpec(rs_dcp_kv_shape, torch.uint8, dev) if rs_dcp_kv_shape is not None else None
+        rs_dcp_idx_shape = (
+            tuple(decoder.dcp_recon_index_shape)
+            if (
+                getattr(decoder, "dcp_recon_index_shape", None) is not None
+                and any(
+                    getattr(layer.attention, "dcp_prefill_recon", False) and getattr(layer.attention, "ratio", 0) == 1
+                    for layer in enc_layers
+                )
+            )
+            else None
+        )
+        rs_dcp_idx_spec = StageTensorSpec(rs_dcp_idx_shape, torch.uint8, dev) if rs_dcp_idx_shape is not None else None
 
         has_lookahead = getattr(decoder.table_requests, "lookahead_inputs", None) is not None
         stem_writes: list[tuple[str, int]] = [
@@ -6364,6 +6662,10 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             stem_writes.append(("wg_b", len(wg_specs)))
         if not eng_l1_layout.is_empty:
             stem_writes.append(("eng_l1", eng_l1_layout.tensor_count))
+        if rs_dcp_kv_spec is not None:
+            stem_writes.append(("rs_dcp_kv", 1))
+        if rs_dcp_idx_spec is not None:
+            stem_writes.append(("rs_dcp_idx", 1))
 
         stem_sig = (
             "rs_stem",
@@ -6385,6 +6687,10 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             raw_hist_spec is not None,
             self._meta_layout.has_steering_scale,
             self._geom_layout.has_image_mask,
+            self._geom_layout.has_force_newest_rows,
+            _rs_sel_rows(decoder, rs_carry_layout),
+            rs_dcp_kv_shape,
+            rs_dcp_idx_shape,
             _layer_structural_signature(
                 enc_layers[0],
                 in_mode="rs_two",
@@ -6408,6 +6714,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     l0_early_woa_out=early_woa_modes[0] != "none",
                     eng_l1_layout=eng_l1_layout,
                     has_raw_history=raw_hist_spec is not None,
+                    dcp_recon_kv_shape=rs_dcp_kv_shape,
+                    dcp_recon_idx_shape=rs_dcp_idx_shape,
                 ),
                 example_args=None,
                 variant=enc_variant,
@@ -6420,9 +6728,10 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
         meta_specs = self._meta_layout.specs()
         geom_specs = self._geom_layout.specs()
         shard_specs = () if self._shard_layout is None else self._shard_layout.specs()
+        sel_rows = _rs_sel_rows(decoder, rs_carry_layout)
         sel_specs = (
-            StageTensorSpec((rs_carry_layout.shard_tokens, 512), torch.int32, dev),
-            StageTensorSpec((rs_carry_layout.shard_tokens, 512), torch.int32, dev),
+            StageTensorSpec((sel_rows, 512), torch.int32, dev),
+            StageTensorSpec((sel_rows, 512), torch.int32, dev),
         )
         wg_tok_spec = StageTensorSpec((1,), torch.int32, dev)
 
@@ -6471,6 +6780,12 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     ex_args.extend([wg_tok_spec, *wg_specs, *wg_specs])
                     if next_idx_b is None:
                         drop_slots.extend(["wg_tok", "wg_a", "wg_b"])
+                if rs_dcp_kv_spec is not None:
+                    reads.append("rs_dcp_kv")
+                    ex_args.append(rs_dcp_kv_spec)
+                if rs_dcp_idx_spec is not None:
+                    reads.append("rs_dcp_idx")
+                    ex_args.append(rs_dcp_idx_spec)
 
                 sig_a = _layer_structural_signature(
                     layer_a,
@@ -6507,6 +6822,10 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     rs_carry_layout.uses_non_zero_copy_paced,
                     self._meta_layout.has_steering_scale,
                     self._geom_layout.has_image_mask,
+                    self._geom_layout.has_force_newest_rows,
+                    sel_rows,
+                    rs_dcp_kv_shape,
+                    rs_dcp_idx_shape,
                     self._shard_layout is not None,
                     wg_alloc_woa,
                     sig_a,
@@ -6563,6 +6882,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                             engram_project_a=eng_proj_a,
                             expected_chunks_b=exp_chunks,
                             use_gather_b=use_gather,
+                            has_dcp_recon_kv=rs_dcp_kv_spec is not None,
+                            has_dcp_recon_idx=rs_dcp_idx_spec is not None,
                         ),
                         example_args=tuple(ex_args),
                         variant=enc_variant,
@@ -6607,6 +6928,12 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 reads.append("eng_l1")
                 ex_args.extend(eng_l1_specs)
                 drop_slots.append("eng_l1")
+            if rs_dcp_kv_spec is not None:
+                reads.append("rs_dcp_kv")
+                ex_args.append(rs_dcp_kv_spec)
+            if rs_dcp_idx_spec is not None:
+                reads.append("rs_dcp_idx")
+                ex_args.append(rs_dcp_idx_spec)
 
             sig = (
                 *_layer_structural_signature(
@@ -6627,6 +6954,10 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 rs_carry_layout.uses_non_zero_copy_paced,
                 self._meta_layout.has_steering_scale,
                 self._geom_layout.has_image_mask,
+                self._geom_layout.has_force_newest_rows,
+                sel_rows,
+                rs_dcp_kv_shape,
+                rs_dcp_idx_shape,
                 self._shard_layout is not None,
                 wg_alloc_woa,
             )
@@ -6656,6 +6987,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                         cur_woa_waited=(in_woa == "rep"),
                         early_woa_out=(out_woa != "none"),
                         eng_l1_layout=eng_l1_layout if has_eng_l1 else None,
+                        has_dcp_recon_kv=rs_dcp_kv_spec is not None,
+                        has_dcp_recon_idx=rs_dcp_idx_spec is not None,
                     ),
                     example_args=tuple(ex_args),
                     variant=enc_variant,
@@ -6680,6 +7013,10 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             drop_all_enc.append("rs_shard")
         if raw_hist_spec is not None:
             drop_all_enc.append("rs_raw_hist")
+        if rs_dcp_kv_spec is not None:
+            drop_all_enc.append("rs_dcp_kv")
+        if rs_dcp_idx_spec is not None:
+            drop_all_enc.append("rs_dcp_idx")
 
         if decoder.encoder_only:
             enc_tail_sig = (
@@ -6696,6 +7033,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 raw_hist_spec is not None,
                 self._meta_layout.has_steering_scale,
                 self._geom_layout.has_image_mask,
+                self._geom_layout.has_force_newest_rows,
             )
             stages.append(
                 CompiledStage(
@@ -6756,8 +7094,10 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             suffix_has_aux,
             self._meta_layout.has_steering_scale,
             self._geom_layout.has_image_mask,
+            self._geom_layout.has_force_newest_rows,
             self._suffix_meta_layout.has_steering_scale,
             self._suffix_geom_layout.has_image_mask,
+            self._suffix_geom_layout.has_force_newest_rows,
         )
         stages.append(
             CompiledStage(

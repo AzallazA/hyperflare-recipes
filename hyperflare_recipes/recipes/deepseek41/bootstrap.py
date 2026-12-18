@@ -2863,11 +2863,6 @@ def _prepare_rank_impl(
     if config.sm103 is not None:
         return _prepare_reference_rank(snapshot, config, rank=rank, group=group,
                                        progress=progress, core_storage=core_storage)
-    if config.dcp and "dcp_context" not in inspect.signature(PreparedDecoder.__init__).parameters:
-        raise NotImplementedError(
-            "DeepSeek V4.1 --dcp requires decoder/attention DCP wiring "
-            "(hyperflare-recipes#507 and #508)"
-        )
     if core_storage is None:
         raise ValueError("DeepSeek preparation requires core storage")
     snapshot = Path(snapshot).resolve()

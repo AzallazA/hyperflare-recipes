@@ -109,9 +109,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
-  - `--dcp` / `--dcp-degree N` *(plumbing only; end-to-end execution is
-    designed, not implemented until attention, decoder, and staged-compilation
-    consumer wiring lands)*: opt-in grouped-superpage decode context
+  - `--dcp` / `--dcp-degree N`: opt-in grouped-superpage decode context
     parallelism (`D in {2, 3, 4}`, `1` to disable; `page_tokens = 128 * D` with
     `GROUP_TOKENS = 16` chunk interleaving and `tokens_per_record = ratio * D`).
     Uses opt-in `--dcp` / `--dcp-degree` (default off) rather than shared
@@ -120,8 +118,9 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     TP2/TP3/TP4 Target + DSpark only (`--dcp-degree` must divide TP world size,
     e.g. `2` or `4` on TP4; rejects DFly2, SM103, and cross-host RoCE). Context
     must be aligned to `128 * D` (e.g. `1,048,320` for `D=3`), and
-    `staged_row_shard_max_tokens` is set to `0` under DCP. Remaining wiring and
-    topology qualification items are tracked in [docs/TODO.txt](../TODO.txt).
+    `staged_row_shard_max_tokens` is set to `0` under DCP. Remaining topology
+    qualification (TP2/TP4 DCP2/4, EXL3/TrellisMX DCP) is tracked in
+    [docs/TODO.txt](../TODO.txt).
 - **SM120 TP3 / TP4 and TrellisMX status (implemented, pending locked-environment qualification):**
   On single-host SM120 PCIe, `DeepSeek41TP3Policy` implements typed, frozen
   placement/schedule/fusion policies derived from hardware topology and explicit
