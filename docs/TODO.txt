@@ -673,3 +673,10 @@
     effort and local replacement inspection, are qualified). Close when SM121
     and SM103 pass numerical parity and serving checks and
     `docs/models/qwen38.md` records the result.
+
+[ ] Complete DeepSeek-V4.1 grouped-superpage DCP runtime integration and
+    exported-core qualification (`#498 -> #501 -> #505 -> #506 -> #507 -> #508`,
+    with `#502` merged on `main` and companion `local-inference-lab/flashinfer`
+    `#578/#579/#580/#581/#586` merged on `flashinfer@main`); close once wired
+    DCP export and native serving pass parity checks on supported SM120
+    topologies.
