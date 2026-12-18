@@ -2919,3 +2919,804 @@ def test_prepared_dcp_topk_multi_tile_real_owner_topk_end_to_end(monkeypatch):
         assert tuple(outputs[r].shape) == (rows, topk)
         assert torch.equal(outputs[r].sort(dim=1).values, expected_ref.sort(dim=1).values)
 
+
+# ---------------------------------------------------------------------------
+# 4. Contract, CLI Parameters, Policy & Bootstrap Wiring
+# ---------------------------------------------------------------------------
+
+
+def test_contract_prepare_dcp3_vs_non_dcp():
+    from ignition.preparation.execution import GraphSignature
+
+    from hyperflare_recipes.recipes.deepseek41 import contract as ds41_contract
+    from hyperflare_recipes.recipes.deepseek41 import pool as ds41_pool
+
+    ratios = [0] * 40
+    for layer in (2, 8, 14):
+        ratios[layer] = 2
+    ratios[20] = 1
+
+    pages = {}
+    buffers = {
+        "state_pool": torch.zeros((4, 64), dtype=torch.uint8),
+        "request_pending_token": torch.zeros((4,), dtype=torch.int64),
+        "page_tables": torch.zeros((4, 8), dtype=torch.int32),
+    }
+    for layer in (2, 8, 14):
+        t_lat = torch.zeros((4, 64, 288), dtype=torch.uint8)
+        t_idx = torch.zeros((4, 64, 68), dtype=torch.uint8)
+        pages[f"layer{layer}.latent_page"] = t_lat
+        pages[f"layer{layer}.index_page"] = t_idx
+        buffers[f"cache.layer{layer}.latent_page"] = t_lat
+        buffers[f"cache.layer{layer}.index_page"] = t_idx
+    t_lat20 = torch.zeros((4, 128, 288), dtype=torch.uint8)
+    t_idx20 = torch.zeros((4, 128, 68), dtype=torch.uint8)
+    pages["layer20.latent_page"] = t_lat20
+    pages["layer20.index_page"] = t_idx20
+    buffers["cache.layer20.latent_page"] = t_lat20
+    buffers["cache.layer20.index_page"] = t_idx20
+
+    class _MockLayout:
+        row_bytes = 64
+
+        def region(self, name):
+            assert name == "consumed_tokens"
+            return SimpleNamespace(offset=0, nbytes=8)
+
+        def iter_regions(self):
+            return ()
+
+    pool = SimpleNamespace(
+        pages=pages,
+        config=SimpleNamespace(text={"compress_ratios": ratios}),
+        layout=_MockLayout(),
+    )
+    sigs = {
+        "decode1": GraphSignature("decode", 1, 1, ("request_state_rows",)),
+    }
+
+    c_dcp = ds41_contract.prepare(sigs, buffers, pool, image_slots=0, page_tokens=384, draft_lag=0, dcp_degree=3)
+    assert c_dcp["cache"]["page_tokens"] == 384
+    by_buf = {r["storage"]["buffer"]: r["tokens_per_record"] for r in c_dcp["cache"]["regions"]}
+    for layer in (2, 8, 14):
+        assert by_buf[f"cache.layer{layer}.latent_page"] == 6
+        assert by_buf[f"cache.layer{layer}.index_page"] == 6
+    assert by_buf["cache.layer20.latent_page"] == 3
+    assert by_buf["cache.layer20.index_page"] == 3
+
+    c_std = ds41_contract.prepare(sigs, buffers, pool, image_slots=0, page_tokens=128, draft_lag=0)
+    assert c_std["cache"]["page_tokens"] == 128
+    by_buf_std = {r["storage"]["buffer"]: r["tokens_per_record"] for r in c_std["cache"]["regions"]}
+    for layer in (2, 8, 14):
+        assert by_buf_std[f"cache.layer{layer}.latent_page"] == 2
+    assert by_buf_std["cache.layer20.latent_page"] == 1
+
+    with pytest.raises(ValueError, match="PAGE_TOKENS"):
+        ds41_contract.prepare(sigs, buffers, pool, image_slots=0, page_tokens=128, draft_lag=0, dcp_degree=3)
+
+    from hyperflare_recipes.recipes.deepseek41 import tp3_policy as ds41_policy
+
+    assert ds41_pool.PAGE_TOKENS is ds41_policy.LOCAL_PAGE_TOKENS
+    assert ds41_pool.PAGE_TOKENS == 128
+    mock_cfg = SimpleNamespace(
+        text={"compress_ratios": ratios},
+        sources=tuple(
+            SimpleNamespace(layer=layer, ratio=ratios[layer], records=(lambda n, r=ratios[layer]: n // r))
+            for layer in (2, 8, 14, 20)
+        ),
+    )
+    assert ds41_pool.page_bytes(mock_cfg) == 113920
+
+
+def test_parameters_dcp_alignment_and_fail_closed():
+    from ignition.parameters import ParameterContext, SpeculationParameters
+    from ignition.planning import UsageError
+
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy
+
+    sm120_3 = tuple(SimpleNamespace(capability=(12, 0), total_bytes=96 << 30) for _ in range(3))
+    sm120_4 = tuple(SimpleNamespace(capability=(12, 0), total_bytes=96 << 30) for _ in range(4))
+    sm120_6 = tuple(SimpleNamespace(capability=(12, 0)) for _ in range(6))
+    ctx3 = ParameterContext(world_size=3, gpus=sm120_3)
+    ctx4 = ParameterContext(world_size=4, gpus=sm120_4)
+    ctx6 = ParameterContext(world_size=6, gpus=sm120_6)
+    params = DeepSeek41Parameters(dcp=True)
+    assert params.effective_dcp_degree(3) == 3
+    assert params.effective_dcp_degree(4) == 4
+    assert params.adjust_page_tokens(128, ctx3) == 384
+    assert params.adjust_page_tokens(128, ctx4) == 512
+    assert params.adjust_context(1048576, ctx3) == 1048320
+    assert params.adjust_context(1048576, ctx4) == 1048576
+    assert params.adjust_context(262144, ctx3) == 261888
+    assert params.adjust_context(131072, ctx3) == 130944
+    assert params.filter_world_sizes((1, 2, 3, 4, 6), ctx3) == (3, 4)
+
+    # Context smaller than one DCP superpage fails closed instead of rounding down to 0.
+    with pytest.raises(UsageError, match="at least one DCP superpage"):
+        params.adjust_context(256, ctx3)
+
+    # resolve_policy() with world_size=None aligns default world with dcp_degree;
+    # effective_dcp_degree(None) fails closed for direct callers, while adjust_page_tokens /
+    # adjust_context tolerate unresolved world_size=None during topology planning.
+    with pytest.raises(UsageError, match="requires a known TP world size"):
+        params.effective_dcp_degree(None)
+    ctx_none = ParameterContext(world_size=None, gpus=sm120_3)
+    assert params.adjust_page_tokens(128, ctx_none) == 128
+    assert params.adjust_context(262144, ctx_none) == 262144
+    # Explicit dcp_degree still resolves even when world_size=None.
+    assert DeepSeek41Parameters(dcp_degree=3).adjust_page_tokens(128, ctx_none) == 384
+    assert DeepSeek41Parameters(dcp_degree=3).adjust_context(262144, ctx_none) == 261888
+
+    # End-to-end Ignition planning.plan / planning.fit with bare dcp=True (unresolved world_size probe).
+    from dataclasses import replace as _replace_dc
+    from ignition import planning
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+
+    gpus_sm120_3 = tuple(
+        planning.Gpu(i, "RTX PRO 6000", f"GPU-{i}", 96 << 30, 95 << 30, (12, 0))
+        for i in range(3)
+    )
+    dcp_plan_params = _replace_dc(
+        RECIPE.parameters,
+        dcp=True,
+        max_concurrency=1,
+        prefill_chunk=384,
+        speculation=None,
+    )
+    planned = planning.plan(
+        RECIPE,
+        RECIPE.checkpoints[0],
+        gpus_sm120_3,
+        parameters=dcp_plan_params,
+        reserve_bytes=0,
+    )
+    assert len(planned.gpus) == 3
+    assert planned.page_tokens == 384
+    assert planned.context % 384 == 0 and planned.context > 0
+    fitted = planning.fit(
+        RECIPE,
+        RECIPE.checkpoints[0],
+        gpus_sm120_3,
+        parameters=dcp_plan_params,
+        reserve_bytes=0,
+    )
+    assert len(fitted.gpus) == 3
+    assert fitted.page_tokens == 384
+    assert fitted.context % 384 == 0 and fitted.context > 0
+
+    pol_d3 = DeepSeek41Parameters(dcp_degree=3).resolve_policy()
+    assert pol_d3.world_size == 3 and pol_d3.dcp_degree == 3
+    pol_dcp_true = DeepSeek41Parameters(dcp=True).resolve_policy()
+    assert pol_dcp_true.world_size == 4 and pol_dcp_true.dcp_degree == 4
+    pol_d2 = DeepSeek41Parameters(dcp_degree=2).resolve_policy()
+    assert pol_d2.world_size == 2 and pol_d2.dcp_degree == 2
+
+    # Non-uniform row_shard_weights under RSA + DCP fail closed in DeepSeek41TP3Policy.
+    from dataclasses import replace
+
+    pol_rsa_dcp = DeepSeek41TP3Policy.resolve(world_size=3, dcp=True, row_shard_attention=True)
+    with pytest.raises(ValueError, match="uniform row_shard_weights"):
+        replace(
+            pol_rsa_dcp,
+            prefill=replace(pol_rsa_dcp.prefill, row_shard_weights=(2, 1, 1)),
+        )
+
+    # dcp_degree=1 consistently disables DCP in both recipe.py and tp3_policy.py.
+    pol_off = DeepSeek41TP3Policy.resolve(world_size=3, dcp=True, dcp_degree=1)
+    assert pol_off.dcp_degree == 1
+
+    # Contradictory explicit CLI combinations fail closed (both synthetic explicit_flags and real argparse CLI).
+    import argparse
+
+    from ignition.parameters import explicit_flags_from_args
+
+    def _parse_and_validate_cli(argv: list[str], *, world_size: int, gpus: tuple) -> None:
+        parser = argparse.ArgumentParser()
+        base_params = DeepSeek41Parameters()
+        parse_ctx = ParameterContext(world_size=world_size, gpus=gpus)
+        base_params.add_arguments(parser, parse_ctx)
+        ns = parser.parse_args(argv)
+        parsed = base_params.resolve(ns, None, "deepseek41", parse_ctx)
+        explicit = explicit_flags_from_args(ns)
+        parsed.validate(ParameterContext(world_size=world_size, gpus=gpus, explicit_flags=explicit))
+
+    with pytest.raises(UsageError, match="--no-dcp"):
+        _parse_and_validate_cli(["--no-dcp", "--dcp-degree", "2"], world_size=4, gpus=sm120_4)
+    with pytest.raises(UsageError, match="--dcp-degree 1"):
+        _parse_and_validate_cli(["--dcp", "--dcp-degree", "1"], world_size=3, gpus=sm120_3)
+    with pytest.raises(UsageError, match="--no-dcp"):
+        DeepSeek41Parameters(dcp=False, dcp_degree=2).validate(
+            ParameterContext(world_size=4, gpus=sm120_4, explicit_flags=frozenset({"--no-dcp"}))
+        )
+    with pytest.raises(UsageError, match="--dcp-degree 1"):
+        DeepSeek41Parameters(dcp=True, dcp_degree=1).validate(
+            ParameterContext(world_size=3, gpus=sm120_3, explicit_flags=frozenset({"--dcp"}))
+        )
+
+    params.validate(ctx3)
+    params.validate(ctx4)
+
+    with pytest.raises((UsageError, ValueError), match="TP in \\(2, 3, 4\\)"):
+        params.validate(ctx6)
+
+    dfly_params = DeepSeek41Parameters(
+        dcp=True,
+        speculation=SpeculationParameters(method="dfly2", draft_tokens=5, max_draft_tokens=7),
+    )
+    with pytest.raises((UsageError, ValueError), match="DFly2"):
+        dfly_params.validate(ctx3)
+
+    explicit_ctx = ParameterContext(world_size=3, gpus=(0, 1, 2), explicit_flags=frozenset({"context"}))
+    assert params.adjust_context(261888, explicit_ctx) == 261888
+
+    assert "DCP=3" in params.status_parts(ctx3)
+    assert "DCP=2" in DeepSeek41Parameters(dcp_degree=2).status_parts(ctx4)
+    assert not any("DCP" in part for part in DeepSeek41Parameters(dcp=True, dcp_degree=1).status_parts(ctx3))
+
+    base = DeepSeek41Parameters()
+    assert base.dcp is False
+    assert base.effective_dcp_degree(3) == 1
+    assert base.adjust_page_tokens(128, ctx3) == 128
+    assert base.adjust_context(1048576, ctx3) == 1048576
+
+    # Deferred validate_dcp_topology returns None, and DeepSeek41TP3Policy rejects invalid dcp_degree.
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import validate_dcp_topology
+
+    assert validate_dcp_topology(dcp=True, dcp_degree=None, world_size=None) is None
+    with pytest.raises(ValueError, match="DCP degree must be 1, 2, 3, or 4"):
+        replace(pol_d3, dcp_degree=0)
+    with pytest.raises(ValueError, match="DCP degree must be 1, 2, 3, or 4"):
+        replace(pol_d3, dcp_degree=5)
+    with pytest.raises(TypeError, match="dcp_degree must be an integer"):
+        replace(pol_d3, dcp_degree=True)
+
+    # manifest_parameters and to_dict normalize effective DCP representation across equivalent CLI forms.
+    def _dcp_manifest(p: DeepSeek41Parameters, ctx: ParameterContext) -> dict[str, object]:
+        return {k: (s, v) for k, s, v in p.manifest_parameters(ctx) if k in ("dcp", "dcp_degree")}
+
+    m_dcp_flag = _dcp_manifest(DeepSeek41Parameters(dcp=True), ctx3)
+    m_dcp_deg = _dcp_manifest(DeepSeek41Parameters(dcp_degree=3), ctx3)
+    m_dcp_both = _dcp_manifest(DeepSeek41Parameters(dcp=True, dcp_degree=3), ctx3)
+    assert m_dcp_flag == m_dcp_deg == m_dcp_both
+    assert m_dcp_flag["dcp"][1] is True
+    assert m_dcp_flag["dcp_degree"][1] == 3
+    assert DeepSeek41Parameters(dcp=True).to_dict(ctx3) == DeepSeek41Parameters(dcp_degree=3).to_dict(ctx3)
+    assert DeepSeek41Parameters(dcp_degree=2).manifest_parameters(ctx4) == (
+        DeepSeek41Parameters(dcp=True, dcp_degree=2).manifest_parameters(ctx4)
+    )
+    m_default = _dcp_manifest(DeepSeek41Parameters(), ctx3)
+    m_deg1 = _dcp_manifest(DeepSeek41Parameters(dcp_degree=1), ctx3)
+    assert m_default == m_deg1
+    assert set(m_default) == {"dcp"} and m_default["dcp"][1] is False
+    assert DeepSeek41Parameters().to_dict(ctx3) == DeepSeek41Parameters(dcp_degree=1).to_dict(ctx3)
+
+    # Unvalidated world_size=6 in to_dict and unresolved world_size=None in manifest_parameters
+    # both guard dcp_world in SUPPORTED_DCP_DEGREES consistently.
+    assert DeepSeek41Parameters(dcp=True).to_dict(ctx6)["dcp"] is True
+    assert DeepSeek41Parameters(dcp=True).to_dict(ctx6)["dcp_degree"] is None
+    m_unresolved = _dcp_manifest(DeepSeek41Parameters(dcp=True), ctx_none)
+    assert set(m_unresolved) == {"dcp"} and m_unresolved["dcp"][1] is True
+
+    # Shared is_dcp_roce_topology helper matches multi-host, explicit RoCE, and all-SM121 rules.
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import is_dcp_roce_topology
+
+    assert is_dcp_roce_topology(spans_hosts=True) is True
+    assert is_dcp_roce_topology(roce_ring="0-1") is True
+    assert is_dcp_roce_topology(roce_chain="0-1") is True
+    assert is_dcp_roce_topology(capabilities=((12, 1), (12, 1))) is True
+    assert is_dcp_roce_topology(capabilities=((12, 0), (12, 0), (12, 0))) is False
+    assert is_dcp_roce_topology(capabilities=()) is False
+
+
+def test_validate_dcp_admission_probes_b12x_availability(monkeypatch):
+    """DeepSeek41Parameters.validate() fails closed with UsageError when required b12x DCP modules are absent."""
+    import dataclasses
+    import sys
+    import types
+
+    from ignition.parameters import ParameterContext
+    from ignition.planning import UsageError
+
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
+
+    sm120_3 = tuple(SimpleNamespace(capability=(12, 0), total_bytes=96 << 30) for _ in range(3))
+    ctx3 = ParameterContext(world_size=3, gpus=sm120_3)
+    params_dcp = DeepSeek41Parameters(dcp=True)
+    params_off = DeepSeek41Parameters(dcp=False)
+
+    # Stock flashinfer@main has all 4 PCIe DCP modules and dsa_indexer DCP extensions.
+    params_dcp.validate(ctx3)
+
+    for mod_name in (
+        "b12x.comm.pcie.pcie_dcp_kv_gather",
+        "b12x.comm.pcie.pcie_dcp_topk",
+        "b12x.comm.pcie.pcie_sm_allgather",
+        "b12x.comm.pcie.pcie_dcp_kv_reconstruct",
+    ):
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, mod_name, None)
+            with pytest.raises(UsageError, match=mod_name):
+                params_dcp.validate(ctx3)
+            # Non-DCP validation does not require DCP b12x modules.
+            params_off.validate(ctx3)
+
+    # Missing DYNAMIC_DCP_KV_RECONSTRUCT capability on PCIeDCPKVReconstruct fails closed.
+    with monkeypatch.context() as mp:
+        stub_recon = types.ModuleType("b12x.comm.pcie.pcie_dcp_kv_reconstruct")
+        stub_recon.PCIeDCPKVReconstruct = type("PCIeDCPKVReconstruct", (), {"DYNAMIC_DCP_KV_RECONSTRUCT": False})
+        mp.setitem(sys.modules, "b12x.comm.pcie.pcie_dcp_kv_reconstruct", stub_recon)
+        with pytest.raises(UsageError, match="DYNAMIC_DCP_KV_RECONSTRUCT"):
+            params_dcp.validate(ctx3)
+
+    # Missing b12x.attention.dsa_indexer DCP Caps fields or bind kwargs fails closed.
+    with monkeypatch.context() as mp:
+        stub_dsa = types.ModuleType("b12x.attention.dsa_indexer")
+
+        @dataclasses.dataclass
+        class _OldCaps:
+            output_scores: bool = False
+
+        def _old_bind(query, weights, cache):
+            return None
+
+        stub_dsa.Caps = _OldCaps
+        stub_dsa.bind = _old_bind
+        mp.setitem(sys.modules, "b12x.attention.dsa_indexer", stub_dsa)
+        with pytest.raises(UsageError, match="dsa_indexer"):
+            params_dcp.validate(ctx3)
+
+    # Single-sourced load_dcp_b12x_module fails closed on missing module or missing attributes.
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import load_dcp_b12x_module
+
+    with monkeypatch.context() as mp:
+        stub_partial = types.ModuleType("b12x.comm.pcie.pcie_dcp_topk")
+        mp.setitem(sys.modules, "b12x.comm.pcie.pcie_dcp_topk", stub_partial)
+        with pytest.raises(RuntimeError, match="_SIGNAL_BYTES"):
+            load_dcp_b12x_module("b12x.comm.pcie.pcie_dcp_topk", "_candidate_staging_layout", "_SIGNAL_BYTES")
+
+
+def test_preparation_config_dcp_alignment_and_guards():
+    from ignition.parameters import SpeculationParameters
+
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy
+
+    cfg = PreparationConfig(
+        parameters=DeepSeek41Parameters(dcp=True, prefill_chunk=4096),
+        devices=(0, 1, 2),
+        context=1048320,
+    )
+    assert cfg.dcp is True
+    assert cfg.dcp_degree == 3
+    assert cfg.page_tokens == 384
+    assert cfg.policy is not None
+    assert cfg.policy.dcp_degree == 3
+
+    for bad_ctx in (1048576, 262144, 131072, 256):
+        with pytest.raises(ValueError, match="384-aligned"):
+            PreparationConfig(
+                parameters=DeepSeek41Parameters(dcp=True, prefill_chunk=4096),
+                devices=(0, 1, 2),
+                context=bad_ctx,
+            )
+
+    with pytest.raises(ValueError, match="DFly2"):
+        PreparationConfig(
+            parameters=DeepSeek41Parameters(
+                dcp=True,
+                prefill_chunk=4096,
+                speculation=SpeculationParameters(method="dfly2", draft_tokens=5, max_draft_tokens=7),
+            ),
+            devices=(0, 1, 2),
+            context=261888,
+        )
+
+    cfg4 = PreparationConfig(
+        parameters=DeepSeek41Parameters(dcp=True, prefill_chunk=4096),
+        devices=(0, 1, 2, 3),
+        context=1048576,
+    )
+    assert cfg4.dcp is True
+    assert cfg4.dcp_degree == 4
+    assert cfg4.page_tokens == 512
+    assert cfg4.policy is not None
+    assert cfg4.policy.dcp_degree == 4
+    assert cfg4.policy.prefill.staged_row_shard_max_tokens == 0
+
+    with pytest.raises(ValueError, match="TP in \\(2, 3, 4\\)"):
+        PreparationConfig(
+            parameters=DeepSeek41Parameters(dcp=True, prefill_chunk=4096),
+            devices=(0, 1, 2, 3, 4, 5),
+            context=1048576,
+        )
+
+    with pytest.raises(ValueError, match="DFly2"):
+        DeepSeek41TP3Policy.resolve(world_size=3, is_dfly2=True, dcp=True)
+    with pytest.raises(ValueError, match="\\(2, 3, 4\\)"):
+        DeepSeek41TP3Policy.resolve(world_size=6, dcp=True)
+    tp4_dcp = DeepSeek41TP3Policy.resolve(world_size=4, dcp=True, row_shard_prefill=True, row_shard_attention=True)
+    assert tp4_dcp.dcp_degree == 4
+    assert tp4_dcp.prefill.staged_row_shard_max_tokens == 0
+
+    cfg_std = PreparationConfig(
+        parameters=DeepSeek41Parameters(dcp=False, prefill_chunk=4096),
+        devices=(0, 1, 2),
+        context=1048576,
+    )
+    assert cfg_std.dcp is False
+    assert cfg_std.dcp_degree == 1
+    assert cfg_std.page_tokens == 128
+    assert cfg_std.policy.dcp_degree == 1
+
+
+def test_tp2_dcp2_all_modes_policy_and_geometry():
+    """Verify TP=2 DCP=2 across MXFP4 tiered_offload, TrellisMX (resident/offload), and EXL3."""
+    from hyperflare_recipes.recipes.deepseek41.dcp import DCPShards, dcp_recon_r1_max_superpages
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy
+
+    assert page_tokens_for_dcp(2) == 256
+    assert dcp_recon_r1_max_superpages(2) == 1024
+
+    for mode_kw in (
+        dict(),
+        dict(tiered_offload=True),
+        dict(trellismx=True),
+        dict(trellismx=True, tiered_offload=True),
+    ):
+        pol = DeepSeek41TP3Policy.resolve(
+            world_size=2,
+            prefill_chunk_size=16384,
+            row_shard_prefill=True,
+            row_shard_attention=True,
+            packed_prefill=True,
+            vocabulary_parallel_sampling=True,
+            dcp=True,
+            dcp_degree=2,
+            **mode_kw,
+        )
+        assert pol.dcp_degree == 2, f"Expected dcp_degree=2 for {mode_kw}"
+        assert pol.prefill.staged_row_shard_max_tokens == 0
+
+    dev = torch.device("cpu")
+    num_sp = 4
+    total_toks = num_sp * 256
+    pos = torch.arange(total_toks, dtype=torch.int32)
+    pages = pos // 256
+    for ratio in (1, 2):
+        g_rec = group_records_for_ratio(ratio)
+        seen = {}
+        for r in range(2):
+            shards = DCPShards.on(r, 2, dev, global_rank=r, tp_world=2)
+            assert int(shards.index.item()) == r
+            assert shards.group_ranks is None
+            slots = dcp_local_slots(pos, pages, r, 2, ratio)
+            valid = slots >= 0
+            assert int(valid.sum().item()) == total_toks // 2
+            for p_i in pos[valid].tolist():
+                seen[p_i // ratio] = r
+        assert len(seen) == total_toks // ratio
+        g_len = torch.tensor([total_toks // ratio], dtype=torch.int32)
+        assert sum(int(dcp_local_record_counts(g_len, r, 2, g_rec).item()) for r in range(2)) == total_toks // ratio
+
+
+def test_bootstrap_forward_factories_composite_capture_cleanup_and_fail_closed(monkeypatch, caplog):
+    """Behavioral verification of bootstrap DCP factories, fail-closed guards, capture composition,
+    resource teardown ordering, and lazy recipe/contract imports (no source-text assertions)."""
+    import contextlib
+    import inspect
+    import logging
+    import subprocess
+    import sys
+    import types
+
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds41_boot
+    from hyperflare_recipes.recipes.deepseek41.dcp import DCPContext, DCPShards
+    from hyperflare_recipes.recipes.deepseek41.decoder import PreparedDecoder
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
+
+    # 1. _forward_factories(dcp_context=None) produces keywords accepted by PreparedDecoder.__init__.
+    target_factory, _ = ds41_boot._forward_factories("bf16", vision=None, dcp_context=None)
+    assert "dcp_context" not in target_factory.keywords
+    decoder_sig = inspect.signature(PreparedDecoder.__init__)
+    decoder_sig.bind_partial(None, **target_factory.keywords)
+
+    # 2. Before PreparedDecoder accepts dcp_context, live --dcp prepare_rank fails closed with NotImplementedError.
+    if "dcp_context" not in decoder_sig.parameters:
+        dcp_cfg = ds41_boot.PreparationConfig(
+            parameters=DeepSeek41Parameters(dcp=True, prefill_chunk=4096),
+            devices=(0, 1, 2),
+            context=1048320,
+        )
+        with pytest.raises(NotImplementedError, match="decoder/attention DCP wiring"):
+            ds41_boot.prepare_rank("/nonexistent", dcp_cfg, rank=0, group=None, core_storage=None)
+
+    # 3. _allocate_dcp_recon_runtime returns the runtime directly and fails closed when unavailable.
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "b12x.comm.pcie.pcie_dcp_kv_reconstruct", None)
+        with pytest.raises(RuntimeError, match="pcie_dcp_kv_reconstruct"):
+            ds41_boot._allocate_dcp_recon_runtime(dcp_group=None, device="cpu", dcp_ipc=None)
+
+    sentinel_recon = object()
+    with monkeypatch.context() as mp:
+        stub_recon = types.ModuleType("b12x.comm.pcie.pcie_dcp_kv_reconstruct")
+
+        class _FakeReconCls:
+            @classmethod
+            def from_exchange_group(cls, **kwargs):
+                return sentinel_recon
+
+        stub_recon.PCIeDCPKVReconstruct = _FakeReconCls
+        mp.setitem(sys.modules, "b12x.comm.pcie.pcie_dcp_kv_reconstruct", stub_recon)
+        assert ds41_boot._allocate_dcp_recon_runtime(dcp_group=None, device="cpu", dcp_ipc=None) is sentinel_recon
+
+    # 4. Unified _capture_collective_target / _CaptureCollectives deduplicates, saves/restores
+    # heterogeneous spin_limit values, and nests enter_runtime_capture(stream=...).
+    events: list[tuple[str, object]] = []
+
+    class _FakeCap:
+        def __init__(self, tag, spin=None):
+            self.tag = tag
+            self.spin_limit = spin
+
+        @contextlib.contextmanager
+        def capture(self, *, stream=None):
+            events.append((f"enter:{self.tag}", stream))
+            try:
+                yield self
+            finally:
+                events.append((f"exit:{self.tag}", stream))
+
+    c1 = _FakeCap("c1", spin=100)
+    c2 = _FakeCap("c2", spin=200)
+    assert ds41_boot._capture_collective_target(None, None) is None
+    assert ds41_boot._capture_collective_target(c1, None, c1) is c1
+    comp = ds41_boot._capture_collective_target(c1, c2, c1)
+    assert isinstance(comp, ds41_boot._CaptureCollectives)
+    assert comp._items == (c1, c2)
+    assert comp.spin_limit == 100
+    comp.spin_limit = 500
+    assert c1.spin_limit == 500 and c2.spin_limit == 500
+    # Restoring the prior min spin_limit restores each heterogeneous member's original limit.
+    comp.spin_limit = 100
+    assert c1.spin_limit == 100 and c2.spin_limit == 200
+
+    # spin_limit.setter updates members starting at None, restores mixed (None, int) cleanly,
+    # and preserves explicit None -> int -> None -> int cycles without mutating non-spin_limit items.
+    c_none = _FakeCap("c_none", spin=None)
+    c_init = _FakeCap("c_init", spin=300)
+    no_spin = SimpleNamespace(tag="no_spin")
+    comp_spin = ds41_boot._capture_collective_target(c_none, c_init, no_spin)
+    assert comp_spin.spin_limit == 300
+    comp_spin.spin_limit = 600
+    assert c_none.spin_limit == 600 and c_init.spin_limit == 600
+    assert not hasattr(no_spin, "spin_limit")
+    comp_spin.spin_limit = 300
+    assert c_none.spin_limit is None and c_init.spin_limit == 300
+    comp_spin.spin_limit = 600
+    assert c_none.spin_limit == 600 and c_init.spin_limit == 600
+    comp_spin.spin_limit = None
+    assert c_none.spin_limit is None and c_init.spin_limit is None
+    assert comp_spin.spin_limit is None
+    comp_spin.spin_limit = 900
+    assert c_none.spin_limit == 900 and c_init.spin_limit == 900
+    assert comp_spin.spin_limit == 900
+    assert not hasattr(no_spin, "spin_limit")
+
+    c_a = _FakeCap("c_a", spin=None)
+    c_b = _FakeCap("c_b", spin=None)
+    comp_all_none = ds41_boot._capture_collective_target(c_a, c_b)
+    assert comp_all_none.spin_limit is None
+    comp_all_none.spin_limit = 128
+    assert c_a.spin_limit == 128 and c_b.spin_limit == 128 and comp_all_none.spin_limit == 128
+    comp_all_none.spin_limit = None
+    assert c_a.spin_limit is None and c_b.spin_limit is None and comp_all_none.spin_limit is None
+    comp_all_none.spin_limit = 256
+    assert c_a.spin_limit == 256 and c_b.spin_limit == 256 and comp_all_none.spin_limit == 256
+    with comp.capture("s0"):
+        events.append(("body", "s0"))
+    assert events == [
+        ("enter:c1", "s0"),
+        ("enter:c2", "s0"),
+        ("body", "s0"),
+        ("exit:c2", "s0"),
+        ("exit:c1", "s0"),
+    ]
+    events.clear()
+    with comp.capture(stream="s1"):
+        events.append(("body", "s1"))
+    assert events == [
+        ("enter:c1", "s1"),
+        ("enter:c2", "s1"),
+        ("body", "s1"),
+        ("exit:c2", "s1"),
+        ("exit:c1", "s1"),
+    ]
+
+    # _CaptureCollectives handles runtimes without .capture and without stream=.
+    mixed_events: list[str] = []
+
+    class _NoStreamCap:
+        @contextlib.contextmanager
+        def capture(self):
+            mixed_events.append("enter:nostream")
+            try:
+                yield self
+            finally:
+                mixed_events.append("exit:nostream")
+
+    class _NoCap:
+        pass
+
+    comp_mixed = ds41_boot._capture_collective_target(_NoStreamCap(), _NoCap())
+    with comp_mixed.capture(stream="s0"):
+        mixed_events.append("body")
+    assert mixed_events == ["enter:nostream", "body", "exit:nostream"]
+
+    # 5. _close_dcp_cleanup closes runtimes before destroying ProcessGroups and logs close errors.
+    order: list[str] = []
+
+    class _MockRes:
+        def __init__(self, tag):
+            self.tag = tag
+            self.close_calls = 0
+
+        def close(self):
+            self.close_calls += 1
+            order.append(self.tag)
+
+    class _FailingRes:
+        def close(self):
+            raise RuntimeError("ipc handle close failed")
+
+    destroyed_pgs: list[object] = []
+    monkeypatch.setattr(torch.distributed, "destroy_process_group", lambda pg: (destroyed_pgs.append(pg), order.append(f"pg:{pg}")))
+    pg_closer = ds41_boot._ProcessGroupCloser()
+    pg_closer.add("sub0")
+    pg_closer.add("sub1")
+    r1 = _MockRes("kv_gather")
+    r2 = _MockRes("topk_512")
+    with caplog.at_level(logging.WARNING, logger=ds41_boot.__name__):
+        ds41_boot._close_dcp_cleanup([pg_closer, r1, _FailingRes(), r2, r1])
+    assert order == ["kv_gather", "topk_512", "pg:sub0", "pg:sub1"]
+    assert destroyed_pgs == ["sub0", "sub1"]
+    assert any("ipc handle close failed" in rec.message for rec in caplog.records)
+
+    # 5b. prepare_rank failure-path teardown closes each owned DCP runtime exactly once and never
+    # closes a borrowed shared collective.
+    owned_kv = _MockRes("owned_kv")
+    owned_topk_512 = _MockRes("owned_topk_512")
+    owned_topk_2048 = _MockRes("owned_topk_2048")
+    borrowed_collective = _MockRes("borrowed_collective")
+    sub_pg_closer = ds41_boot._ProcessGroupCloser()
+    sub_pg_closer.add("dcp_sub")
+    order.clear()
+    destroyed_pgs.clear()
+
+    def _failing_impl(snapshot, config, *, rank, group, progress=None, core_storage=None, _dcp_cleanup):
+        ctx = DCPContext(
+            shards=DCPShards.on(0, 3, torch.device("cpu")),
+            kv_gather=owned_kv,
+            topk_512=owned_topk_512,
+            topk_2048=owned_topk_2048,
+            reduction_runtime=borrowed_collective,
+            coordinator=None,
+        )
+        _dcp_cleanup.append(sub_pg_closer)
+        _dcp_cleanup.extend(ctx.close_resources())
+        raise RuntimeError("boom during capture")
+
+    monkeypatch.setattr(ds41_boot, "_prepare_rank_impl", _failing_impl)
+    dcp_fail_cfg = ds41_boot.PreparationConfig(
+        parameters=DeepSeek41Parameters(dcp=True, prefill_chunk=4096),
+        devices=(0, 1, 2),
+        context=1048320,
+    )
+    with pytest.raises(RuntimeError, match="boom during capture"):
+        ds41_boot.prepare_rank(
+            "/nonexistent",
+            dcp_fail_cfg,
+            rank=0,
+            group=None,
+            core_storage=None,
+        )
+    assert owned_kv.close_calls == 1
+    assert owned_topk_512.close_calls == 1
+    assert owned_topk_2048.close_calls == 1
+    assert borrowed_collective.close_calls == 0
+    assert order == ["owned_kv", "owned_topk_512", "owned_topk_2048", "pg:dcp_sub"]
+
+    # 5c. Subgroup DCP fails closed when PeerStorage.for_group or coordinator.register_group is absent.
+    with pytest.raises(RuntimeError, match="PeerStorage\\.for_group"):
+        ds41_boot._validate_dcp_subgroup_support(
+            SimpleNamespace(peer_storage=SimpleNamespace()),
+            SimpleNamespace(register_group=lambda *a, **kw: None),
+        )
+    with pytest.raises(RuntimeError, match="register_group"):
+        ds41_boot._validate_dcp_subgroup_support(
+            SimpleNamespace(peer_storage=SimpleNamespace(for_group=lambda g: g)),
+            SimpleNamespace(),
+        )
+    ds41_boot._validate_dcp_subgroup_support(
+        SimpleNamespace(peer_storage=SimpleNamespace(for_group=lambda g: g)),
+        SimpleNamespace(register_group=lambda *a, **kw: None),
+    )
+
+    # 5d. Reference SM103 preparation fails closed when dcp_degree != 1.
+    with pytest.raises(ValueError, match="reference SM103 model does not support DCP"):
+        ds41_boot._prepare_reference_rank(
+            "/nonexistent",
+            SimpleNamespace(dcp_degree=3),
+            rank=0,
+            group=None,
+        )
+
+    # 5e. _small_peer_slab_bytes fails closed when pcie_dcp_topk or pcie_sm_allgather is unavailable.
+    dcp_slab_cfg = SimpleNamespace(
+        policy=SimpleNamespace(
+            memory=SimpleNamespace(trim_vocab_gather=True, skip_draft_vocab_gather=True),
+            prefill=SimpleNamespace(defer_cr_mlp1_mode="off", row_shard_weights=None),
+            decode=SimpleNamespace(
+                use_cute_megakernel=False,
+                cute_megakernel_full_layer=False,
+                cute_megakernel_max_rows=8,
+            ),
+        ),
+        vocabulary_parallel_sampling=False,
+        dspark=False,
+        mtp_only=False,
+        is_dfly2=False,
+        batch_capacities=(1, 2, 4),
+        request_capacity=4,
+        draft_block_size=8,
+        decode_tokens=8,
+        packed_prefill_max_tokens=128,
+        row_shard_attention=False,
+        prefill_chunk_size=512,
+        dcp=True,
+        dcp_degree=3,
+    )
+    import b12x.comm.pcie as _b12x_pcie
+
+    monkeypatch.setattr(ds41_boot, "_push_v2_inbox_aligned_bytes", lambda pol, w: 0)
+    monkeypatch.setitem(sys.modules, "b12x.comm.pcie.pcie_dcp_topk", None)
+    monkeypatch.delattr(_b12x_pcie, "pcie_dcp_topk", raising=False)
+    with pytest.raises(RuntimeError, match="pcie_dcp_topk"):
+        ds41_boot._small_peer_slab_bytes(dcp_slab_cfg, verification_samples=64, world=3)
+
+    stub_topk = types.ModuleType("b12x.comm.pcie.pcie_dcp_topk")
+    stub_topk._SIGNAL_BYTES = 532_480
+    stub_topk._candidate_staging_layout = lambda **kw: SimpleNamespace(slab_bytes=1 << 20)
+    monkeypatch.setitem(sys.modules, "b12x.comm.pcie.pcie_dcp_topk", stub_topk)
+    monkeypatch.setattr(_b12x_pcie, "pcie_dcp_topk", stub_topk, raising=False)
+
+    monkeypatch.setitem(sys.modules, "b12x.comm.pcie.pcie_sm_allgather", None)
+    monkeypatch.delattr(_b12x_pcie, "pcie_sm_allgather", raising=False)
+    with pytest.raises(RuntimeError, match="pcie_sm_allgather"):
+        ds41_boot._small_peer_slab_bytes(dcp_slab_cfg, verification_samples=64, world=3)
+
+    stub_ag = types.ModuleType("b12x.comm.pcie.pcie_sm_allgather")
+    stub_ag._sm_allgather_layout = lambda **kw: SimpleNamespace(slab_bytes=1 << 20)
+    monkeypatch.setitem(sys.modules, "b12x.comm.pcie.pcie_sm_allgather", stub_ag)
+    monkeypatch.setattr(_b12x_pcie, "pcie_sm_allgather", stub_ag, raising=False)
+    slab_bytes = ds41_boot._small_peer_slab_bytes(dcp_slab_cfg, verification_samples=64, world=3)
+    assert slab_bytes >= (3 << 20) and slab_bytes % (2 << 20) == 0
+
+    # 6. Importing recipe.py and contract.py does not eagerly import deepseek41.dcp.
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "import hyperflare_recipes.recipes.deepseek41.recipe; "
+                "import hyperflare_recipes.recipes.deepseek41.contract; "
+                "assert 'hyperflare_recipes.recipes.deepseek41.dcp' not in sys.modules"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
