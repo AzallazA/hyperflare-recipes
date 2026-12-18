@@ -25,11 +25,12 @@ block-expansion helpers, and runtime operators across ``D`` in ``{2, 3, 4}`` ran
   index prefill reconstruction (AoS 288 B/rec NVFP4 latents and planar SoA
   68 B/rec MXFP4 index pages).
 
-CLI parameters, policy, contract scaling, and bootstrap lifecycle are wired for
-``DCPContext``; attention, decoder, and staged-compilation consumer wiring lands
-in follow-up PRs across the 38 MLA consumer layers, 4 KV-source layers (L2, L8,
-L14 at ``ratio=2``; L20 at ``ratio=1``), and 8 index-source layers (L2, L8, L14,
-L20, L24, L28, L32, L36).
+CLI parameters, policy, contract scaling, bootstrap lifecycle, and
+``PreparedAttention`` DCP decode/verify/prefill paths are wired for
+``DCPContext``; decoder and staged-compilation wiring lands in ``#508`` across
+the 38 MLA consumer layers, 4 KV-source layers (L2, L8, L14 at ``ratio=2``;
+L20 at ``ratio=1``), and 8 index-source layers (L2, L8, L14, L20, L24, L28,
+L32, L36).
 """
 
 from __future__ import annotations
@@ -212,8 +213,10 @@ DCP_BLOCK_SIZE = 8
 DCP_GROUP_BLOCKS = GROUP_TOKENS // DCP_BLOCK_SIZE  # 2 aligned 8-record blocks per chunk
 DCP_GATHER_INDEXED_PAGE_SIZE = 64
 DCP_GATHER_MAX_ROWS = 64  # decode/verify max batch <= 64 -> 64*512*288 = 9.0 MiB/slot (2 slots = 18 MiB)
+DCP_PREFILL_TILE_ROWS = 64  # non-RSA DCP prefill MLA gather tile height (matches max_gather_rows=64)
 DCP_IQ_GATHER_MAX_SHARD_ROWS = 1024  # max shard rows/rank for dedicated RSA dcp_iq_gather DMA channel
 DCP_RSA_TILE_ROWS = 16  # RSA non-recon DCP gather tile height (matches 16-row decode-style tile)
+DCP_RECON_MIN_TOKENS = 512  # minimum prefill tokens to amortize Active-KV reconstruction over tiled gather
 INDEX_DATA_BYTES = 64
 INDEX_SCALE_BYTES = 4
 DCP_RECON_R1_MAX_SUPERPAGES = 683  # ceil(262144 / 384) = 683 -> 262,272 tokens (~72.04 MiB latent at r=1)
@@ -1814,7 +1817,9 @@ __all__ = [
     "DCP_GATHER_MAX_ROWS",
     "DCP_GROUP_BLOCKS",
     "DCP_IQ_GATHER_MAX_SHARD_ROWS",
+    "DCP_PREFILL_TILE_ROWS",
     "DCP_RECON_MAX_CHUNK_BYTES",
+    "DCP_RECON_MIN_TOKENS",
     "DCP_RECON_R1_MAX_SUPERPAGES",
     "DCP_RSA_TILE_ROWS",
     "DCP_TOPK",
