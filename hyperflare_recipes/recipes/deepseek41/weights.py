@@ -790,12 +790,28 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         }
         if not draft and layer in text["kv_source_layer_ids"]:
             ratio = text["compress_ratios"][layer]
-            result["compressor"] = {
-                "values": self.load_tensor(attn + ".compressor.wkv.weight"),
-                "norm": self.load_tensor(attn + ".compressor.norm.weight", dtype=torch.float32),
-            }
-            if ratio == 2:
-                result["compressor"]["gates"] = self.load_tensor(attn + ".compressor.wgate.weight")
+            fuse_vg = bool(
+                ratio == 2
+                and self.policy is not None
+                and self.policy.prefill.strided_compressor_gemm
+            )
+            if fuse_vg:
+                wkv = self.load_tensor(attn + ".compressor.wkv.weight", temporary=True)
+                wgate = self.load_tensor(attn + ".compressor.wgate.weight", temporary=True)
+                vg = persistent_copy(torch.cat((wkv, wgate), dim=0).contiguous())
+                result["compressor"] = {
+                    "vg": vg,
+                    "values": vg[: wkv.shape[0]],
+                    "gates": vg[wkv.shape[0] :],
+                    "norm": self.load_tensor(attn + ".compressor.norm.weight", dtype=torch.float32),
+                }
+            else:
+                result["compressor"] = {
+                    "values": self.load_tensor(attn + ".compressor.wkv.weight"),
+                    "norm": self.load_tensor(attn + ".compressor.norm.weight", dtype=torch.float32),
+                }
+                if ratio == 2:
+                    result["compressor"]["gates"] = self.load_tensor(attn + ".compressor.wgate.weight")
             result["index_k"] = self.load_tensor(attn + ".indexer.wk.weight")
             result["index_norm"] = self.load_tensor(attn + ".indexer.k_norm.weight")
         if not draft and layer in text["index_source_layer_ids"]:

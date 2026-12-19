@@ -113,6 +113,15 @@ def indexer_query_rows_for_layer(
     return indexer_query_rows()
 
 
+def _ratio2_supports_strided_vg() -> bool:
+    """Return True when ``b12x.attention.mla_compress`` accepts 2D row-strided ``values`` and ``gates``."""
+    try:
+        from b12x.attention import mla_compress
+    except ImportError:
+        return False
+    return bool(getattr(mla_compress, "SUPPORTS_STRIDED_VG", False))
+
+
 def _ratio2_supports_skip_commit() -> bool:
     """Return True when ``b12x.attention.mla_compress._impl._run_ratio2`` accepts ``skip_commit``."""
     try:
@@ -1869,11 +1878,16 @@ class PreparedCompressor:
     pending_gates_view = None
     pending_position_view = None
     _pending_views = ()
+    fuse_vg = False
+    strided_vg = False
+    vg = None
+    project_vg = None
 
     def __init__(self, layer, weights, source, metadata, pool, slots, *, session, name,
                  deferred=False, examples=None, proj_tokens=None, compress_tokens=None,
                  row_shard=False, runtime=None, coordinator=None, workspace=None,
-                 gate_plan_override=None, skip_deferred_commit=True):
+                 gate_plan_override=None, skip_deferred_commit=True,
+                 strided_compressor_gemm: bool = False):
         self.pool, self.layer = pool, layer
         self.weight = weights["norm"]
         self.deferred = deferred
@@ -1915,81 +1929,115 @@ class PreparedCompressor:
             return declaration_tensor(examples, "compressor." + role, shape, dtype, device)
 
         values_dtype = torch.float32 if ratio == 2 else torch.bfloat16
-        self.values = alloc((c_tokens, 512), values_dtype, f"values.r{ratio}")
-        self.local_values = (
-            alloc((p_tokens, 512), values_dtype, f"local_values.r{ratio}")
-            if row_shard else self.values[:p_tokens]
+        fuse_vg = bool(
+            ratio == 2
+            and not row_shard
+            and strided_compressor_gemm
+            and gate_plan_override is None
+            and "values" in weights
+            and "gates" in weights
+            and weights["values"].ndim == 2
+            and weights["gates"].ndim == 2
+            and weights["values"].shape == weights["gates"].shape
+            and weights["values"].shape[0] == 512
+            and weights["values"].dtype == weights["gates"].dtype
         )
-        self.values_gather = (
-            PreparedGatherShards(
-                self.local_values.view(torch.bfloat16), self.values.view(torch.bfloat16),
-                runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.values_gather",
-            )
-            if row_shard else None
-        )
+        self.fuse_vg = fuse_vg
+        self.strided_vg = bool(fuse_vg and _ratio2_supports_strided_vg())
+        self.vg = None
+        self.project_vg = None
         self._dual_proj = None
         self._dual_program = None
         use_dual_proj = False
-        if (
-            ratio == 2
-            and not row_shard
-            and gate_plan_override is None
-            and 1 <= p_tokens <= 32
-            and source.shape[1] % 64 == 0
-            and device.type == "cuda"
-            and not sm103_projection.is_sm103(device)
-            and source.dtype == torch.bfloat16
-            and isinstance(weights["values"], torch.Tensor)
-            and isinstance(weights["gates"], torch.Tensor)
-            and weights["values"].dtype == torch.bfloat16
-            and weights["gates"].dtype == torch.bfloat16
-            and weights["values"].is_contiguous()
-            and weights["gates"].is_contiguous()
-            and weights["values"].data_ptr() % 16 == 0
-            and weights["gates"].data_ptr() % 16 == 0
-        ):
-            bf16_gemv_mod = importlib.import_module("b12x.gemm.bf16_gemv")
-            use_dual_proj = bool(
-                getattr(bf16_gemv_mod, "DUAL_TC_SUPPORTS_FP32_OUT_A", False)
-                and hasattr(bf16_gemv_mod, "bf16_dual_gemv_out")
-            )
-        if use_dual_proj:
-            from b12x.gemm.bf16_gemv import (
-                compile_dual_tc_projection,
-                dual_tc_flags_numel,
-                dual_tc_scratch_numel,
-                dual_tc_split_k,
-            )
-
-            w_values = weights["values"]
-            w_gates = weights["gates"]
-            record_numeric_tensor(w_values)
-            record_numeric_tensor(w_gates)
-            n_a, hidden = int(w_values.shape[0]), int(w_values.shape[1])
-            n_b = int(w_gates.shape[0])
-            sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
-            split_k = dual_tc_split_k(n_a, n_b, hidden, p_tokens, sm_count=sm_count)
-            flags = persistent_zeros((dual_tc_flags_numel(n_a, n_b),), torch.uint32, device)
-            # Precompile on the active CUDA context so native export captures the cubin.
-            self._dual_program = compile_dual_tc_projection(
-                int(device.index or 0), p_tokens, split_k, n_a, n_b, hidden, out_a_fp32=True
-            )
-            self._dual_proj = (
-                w_values,
-                w_gates,
-                flags,
-                n_a,
-                n_b,
-                p_tokens,
-                split_k,
-                dual_tc_scratch_numel(n_a, n_b, p_tokens, split_k),
-            )
+        if fuse_vg:
+            vg_weight = weights.get("vg") if isinstance(weights, Mapping) else None
+            if vg_weight is None:
+                raise ValueError(
+                    "PreparedCompressor(fuse_vg=True) requires pre-fused weights['vg'] "
+                    "from DeepSeekWeightLoader (strided_compressor_gemm=True)"
+                )
+            self.vg = alloc((c_tokens, 1024), torch.float32, f"vg.r{ratio}")
+            self.values = self.vg[:, :512]
+            self.local_values = self.values[:p_tokens]
+            self.values_gather = None
+            self.project_vg = UnquantizedProjection(
+                source[:p_tokens], vg_weight, self.vg[:p_tokens],
+                session=session, name=f"{name}.vg",
+            ).functional(session=session)
             self.project_values = None
         else:
-            self.project_values = UnquantizedProjection(
-                source[:p_tokens], weights["values"], self.local_values,
-                session=session, name=f"{name}.values",
-            ).functional(session=session)
+            self.values = alloc((c_tokens, 512), values_dtype, f"values.r{ratio}")
+            self.local_values = (
+                alloc((p_tokens, 512), values_dtype, f"local_values.r{ratio}")
+                if row_shard else self.values[:p_tokens]
+            )
+            self.values_gather = (
+                PreparedGatherShards(
+                    self.local_values.view(torch.bfloat16), self.values.view(torch.bfloat16),
+                    runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.values_gather",
+                )
+                if row_shard else None
+            )
+            if (
+                ratio == 2
+                and not row_shard
+                and gate_plan_override is None
+                and 1 <= p_tokens <= 32
+                and source.shape[1] % 64 == 0
+                and device.type == "cuda"
+                and not sm103_projection.is_sm103(device)
+                and source.dtype == torch.bfloat16
+                and isinstance(weights["values"], torch.Tensor)
+                and isinstance(weights["gates"], torch.Tensor)
+                and weights["values"].dtype == torch.bfloat16
+                and weights["gates"].dtype == torch.bfloat16
+                and weights["values"].is_contiguous()
+                and weights["gates"].is_contiguous()
+                and weights["values"].data_ptr() % 16 == 0
+                and weights["gates"].data_ptr() % 16 == 0
+            ):
+                bf16_gemv_mod = importlib.import_module("b12x.gemm.bf16_gemv")
+                use_dual_proj = bool(
+                    getattr(bf16_gemv_mod, "DUAL_TC_SUPPORTS_FP32_OUT_A", False)
+                    and hasattr(bf16_gemv_mod, "bf16_dual_gemv_out")
+                )
+            if use_dual_proj:
+                from b12x.gemm.bf16_gemv import (
+                    compile_dual_tc_projection,
+                    dual_tc_flags_numel,
+                    dual_tc_scratch_numel,
+                    dual_tc_split_k,
+                )
+
+                w_values = weights["values"]
+                w_gates = weights["gates"]
+                record_numeric_tensor(w_values)
+                record_numeric_tensor(w_gates)
+                n_a, hidden = int(w_values.shape[0]), int(w_values.shape[1])
+                n_b = int(w_gates.shape[0])
+                sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+                split_k = dual_tc_split_k(n_a, n_b, hidden, p_tokens, sm_count=sm_count)
+                flags = persistent_zeros((dual_tc_flags_numel(n_a, n_b),), torch.uint32, device)
+                # Precompile on the active CUDA context so native export captures the cubin.
+                self._dual_program = compile_dual_tc_projection(
+                    int(device.index or 0), p_tokens, split_k, n_a, n_b, hidden, out_a_fp32=True
+                )
+                self._dual_proj = (
+                    w_values,
+                    w_gates,
+                    flags,
+                    n_a,
+                    n_b,
+                    p_tokens,
+                    split_k,
+                    dual_tc_scratch_numel(n_a, n_b, p_tokens, split_k),
+                )
+                self.project_values = None
+            else:
+                self.project_values = UnquantizedProjection(
+                    source[:p_tokens], weights["values"], self.local_values,
+                    session=session, name=f"{name}.values",
+                ).functional(session=session)
         self.output = alloc((c_tokens, 512), torch.bfloat16, "output")
         self.emitted = alloc((c_tokens,), torch.bool, "emitted")
         self.slots = alloc((c_tokens,), torch.int64, "slots")
@@ -2005,34 +2053,39 @@ class PreparedCompressor:
         self.gates_gather = None
         self.cr_gates_gather = None
         if ratio == 2:
-            self.gates = alloc(self.values.shape, self.values.dtype, "gates")
-            self.local_gates = (
-                alloc(self.local_values.shape, values_dtype, "local_gates")
-                if row_shard else self.gates[:p_tokens]
-            )
-            self.gates_gather = (
-                PreparedGatherShards(
-                    self.local_gates.view(torch.bfloat16), self.gates.view(torch.bfloat16),
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.gates_gather",
-                )
-                if row_shard else None
-            )
-            if use_dual_proj:
+            if fuse_vg:
+                self.gates = self.vg[:, 512:]
+                self.local_gates = self.gates[:p_tokens]
                 self.project_gates = None
             else:
-                self.project_gates = UnquantizedProjection(
-                    source[:p_tokens], weights["gates"], self.local_gates,
-                    session=session, name=f"{name}.gates", plan_override=gate_plan_override,
-                ).functional(session=session)
-            if (self.gates_gather is not None
-                    and isinstance(workspace, ScratchArena) and workspace.overlap
-                    and not self.gates_gather.single
-                    and self.project_values is not None
-                    and self.project_values.plan is not None):
-                self.cr_gates_gather = ConcurrentGatherShards(
-                    self.gates_gather, workspace=workspace, session=session,
-                    parallel_plans=(self.project_values.plan,),
+                self.gates = alloc(self.values.shape, self.values.dtype, "gates")
+                self.local_gates = (
+                    alloc(self.local_values.shape, values_dtype, "local_gates")
+                    if row_shard else self.gates[:p_tokens]
                 )
+                self.gates_gather = (
+                    PreparedGatherShards(
+                        self.local_gates.view(torch.bfloat16), self.gates.view(torch.bfloat16),
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.gates_gather",
+                    )
+                    if row_shard else None
+                )
+                if use_dual_proj:
+                    self.project_gates = None
+                else:
+                    self.project_gates = UnquantizedProjection(
+                        source[:p_tokens], weights["gates"], self.local_gates,
+                        session=session, name=f"{name}.gates", plan_override=gate_plan_override,
+                    ).functional(session=session)
+                if (self.gates_gather is not None
+                        and isinstance(workspace, ScratchArena) and workspace.overlap
+                        and not self.gates_gather.single
+                        and self.project_values is not None
+                        and self.project_values.plan is not None):
+                    self.cr_gates_gather = ConcurrentGatherShards(
+                        self.gates_gather, workspace=workspace, session=session,
+                        parallel_plans=(self.project_values.plan,),
+                    )
             self.pending = {
                 key: alloc(
                     (rows, 512) if key != "pending_position" else (rows,),
@@ -2076,7 +2129,7 @@ class PreparedCompressor:
     def release_examples(self):
         self.values = self.local_values = self.output = self.emitted = self.slots = self.arguments = None
         if self.ratio == 2:
-            self.gates = self.local_gates = self.pending = None
+            self.gates = self.local_gates = self.pending = self.vg = None
 
     def _run_dual_proj(self, source):
         from b12x.gemm.bf16_gemv import bf16_dual_gemv_out
@@ -2095,6 +2148,11 @@ class PreparedCompressor:
     def project_shard(self, source_shard):
         if getattr(self, "_dual_proj", None) is not None:
             return self._run_dual_proj(source_shard)
+        if self.fuse_vg:
+            vg = self.project_vg(source_shard)
+            if self.strided_vg:
+                return vg[:, :512], vg[:, 512:]
+            return vg[:, :512].contiguous(), vg[:, 512:].contiguous()
         values = self.project_values(source_shard)
         gates = self.project_gates(source_shard) if self.ratio == 2 else None
         return values, gates
@@ -2188,10 +2246,22 @@ class PreparedCompressor:
             dst_values, dst_gates, dst_position = self._resolve_pending_views()
             gather_rows_three((dst_values, dst_gates, dst_position), m.state_rows, tuple(pending.values()))
             if side_gates is not None:
+                if self.fuse_vg:
+                    raise ValueError(
+                        "PreparedCompressor does not accept external gates when fuse_vg=True"
+                    )
                 values = self.project_values(source)
                 gates = side_gates(values)
             elif getattr(self, "_dual_proj", None) is not None:
                 values, gates = self._run_dual_proj(source)
+            elif self.fuse_vg:
+                vg = self.project_vg(source)
+                if self.strided_vg:
+                    values = vg[:, :512]
+                    gates = vg[:, 512:]
+                else:
+                    values = vg[:, :512].contiguous()
+                    gates = vg[:, 512:].contiguous()
             else:
                 gates = self.project_gates(source)
                 if getattr(self, "cr_gates_gather", None) is not None:
@@ -2280,7 +2350,8 @@ class PreparedGlobalKV:
                  proj_tokens=None, compress_tokens=None,
                  row_shard=False, runtime=None, coordinator=None, workspace=None,
                  gate_plan_override=None,
-                 fuse_index_k_quant: bool = True, fuse_index_latent_cache: bool = True):
+                 fuse_index_k_quant: bool = True, fuse_index_latent_cache: bool = True,
+                 strided_compressor_gemm: bool = False):
         self.rotary = rotary
         self.ratio = pool.config.text["compress_ratios"][layer]
         self.fuse_index_k_quant = bool(fuse_index_k_quant)
@@ -2297,6 +2368,7 @@ class PreparedGlobalKV:
             examples=examples, proj_tokens=proj_tokens, compress_tokens=compress_tokens,
             row_shard=row_shard, runtime=runtime, coordinator=coordinator, workspace=workspace,
             gate_plan_override=gate_plan_override,
+            strided_compressor_gemm=strided_compressor_gemm,
         )
         self.index_key = UnquantizedProjection(
             self.compressor.output, weights["index_k"],
@@ -2317,13 +2389,17 @@ class PreparedGlobalKV:
         self.compressor.functional(session=session)
 
     def plans(self):
-        result = [self.compressor.plan, self.index_key.plan, self.writer.plan]
-        if getattr(self.compressor, "project_values", None) is not None:
-            result.insert(0, self.compressor.project_values.plan)
+        comp = self.compressor
+        result = [comp.plan, self.index_key.plan, self.writer.plan]
+        if getattr(comp, "fuse_vg", False):
+            if getattr(comp, "project_vg", None) is not None:
+                result.insert(0, comp.project_vg.plan)
+        elif getattr(comp, "project_values", None) is not None:
+            result.insert(0, comp.project_values.plan)
         if self.index_norm is not None:
             result.append(self.index_norm.plan)
-        if getattr(self.compressor, "project_gates", None) is not None:
-            result.append(self.compressor.project_gates.plan)
+        if getattr(comp, "project_gates", None) is not None:
+            result.append(comp.project_gates.plan)
         return tuple(p for p in result if p is not None)
 
     def run_half(self, values_half, gates_half, indexer, metadata, geometry, *,
@@ -2428,6 +2504,7 @@ class IndexSideChain:
             compressor
             if compressor is not None
             and compressor.ratio == 2
+            and not getattr(compressor, "fuse_vg", False)
             and getattr(compressor, "project_gates", None) is not None
             else None
         )
@@ -2852,7 +2929,8 @@ class PreparedAttention:
                  rank_row_splits=None, runtime_weights=False, policy: DeepSeek41TP3Policy | None = None,
                  index_side_stream=None, index_side_prefill=None, row_shard_index_overlap=None,
                  glue_pass2=None, pin_small_qproj=None, pin_mid_qkv_norm=None, a16_qkv=None,
-                 external_tail=False, staged_rebase_window=None):
+                 external_tail=False, staged_rebase_window=None,
+                 dsa_max_kv_len: int = 0):
         self.layer, self.weights, self.scratch, self.metadata = layer, weights, scratch, metadata
         self.pool, self.rotary, self.mode = pool, rotary, mode
         self.replay_start = replay_start
@@ -2860,6 +2938,7 @@ class PreparedAttention:
         self.runtime_weights = bool(runtime_weights)
         self.external_tail = bool(external_tail)
         self.policy = policy
+        self.dsa_max_kv_len = max(0, int(dsa_max_kv_len)) if mode == "prefill" else 0
 
         dec = None if policy is None else policy.decode
         pf = None if policy is None else policy.prefill
@@ -3315,6 +3394,7 @@ class PreparedAttention:
                 proj_tokens=self.shard_tokens if self.row_shard_attention else None,
                 compress_tokens=self.half_tokens if self.row_shard_attention else None,
                 row_shard=sharded, runtime=runtime, coordinator=coordinator, workspace=workspace,
+                strided_compressor_gemm=bool(pf is not None and pf.strided_compressor_gemm),
             )
         self.kv_pack_cols = 512 + (0 if self.global_kv is None else (2048 if self.ratio == 2 else 512))
         self.candidate_source = config.text["candidate_source_layer_id"]
@@ -3394,6 +3474,7 @@ class PreparedAttention:
                     request_ids=None if decl_request_ids is None else decl_request_ids[first:last],
                     token_pages=self.page_table[first:last] if self.use_request_page_table else None,
                     examples=examples, example_role="attention.mxfp4_indexer",
+                    max_kv_len=self.dsa_max_kv_len,
                     **candidates,
                 )
                 self.selectors.append(selector)
@@ -3854,7 +3935,17 @@ class PreparedAttention:
 
         def _build_kv_pack(window_values):
             if self.global_kv is not None:
-                if side is not None and self.ratio == 2:
+                if self.ratio == 2 and getattr(self.global_kv.compressor, "fuse_vg", False):
+                    vg_sh = self.global_kv.compressor.project_vg(source_shard)
+                    if not pack_kv:
+                        return (
+                            window_values,
+                            vg_sh[:, :512].contiguous().view(torch.bfloat16),
+                            vg_sh[:, 512:].contiguous().view(torch.bfloat16),
+                        ), vg_sh
+                    packed = torch.cat((window_values, vg_sh.view(torch.bfloat16)), dim=1)
+                    return packed, packed
+                if side is not None and self.ratio == 2 and index_side.gates_task is not None:
                     gates_fn = index_side.gates(side)
                     if gates_fn is not None:
                         values_sh = self.global_kv.compressor.project_values(source_shard)
@@ -3976,18 +4067,29 @@ class PreparedAttention:
             quantize_swa_kv=quantize_swa_kv, qkv_encoded=qkv_encoded,
         )
         if self.global_kv is not None:
-            values_sh, gates_sh = self.global_kv.compressor.project_shard(source_shard)
-            if not pack_kv:
-                kv_pack_sh = (
-                    (window_values, values_sh.view(torch.bfloat16), gates_sh.view(torch.bfloat16))
-                    if self.ratio == 2 else (window_values, values_sh)
-                )
-            elif self.ratio == 2:
-                kv_pack_sh = torch.cat(
-                    (window_values, values_sh.view(torch.bfloat16), gates_sh.view(torch.bfloat16)), dim=1,
-                )
+            if self.ratio == 2 and getattr(self.global_kv.compressor, "fuse_vg", False):
+                vg_sh = self.global_kv.compressor.project_vg(source_shard)
+                if not pack_kv:
+                    kv_pack_sh = (
+                        window_values,
+                        vg_sh[:, :512].contiguous().view(torch.bfloat16),
+                        vg_sh[:, 512:].contiguous().view(torch.bfloat16),
+                    )
+                else:
+                    kv_pack_sh = torch.cat((window_values, vg_sh.view(torch.bfloat16)), dim=1)
             else:
-                kv_pack_sh = torch.cat((window_values, values_sh), dim=1)
+                values_sh, gates_sh = self.global_kv.compressor.project_shard(source_shard)
+                if not pack_kv:
+                    kv_pack_sh = (
+                        (window_values, values_sh.view(torch.bfloat16), gates_sh.view(torch.bfloat16))
+                        if self.ratio == 2 else (window_values, values_sh)
+                    )
+                elif self.ratio == 2:
+                    kv_pack_sh = torch.cat(
+                        (window_values, values_sh.view(torch.bfloat16), gates_sh.view(torch.bfloat16)), dim=1,
+                    )
+                else:
+                    kv_pack_sh = torch.cat((window_values, values_sh), dim=1)
         else:
             kv_pack_sh = window_values
         iq_sh = iw_sh = iq_quant = None

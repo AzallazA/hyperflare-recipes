@@ -90,6 +90,10 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
+from hyperflare_recipes.components.index_row_split import (
+    context_variant_name,
+    split_variants,
+)
 from hyperflare_recipes.components.packed_prefill import (
     NON_AR_PACKED_PREFILL_MAX_TOKENS,
     has_terminal_prefill_op,
@@ -573,6 +577,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.row_shard_attention
 
     @property
+    def row_shard_weights(self) -> str | None:
+        return getattr(self.parameters, "row_shard_weights", None)
+
+    @property
     def tiered_moe_offload(self):
         return self.parameters.tiered_moe_offload
 
@@ -770,6 +778,7 @@ class PreparationConfig(BasePreparationConfig):
                     if (self.parameters.speculation is not None and self.parameters.speculation.graph_budget is not None)
                     else 64
                 ),
+                row_shard_weights=self.row_shard_weights,
             )
             object.__setattr__(self, "policy", resolved)
 
@@ -3181,6 +3190,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
              + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
              + (len(config.batch_capacities) if False in modes else 0))
     count += len(PATCH_CAPACITIES) if vision_state is not None else 0
+    count += len(modes) * sum(
+        len(split_variants(policy, mode="prefill", capacity=capacity, scoring=None, world=shard.world_size, graph="prefill")) - 1
+        for capacity in config.prefill_capacities
+    )
     catalog_bytes = {}
     catalog_previous = torch.cuda.memory_allocated(device)
     _wrap_staged = None
@@ -3230,75 +3243,87 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         else ((kind, False, True),)
                     )
                     for graph_kind, encoder_only, sample in variants:
-                        rows = 1 if mode == "prefill" else capacity
-                        name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
-                        metadata[name] = Metadata.allocate(
-                            capacity, rows, blocks, device, steering=has_steering,
+                        _graph_split_variants = split_variants(
+                            policy,
+                            mode=mode,
+                            capacity=capacity,
+                            scoring=scoring if graph_kind == "scored_prefill" else None,
+                            world=shard.world_size,
+                            graph=graph_kind,
                         )
-                        storage = prefill_storage if mode == "prefill" else decoder_storage
-                        if graph_kind == "scored_prefill":
-                            storage = scored_storage
-                        scratch[name] = storage.rows(capacity, rows)
-                        from b12x.comm import pcie
-                        cap_pad_bytes = ((capacity + shard.world_size - 1) // shard.world_size * shard.world_size) * 5120 * 2
-                        use_prefill_collective = (
-                            prefill_collective is not None
-                            and mode == "prefill"
-                            and (
-                                (
-                                    capacity >= 512
-                                    if prefill_ar_capable
-                                    else (
-                                        (capacity >= 768 and capacity % (2 * shard.world_size * 128) == 0)
-                                        or (
-                                            prefill_half_slot_ar
-                                            and capacity >= 512
-                                            and cap_pad_bytes <= prefill_ar_max_bytes
+                        for variant in _graph_split_variants:
+                            rows = 1 if mode == "prefill" else capacity
+                            name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                            if variant:
+                                name = context_variant_name(name, policy.prefill.index_row_split_min_context)
+                            metadata[name] = Metadata.allocate(
+                                capacity, rows, blocks, device, steering=has_steering,
+                            )
+                            storage = prefill_storage if mode == "prefill" else decoder_storage
+                            if graph_kind == "scored_prefill":
+                                storage = scored_storage
+                            scratch[name] = storage.rows(capacity, rows)
+                            from b12x.comm import pcie
+                            cap_pad_bytes = ((capacity + shard.world_size - 1) // shard.world_size * shard.world_size) * 5120 * 2
+                            use_prefill_collective = (
+                                prefill_collective is not None
+                                and mode == "prefill"
+                                and (
+                                    (
+                                        capacity >= 512
+                                        if prefill_ar_capable
+                                        else (
+                                            (capacity >= 768 and capacity % (2 * shard.world_size * 128) == 0)
+                                            or (
+                                                prefill_half_slot_ar
+                                                and capacity >= 512
+                                                and cap_pad_bytes <= prefill_ar_max_bytes
+                                            )
                                         )
                                     )
-                                )
-                                and (
-                                    not isinstance(prefill_collective, pcie.DmaAllReduce)
-                                    or _prefill_uses_dma(capacity, shard.world_size, stream_overlap=config.stream_overlap)
+                                    and (
+                                        not isinstance(prefill_collective, pcie.DmaAllReduce)
+                                        or _prefill_uses_dma(capacity, shard.world_size, stream_overlap=config.stream_overlap)
+                                    )
                                 )
                             )
-                        )
-                        decoder = decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
-                            mode=mode,
-                            scoring=scoring if graph_kind == "scored_prefill" else None,
-                            runtime=prefill_collective if use_prefill_collective else collective,
-                            suffix_runtime=collective if use_prefill_collective else None,
-                            vocabulary_runtime=vocabulary_collective,
-                            coordinator=coordinator, session=session, name=name, workspace=arena,
-                            encoder_only=encoder_only,
-                            lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None)
-                        batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
-                            input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
-                            validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
-                            fuse_decode_prologue=(
-                                (mode == "decode")
-                                if policy is None
-                                else bool(policy.decode.fuse_decode_prologue)
-                            ),
+                            decoder = decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
+                                mode=mode,
+                                scoring=scoring if graph_kind == "scored_prefill" else None,
+                                runtime=prefill_collective if use_prefill_collective else collective,
+                                suffix_runtime=collective if use_prefill_collective else None,
+                                vocabulary_runtime=vocabulary_collective,
+                                coordinator=coordinator, session=session, name=name, workspace=arena,
+                                encoder_only=encoder_only,
+                                index_split_variant=variant,
+                                lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None)
+                            batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
+                                input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
+                                validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
+                                fuse_decode_prologue=(
+                                    (mode == "decode")
+                                    if policy is None
+                                    else bool(policy.decode.fuse_decode_prologue)
+                                ),
+                                )
+                            if glue_pass2:
+                                batch.functional_validation = True
+                            ctx_factory = (
+                                (PreparedDFly2Context if graph_kind == "scored_prefill" else _CONTEXT_DFLY2)
+                                if config.is_dfly2 else
+                                (scored_context_factory if graph_kind == "scored_prefill" else context_factory)
                             )
-                        if glue_pass2:
-                            batch.functional_validation = True
-                        ctx_factory = (
-                            (PreparedDFly2Context if graph_kind == "scored_prefill" else _CONTEXT_DFLY2)
-                            if config.is_dfly2 else
-                            (scored_context_factory if graph_kind == "scored_prefill" else context_factory)
-                        )
-                        forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
-                            coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                            context_factory=ctx_factory,
-                            sample=sample)
-                        if getattr(decoder, "is_asym_row_shard", False):
-                            forward.compilation_variant = f"rank{shard.rank}"
-                        fields = (*forward_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else forward_inputs
-                        if graph_kind == "prefill" and lookahead_inputs is not None:
-                            fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
-                        add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields,
-                            enabled=enabled, encoder_only=encoder_only)
+                            forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
+                                coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
+                                context_factory=ctx_factory,
+                                sample=sample)
+                            if getattr(decoder, "is_asym_row_shard", False):
+                                forward.compilation_variant = f"rank{shard.rank}"
+                            fields = (*forward_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else forward_inputs
+                            if graph_kind == "prefill" and lookahead_inputs is not None:
+                                fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
+                            add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields,
+                                enabled=enabled, encoder_only=encoder_only)
             if examples_pools:
                 _flush_examples_declaration_pools(
                     examples, examples_pools, next_pool_factory=_new_examples_pool

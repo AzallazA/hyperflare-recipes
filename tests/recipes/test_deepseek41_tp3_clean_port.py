@@ -95,7 +95,8 @@ def test_tp3_resident_18k_policy_defaults():
     m = pol.memory
     assert m.embed_host is True
     assert m.embed_rows is True
-    assert m.host_embed_max_ctas == 128
+    assert m.host_embed_max_ctas == 256
+    assert m.host_embed_overlap_max_ctas == 64
     assert m.shard_host_embed is True
     assert m.vision_host is True
     assert m.vision_stage is True
@@ -139,7 +140,7 @@ def test_tp3_resident_18k_policy_defaults():
     assert p.phased_wg_l1_19 is True
     assert p.wg_decouple_wob is True
     assert p.wob_double_buf is True
-    assert p.hide_wob_max_h == 4224
+    assert p.hide_wob_max_h == 7680
     assert p.comp_views3 is True
     assert p.ffn_packed_views3 is True
     assert p.indexer_query_rows == 3072
@@ -1239,7 +1240,7 @@ def test_policy_defaults_and_validation_all_regimes():
     assert pol_tp3.prefill.overlap_engram_lookup is True
     assert pol_tp3.prefill.decouple_engram_dma is True
     assert pol_tp3.prefill.decollide_engram1_mlp0 is True
-    assert pol_tp3.prefill.pace_engram_cr_mlp1 == 1
+    assert pol_tp3.prefill.pace_engram_cr_mlp1 == 2
     assert pol_tp3.prefill.fix_l14_engram_overlap is True
     assert pol_tp3.decode.engram2_stage1_layer == 10
     assert pol_tp3.decode.engram2_stage2_layer == 13
@@ -1697,26 +1698,36 @@ def test_manifest_parameters_omits_legacy_default_weight_fingerprints():
 
     sm120 = SimpleNamespace(capability=(12, 0), total_bytes=96 << 30, integrated=False)
 
-    # Legacy TP4 resident (no steering_sidecar): omits both fingerprints.
-    tp4_params = DeepSeek41Parameters(
+    # Legacy default (e.g. TP8 / shared-extents baseline, no steering_sidecar): omits both fingerprints.
+    tp8_params = DeepSeek41Parameters(
         prefill_chunk=4096,
         row_shard_prefill=True,
         row_shard_attention=True,
         speculation=SpeculationParameters(method="dspark", draft_tokens=7),
     )
+    tp8_ctx = ParameterContext(world_size=8, gpus=(sm120,) * 8)
+    tp8_keys = {k for k, _, _ in tp8_params.manifest_parameters(tp8_ctx)}
+    assert "deepseek41.target_weight_layout_fingerprint" not in tp8_keys
+    assert "deepseek41.draft_weight_layout_fingerprint" not in tp8_keys
+
+    # TP4 resident preserves legacy default target and draft weight layouts.
     tp4_ctx = ParameterContext(world_size=4, gpus=(sm120,) * 4)
-    tp4_keys = {k for k, _, _ in tp4_params.manifest_parameters(tp4_ctx)}
+    tp4_pol = tp8_params.resolve_policy(tp4_ctx)
+    tp4_keys = {k for k, _, _ in tp8_params.manifest_parameters(tp4_ctx)}
+    assert tp4_pol.prefill.strided_compressor_gemm is False
+    assert tp4_pol.prefill.fused_swiglu_up_quant is False
+    assert tp4_pol.prefill.shdn_dp_tactics is False
     assert "deepseek41.target_weight_layout_fingerprint" not in tp4_keys
     assert "deepseek41.draft_weight_layout_fingerprint" not in tp4_keys
 
     # SM120 TP3 all-resident: emits BOTH target and draft fingerprints.
     tp3_ctx = ParameterContext(world_size=3, gpus=(sm120,) * 3)
-    tp3_entries = {k: (s, v) for k, s, v in tp4_params.manifest_parameters(tp3_ctx)}
+    tp3_entries = {k: (s, v) for k, s, v in tp8_params.manifest_parameters(tp3_ctx)}
     assert tp3_entries["deepseek41.target_weight_layout_fingerprint"][0] == ParameterScope.TARGET_WEIGHT
     assert tp3_entries["deepseek41.draft_weight_layout_fingerprint"][0] == ParameterScope.DRAFT_WEIGHT
 
     # Policy rep_wob=True diverges from legacy default target layout.
-    legacy_pol = DeepSeek41TP3Policy.resolve(world_size=4, prefill_chunk_size=4096)
+    legacy_pol = DeepSeek41TP3Policy.resolve(world_size=8, prefill_chunk_size=4096)
     assert legacy_pol.has_non_legacy_target_weight_layout() is False
     assert legacy_pol.has_non_legacy_draft_weight_layout() is False
     rep_wob_pol = replace(legacy_pol, memory=replace(legacy_pol.memory, rep_wob=True))
