@@ -382,7 +382,7 @@ def test_memory_placement_policy_host_embed_validation_and_tp3_defaults():
     )
     assert pol_rs.memory.embed_host is True
     assert pol_rs.memory.embed_rows is True
-    assert pol_rs.memory.host_embed_max_ctas == DEFAULT_HOST_EMBED_MAX_CTAS
+    assert pol_rs.memory.host_embed_max_ctas == 256
     assert pol_rs.memory.shard_host_embed is True
     assert pol_rs.memory.vision_stage_copy == "kernel"
     assert pol_rs.decode.overlap_host_embed is True

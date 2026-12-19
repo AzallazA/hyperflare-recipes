@@ -37,7 +37,7 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
-from .tp3_policy import DeepSeek41TP3Policy
+from .tp3_policy import DeepSeek41TP3Policy, parse_row_shard_weights
 
 
 def _steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
@@ -205,6 +205,18 @@ class DeepSeek41Parameters(RecipeParameters):
              " replicated attention projections and KV gathers; requires --row-shard-prefill",
         status_label=lambda v: "row-sharded attention" if v else None,
     )
+    row_shard_weights: str | None = param(
+        None,
+        flag="--row-shard-weights",
+        metavar="SPEC",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        help="optional asymmetric row-shard weights across TP ranks for prefill calibration "
+             "(preset: uniform, tp3_thermal_mild, tp3_thermal_strong; or comma-separated ints e.g. 34,34,32)",
+        status_label=lambda v: f"row-shard weights ({v})" if v else None,
+        in_dict=False,
+    )
     steering_sidecar: str | None = param(
         None,
         flag="--steering-sidecar",
@@ -288,6 +300,10 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
             raise TypeError("row_shard_attention must be a boolean")
+        if self.row_shard_weights is not None:
+            if not isinstance(self.row_shard_weights, str):
+                raise TypeError("row_shard_weights must be a string or None")
+            parse_row_shard_weights(self.row_shard_weights)
         if type(self.packed_prefill) is not bool:
             raise TypeError("packed_prefill must be a boolean")
         if self.resident_max_concurrency is not None and (
@@ -372,6 +388,7 @@ class DeepSeek41Parameters(RecipeParameters):
             trellismx=is_trellismx,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
+            row_shard_weights=self.row_shard_weights,
         )
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
@@ -482,6 +499,13 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
+        if self.row_shard_weights is not None:
+            try:
+                parsed_rsw = parse_row_shard_weights(self.row_shard_weights, world_size=context.world_size)
+            except (TypeError, ValueError) as exc:
+                raise UsageError(f"invalid --row-shard-weights: {exc}") from exc
+            if parsed_rsw is not None and not (self.row_shard_prefill and self.row_shard_attention):
+                raise UsageError("--row-shard-weights requires --row-shard-prefill and --row-shard-attention")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
             raise UsageError("--enable-offload cannot accompany --row-shard-prefill")
         if self.row_shard_prefill and not self._is_unified_offload_export(context):
@@ -538,7 +562,11 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = super().unified_export_entries(
             context, kernel_cache=kernel_cache, staging_dir=staging_dir,
         )
-        if entries is None or (not self.row_shard_prefill and self.resident_max_concurrency is None):
+        if entries is None or (
+            not self.row_shard_prefill
+            and self.row_shard_weights is None
+            and self.resident_max_concurrency is None
+        ):
             return entries
         adjusted = []
         for entry in entries:
@@ -549,13 +577,16 @@ class DeepSeek41Parameters(RecipeParameters):
                 strip_flags.append("--resident-max-concurrency")
                 child_params = replace(child_params, resident_max_concurrency=None)
             if child_params.tiered_moe_offload.enabled:
-                if self.row_shard_prefill:
+                if self.row_shard_prefill or self.row_shard_weights is not None:
                     child_params = replace(
                         child_params,
                         row_shard_prefill=False,
                         row_shard_attention=False,
+                        row_shard_weights=None,
                     )
-                    strip_flags.extend(("--row-shard-prefill", "--row-shard-attention"))
+                    strip_flags.extend(
+                        ("--row-shard-prefill", "--row-shard-attention", "--row-shard-weights")
+                    )
             elif self.resident_max_concurrency is not None:
                 target_mc = int(self.resident_max_concurrency)
                 base_mc = int(child_params.max_concurrency)

@@ -86,13 +86,19 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     radix passes. Changes Markov partition layout (needs fresh
     weight export). Qualified at TP4 concurrency 1; TP2 and higher concurrency
     remain open in [docs/TODO.txt](../TODO.txt).
-  - `--row-shard-prefill` / `--row-shard-attention`: row-sharded prefill (and
-    sequence-parallel attention when both are set; `--row-shard-attention`
-    requires `--row-shard-prefill`). Admits TP2 and TP4 on SM120/SM121, plus TP3
-    on cross-host RoCE ranks, SM121, or when PCIe `DcpAllToAll` TP3 support is available.
+  - `--row-shard-prefill` / `--row-shard-attention` / `--row-shard-weights`:
+    row-sharded prefill (and sequence-parallel attention when both are set;
+    `--row-shard-attention` requires `--row-shard-prefill`). Optional
+    `--row-shard-weights` accepts a preset (`uniform`, `tp3_thermal_mild`,
+    `tp3_thermal_strong`) or a comma-separated positive integer tuple matching
+    world size to assign asymmetric row-shard weights across ranks when both
+    `--row-shard-prefill` and `--row-shard-attention` are active. Admits TP2
+    and TP4 on SM120/SM121, plus TP3 on cross-host RoCE ranks, SM121, or when
+    PCIe `DcpAllToAll` TP3 support is available.
     Rejected on standalone `--enable-offload` runs; permitted on unified
-    `--enable-offload` exports where offloaded entries strip `--row-shard-prefill`
-    and `--row-shard-attention` while resident entries retain them. Qualified for
+    `--enable-offload` exports where offloaded entries strip `--row-shard-prefill`,
+    `--row-shard-attention`, and `--row-shard-weights` while resident entries
+    retain them. Qualified for
     text serving at TP4 on single-host SM120 PCIe; SM103, SM121, TP2, TP3, TP6,
     RoCE, vision, and scored prefill remain open in [docs/TODO.txt](../TODO.txt).
   - `--enable-offload`: unified fixed-residency + 3-tier MoE offload export on
@@ -117,7 +123,15 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     reclaims VRAM via zero-replication attention weight gather, host-mapped
     embeddings (`HostRowGather`), host-staged vision/Markov/Engram staging, and
     per-layer staged compilation so all 384 routed experts fit resident without
-    offload.
+    offload. At 18,432-token prefill chunks, the TP3 policy retains the thinned
+    10-bucket ladder (`64..18432`) and `(18432,)` `TerminalPrefill` skip-suffix
+    and emits a `prefill18432-split-ctx258048` deep-context variant (dispatched
+    by Helios `catalog::select_context_variant` when `chunk_start >= 258048`) so
+    the base `prefill18432` graph bounds `DSAIndexerCapabilities.max_kv_len`
+    to `276479` (`258048 + 18432 - 1`) while deeper chunks run unbounded.
+    Enabling `strided_compressor_gemm` on supported `b12x` builds updates
+    `target_weight_layout_fingerprint` and requires fresh target weight export
+    when moving from a non-strided core.
   - *SM120 TP4 high-concurrency (text serving qualified at TP4; higher concurrency and packed-prefill / vocabulary-parallel combinations tracked in [docs/TODO.txt](../TODO.txt)):*
     supports up to C=64 with packed prefill and vocabulary-parallel sampling.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*

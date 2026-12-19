@@ -25,7 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, ClassVar
 
 # DeepSeek-V4.1 physical byte sizes for host-offload planner accounting.
@@ -116,6 +116,43 @@ _TP3_PREFILL_LADDERS: dict[int, tuple[int, ...]] = {
 SKIP_SUFFIX_DEFAULT: tuple[int, ...] = (3072, 3584, 4096)
 
 
+def _b12x_supports_direct_dst_targets() -> bool:
+    """Return True when b12x PCIe DMA supports zero-SM multi-target all-gather + data_done_event."""
+    try:
+        from b12x.comm import pcie
+    except ImportError:
+        return False
+    return bool(
+        getattr(pcie, "SUPPORTS_DIRECT_DST_TARGETS", False)
+        and getattr(pcie, "SUPPORTS_DATA_DONE_EVENT", False)
+    )
+
+
+def _b12x_supports_strided_compressor_vg() -> bool:
+    """Return True when b12x ratio-2 MLA compressor accepts 2D row-strided values/gates."""
+    from hyperflare_recipes.recipes.deepseek41.attention import _ratio2_supports_strided_vg
+
+    return _ratio2_supports_strided_vg()
+
+
+def _b12x_supports_fused_swiglu_up_quant() -> bool:
+    """Return True when b12x exposes fused 288-thread Prefill128x256 SwiGLU+MXFP8Quant."""
+    from hyperflare_recipes.components.dense_epilogues import (
+        supports_fused_swiglu_up_quant_runtime,
+    )
+
+    return supports_fused_swiglu_up_quant_runtime()
+
+
+def _b12x_supports_shdn_dp_tactics() -> bool:
+    """Return True when b12x exposes Prefill128x256 v15 data-parallel dense GEMM tactics."""
+    from hyperflare_recipes.components.dense_epilogues import (
+        _prefill_128x256_v15_available,
+    )
+
+    return _prefill_128x256_v15_available()
+
+
 def default_tp3_prefill_ladder(chunk_size: int) -> tuple[int, ...] | None:
     """Return the compact prefill ladder for a TP=3 chunk size, or None for default ladder."""
     return _TP3_PREFILL_LADDERS.get(int(chunk_size))
@@ -197,6 +234,67 @@ def _trellismx_host_staging_kwargs(
     }
 
 
+ROW_SHARD_WEIGHT_PRESETS: dict[str, tuple[int, ...] | None] = {
+    "uniform": None,
+    "tp3_thermal_mild": (34, 34, 32),
+    "tp3_thermal_strong": (35, 34, 31),
+}
+
+
+def parse_row_shard_weights(
+    spec: str | tuple[int, ...] | list[int] | None,
+    *,
+    world_size: int | None = None,
+) -> tuple[int, ...] | None:
+    """Parse a row-shard weight preset name, comma-separated positive ints, or int sequence.
+
+    Returns ``None`` for uniform weights (including ``None``, ``"uniform"``, or all-equal tuples)
+    so callers keep symmetric zero-padding schedules unless an uneven split is requested.
+    """
+    if spec is None:
+        return None
+    weights: tuple[int, ...] | None
+    if isinstance(spec, str):
+        key = spec.strip().lower()
+        if not key or key == "none":
+            return None
+        if key in ROW_SHARD_WEIGHT_PRESETS:
+            weights = ROW_SHARD_WEIGHT_PRESETS[key]
+        else:
+            parts = [part.strip() for part in key.split(",")]
+            if not parts or any(not part for part in parts):
+                raise ValueError(
+                    f"invalid row_shard_weights spec {spec!r}; expected preset {sorted(ROW_SHARD_WEIGHT_PRESETS)} "
+                    "or comma-separated positive integers (e.g. '34,34,32')"
+                )
+            try:
+                weights = tuple(int(part) for part in parts)
+            except ValueError as exc:
+                raise ValueError(
+                    f"invalid row_shard_weights spec {spec!r}; expected preset {sorted(ROW_SHARD_WEIGHT_PRESETS)} "
+                    "or comma-separated positive integers (e.g. '34,34,32')"
+                ) from exc
+    elif isinstance(spec, (tuple, list)):
+        if not spec:
+            raise ValueError("row_shard_weights sequence must be non-empty")
+        for val in spec:
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise TypeError(f"row_shard_weights entries must be positive ints, got {val!r}")
+        weights = tuple(int(val) for val in spec)
+    else:
+        raise TypeError(f"row_shard_weights must be a preset str, int tuple/list, or None, got {type(spec).__name__}")
+
+    if weights is None:
+        return None
+    if any(val <= 0 for val in weights):
+        raise ValueError(f"row_shard_weights must be positive: {weights!r}")
+    if world_size is not None and len(weights) != int(world_size):
+        raise ValueError(f"row_shard_weights length {len(weights)} does not match world_size={int(world_size)}: {weights!r}")
+    if len(set(weights)) <= 1:
+        return None
+    return weights
+
+
 def compute_row_shard_splits(
     half_tokens: int,
     world: int,
@@ -267,6 +365,7 @@ class MemoryPlacementPolicy:
     embed_host: bool = False
     embed_rows: bool = False
     host_embed_max_ctas: int = 128
+    host_embed_overlap_max_ctas: int = 48
     shard_host_embed: bool = False
 
     # Host-mapped vision tower with per-block VRAM staging + host image feature arena.
@@ -325,6 +424,10 @@ class MemoryPlacementPolicy:
             raise ValueError("shard_host_embed requires embed_rows=True")
         if self.host_embed_max_ctas <= 0:
             raise ValueError(f"host_embed_max_ctas must be positive, got {self.host_embed_max_ctas!r}")
+        if self.host_embed_overlap_max_ctas <= 0:
+            raise ValueError(
+                f"host_embed_overlap_max_ctas must be positive, got {self.host_embed_overlap_max_ctas!r}"
+            )
         if self.scratch_pool_split not in (0, 8):
             raise ValueError(f"scratch_pool_split must be 0 or 8, got {self.scratch_pool_split!r}")
         if self.indexer_bench_mib <= 0:
@@ -358,6 +461,8 @@ class PrefillSchedulePolicy:
     non_ar_packed_prefill_max_tokens: int = 1024
     prefill_graphs: tuple[int, ...] | None = None
     prefill_skip_suffix: tuple[int, ...] | None = None
+    index_row_split: tuple[int, ...] | None = None
+    index_row_split_min_context: int | None = None
 
     # Zero-rep attention weight gather (components/weight_gather.py).
     weight_prepack: bool = False
@@ -371,9 +476,14 @@ class PrefillSchedulePolicy:
     wg_woa_views3: bool = False
     asym_wob_phased: bool = False
     direct_dst_wg: bool = False
-    precompact_wob_mode: str = "off"
+    precompact_wob_mode: str = "off"  # "off" | "l0" | "hiprio" | "all"
     unpack_evict_first: bool = False
     moe_reserve_sms: int | None = None
+
+    # Dense & compressor prefill kernel fusions.
+    strided_compressor_gemm: bool = False
+    fused_swiglu_up_quant: bool = False
+    shdn_dp_tactics: bool = False
 
     # Peak-pool0 discipline (<= 962 MiB at PREFILL=18432).
     defer_qb_half_b: bool = False
@@ -381,7 +491,9 @@ class PrefillSchedulePolicy:
     hide_wob_max_h: int = 4224
     comp_views3: bool = False
     ffn_packed_views3: bool = False
+    direct_dst_ffn_ag: bool = False
     comp_pre_qb_half_b: bool = False
+    row_shard_attn_min_tokens: int = 0
 
     # Prefill overlaps & scheduling.
     indexer_query_rows: int = 2048
@@ -397,17 +509,23 @@ class PrefillSchedulePolicy:
     pace_comp_crmlp1: bool = False
     defer_ffna_behind_kvb: bool = False
     comp_early_kva: bool = False
+    comp_early_kva_overlap: bool = False
     boundary_pace_mlp1: bool = False
     boundary_unblock_val_gather: bool = False
     boundary_overlap_cr_mlp1b: bool = False
+    boundary_fifo_pack: bool = False
+    l19_epilogue_overlap: bool = False
     early_woa_ffnb: bool = False
     early_woa_ffnb_nonrep: bool = False
     decollide_l0_h2d: bool = False
     l0_decouple_qb: bool = False
     l0_decouple_h2d_wob: bool = False
     decollide_l0_qb_h2d: bool = False
+    l0_early_woa: bool = False
     hide_wob_before_qb: bool = False
+    decollide_wob_unpack: bool = False
     defer_l0_engram_blk0: bool = False
+    fix_l13_engram0_hide: bool = False
     split_wo_wait: bool = False
     wo_micro_chunk: bool = False
 
@@ -434,6 +552,7 @@ class PrefillSchedulePolicy:
     engram_overlap_cr_mlp1: bool = False
     overlap_l1_engram_w4a8: bool = False
     hoist_kv_engram_dma: bool = False
+    defer_engram_qb_woa: bool = False
     engram_lookup_mode: str = "vec4"  # "vec4" | "legacy" | "h2d_hbm"
     engram_no_readiness_barrier: bool = False
 
@@ -465,6 +584,23 @@ class PrefillSchedulePolicy:
             raise ValueError(f"engram_prefetch_blk0 must be in (0, 1, 2, 3), got {self.engram_prefetch_blk0!r}")
         if self.pace_engram_cr_mlp1 not in (0, 1, 2):
             raise ValueError(f"pace_engram_cr_mlp1 must be in (0, 1, 2), got {self.pace_engram_cr_mlp1!r}")
+        if self.index_row_split_min_context is not None and self.index_row_split_min_context <= 0:
+            raise ValueError(
+                f"index_row_split_min_context must be positive, got {self.index_row_split_min_context!r}"
+            )
+        if self.row_shard_attn_min_tokens < 0:
+            raise ValueError(
+                f"row_shard_attn_min_tokens must be non-negative, got {self.row_shard_attn_min_tokens!r}"
+            )
+        if self.moe_reserve_sms is not None and self.moe_reserve_sms < 0:
+            raise ValueError(f"moe_reserve_sms must be non-negative, got {self.moe_reserve_sms!r}")
+        if self.row_shard_weights is not None:
+            if not isinstance(self.row_shard_weights, tuple) or not self.row_shard_weights:
+                raise ValueError(
+                    f"row_shard_weights must be None or a non-empty tuple of positive ints, got {self.row_shard_weights!r}"
+                )
+            if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in self.row_shard_weights):
+                raise ValueError(f"row_shard_weights must contain positive ints, got {self.row_shard_weights!r}")
 
 
 @dataclass(frozen=True)
@@ -643,10 +779,12 @@ class DeepSeek41TP3Policy:
         speculative_graph_budget: int = 64,
         resident_budget_bytes: int | None = None,
         staged_compile: bool = True,
+        row_shard_weights: str | tuple[int, ...] | list[int] | None = None,
     ) -> "DeepSeek41TP3Policy":
         """Automatically resolve optimal SM120 / TP=1..4 (MXFP4 & TrellisMX) policies from topology & flags."""
         world = int(world_size)
         chunk = int(prefill_chunk_size)
+        parsed_row_shard_weights = parse_row_shard_weights(row_shard_weights, world_size=world)
         is_pcie_resident = (
             not is_sm103
             and not is_sm121
@@ -683,7 +821,8 @@ class DeepSeek41TP3Policy:
             memory = MemoryPlacementPolicy(
                 embed_host=True,
                 embed_rows=True,
-                host_embed_max_ctas=128,
+                host_embed_max_ctas=256,
+                host_embed_overlap_max_ctas=64,
                 shard_host_embed=use_rs,
                 vision_host=True,
                 vision_stage=True,
@@ -720,6 +859,7 @@ class DeepSeek41TP3Policy:
             skip_suffix = default_tp3_skip_suffix(chunk, ladder)
             rs_only_dma = bool(use_rs and chunk >= 1024 and chunk % (2 * world * 128) == 0)
             idx_q_rows = 3072 if (use_rsa and chunk >= 3072) else 2048
+            deep_ctx_split = bool(use_rs and chunk == 18432)
 
             prefill = PrefillSchedulePolicy(
                 prefill_dma=True,
@@ -729,6 +869,13 @@ class DeepSeek41TP3Policy:
                 non_ar_packed_prefill_max_tokens=1024 if rs_only_dma else 2048,
                 prefill_graphs=ladder,
                 prefill_skip_suffix=skip_suffix,
+                index_row_split=(chunk,) if deep_ctx_split else None,
+                # Helios selects -split-ctx<min> when chunk_start >= min_context, so
+                # base prefill18432 reaches max_kv_len = min_context + 18432 - 1.
+                # Setting min_context = 276480 - 18432 = 258048 bounds base max_kv_len
+                # to 276479 (< b12x DEEP_CTX_QT11_C2_MIN_KV_LEN = 276480) for every
+                # contiguous and prefix-cached chunk routed to base prefill18432.
+                index_row_split_min_context=258048 if deep_ctx_split else None,
                 weight_prepack=use_rsa,
                 phased_wg_l1_19=use_rsa,
                 asym_wg_dma=use_rsa,
@@ -739,13 +886,21 @@ class DeepSeek41TP3Policy:
                 vec_unpack_views3=use_rsa,
                 wg_woa_views3=use_rsa,
                 asym_wob_phased=use_rsa,
-                moe_reserve_sms=2 if use_rs else None,
+                direct_dst_wg=use_rsa and _b12x_supports_direct_dst_targets(),
+                precompact_wob_mode="off",
+                unpack_evict_first=use_rsa,
+                moe_reserve_sms=6 if use_rs else None,
+                strided_compressor_gemm=_b12x_supports_strided_compressor_vg(),
+                fused_swiglu_up_quant=_b12x_supports_fused_swiglu_up_quant(),
+                shdn_dp_tactics=_b12x_supports_shdn_dp_tactics(),
                 defer_qb_half_b=use_rsa,
                 hide_wob_8k=use_rsa,
-                hide_wob_max_h=4224,
+                hide_wob_max_h=7680,
                 comp_views3=use_rsa,
                 ffn_packed_views3=use_rs,
+                direct_dst_ffn_ag=use_rsa and _b12x_supports_direct_dst_targets(),
                 comp_pre_qb_half_b=use_rsa,
+                row_shard_attn_min_tokens=6144 if (use_rsa and chunk >= 6144) else 0,
                 indexer_query_rows=idx_q_rows,
                 index_side_prefill=True,
                 row_shard_index_overlap=use_rsa,
@@ -759,17 +914,23 @@ class DeepSeek41TP3Policy:
                 pace_comp_crmlp1=use_rsa,
                 defer_ffna_behind_kvb=use_rsa,
                 comp_early_kva=use_rsa,
+                comp_early_kva_overlap=use_rsa,
                 boundary_pace_mlp1=use_rsa,
                 boundary_unblock_val_gather=use_rsa,
                 boundary_overlap_cr_mlp1b=use_rsa,
+                boundary_fifo_pack=use_rsa,
+                l19_epilogue_overlap=use_rsa,
                 early_woa_ffnb=use_rsa,
                 early_woa_ffnb_nonrep=use_rsa,
-                decollide_l0_h2d=False,
-                l0_decouple_qb=False,
-                l0_decouple_h2d_wob=False,
-                decollide_l0_qb_h2d=False,
+                decollide_l0_h2d=use_rsa,
+                l0_decouple_qb=use_rsa,
+                l0_decouple_h2d_wob=use_rsa,
+                decollide_l0_qb_h2d=use_rsa,
+                l0_early_woa=False,
                 hide_wob_before_qb=use_rsa,
+                decollide_wob_unpack=use_rsa,
                 defer_l0_engram_blk0=use_rs,
+                fix_l13_engram0_hide=use_rs,
                 split_wo_wait=use_rsa,
                 wo_micro_chunk=True,
                 engram_proj_stream_dual=use_rs,
@@ -782,7 +943,7 @@ class DeepSeek41TP3Policy:
                 overlap_engram_lookup=use_rs,
                 decouple_engram_dma=use_rs,
                 decollide_engram1_mlp0=use_rs,
-                pace_engram_cr_mlp1=1 if use_rsa else 0,
+                pace_engram_cr_mlp1=2 if use_rsa else 0,
                 fix_l14_engram_overlap=use_rs,
                 engram_prefill_chunk_rows=6144,
                 engram_chunk_rows=768,
@@ -794,10 +955,12 @@ class DeepSeek41TP3Policy:
                 engram_overlap_cr_mlp1=use_rs,
                 overlap_l1_engram_w4a8=use_rs,
                 hoist_kv_engram_dma=use_rsa,
+                defer_engram_qb_woa=use_rsa,
                 engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
                 staged_row_shard_max_tokens=0,
+                row_shard_weights=parsed_row_shard_weights if use_rsa else None,
             )
 
             decode = DecodeFusionPolicy(
@@ -910,6 +1073,7 @@ class DeepSeek41TP3Policy:
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
                 staged_row_shard_max_tokens=tp4_rs_stage_max,
+                row_shard_weights=parsed_row_shard_weights if use_rsa else None,
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
@@ -985,6 +1149,11 @@ class DeepSeek41TP3Policy:
                 prefill_strided_ffn_a=True,
                 async_csf_decode=True,
                 wo_micro_chunk=True,
+                row_shard_weights=(
+                    parsed_row_shard_weights
+                    if (row_shard_prefill and row_shard_attention)
+                    else None
+                ),
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
@@ -1107,6 +1276,7 @@ class DeepSeek41TP3Policy:
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
                 staged_row_shard_max_tokens=rs_stage_max,
+                row_shard_weights=parsed_row_shard_weights if use_rsa else None,
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
@@ -1191,6 +1361,7 @@ class DeepSeek41TP3Policy:
                 engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
+                row_shard_weights=parsed_row_shard_weights if (row_shard_prefill and row_shard_attention) else None,
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
@@ -1244,8 +1415,10 @@ class DeepSeek41TP3Policy:
             share_engram_token_map=not is_sm103,
             share_engram_residual=not is_sm103,
         )
+        use_rsa = bool(row_shard_prefill and row_shard_attention)
         prefill = PrefillSchedulePolicy(
             staged_compile=bool(staged_compile) and not is_sm103,
+            row_shard_weights=parsed_row_shard_weights if use_rsa else None,
         )
         decode = DecodeFusionPolicy(
             spec_graph_budget=int(speculative_graph_budget),
@@ -1262,9 +1435,19 @@ class DeepSeek41TP3Policy:
             tiered_offload=bool(tiered_offload),
         )
 
+    def with_row_shard_weights(
+        self,
+        weights: str | tuple[int, ...] | list[int] | None,
+    ) -> "DeepSeek41TP3Policy":
+        """Return a copy of this policy with validated ``prefill.row_shard_weights`` applied."""
+        parsed = parse_row_shard_weights(weights, world_size=self.world_size)
+        if parsed is not None and not (self.row_shard_prefill and self.row_shard_attention):
+            raise ValueError("asymmetric row_shard_weights require row_shard_prefill and row_shard_attention")
+        return replace(self, prefill=replace(self.prefill, row_shard_weights=parsed))
+
     def target_weight_fingerprint_fields(self) -> dict[str, Any]:
         """Return TP-invariant target-weight-layout fields for ``--reuse-weights`` & LCM combine checks."""
-        return {
+        fields: dict[str, Any] = {
             "embed_host": self.memory.embed_host,
             "vision_host": self.memory.vision_host,
             "zero_rep_attention": self.memory.zero_rep_attention,
@@ -1273,6 +1456,9 @@ class DeepSeek41TP3Policy:
             "engram_full_projection": self.memory.engram_full_projection,
             "engram_projection_gather": self.memory.engram_projection_gather,
         }
+        if self.prefill.strided_compressor_gemm:
+            fields["strided_compressor_gemm"] = True
+        return fields
 
     def draft_weight_fingerprint_fields(self) -> dict[str, Any]:
         """Return TP-invariant draft-weight-layout fields for ``--reuse-weights`` & LCM combine checks."""
@@ -1311,6 +1497,8 @@ class DeepSeek41TP3Policy:
             raw["prefill"]["prefill_graphs"] = list(self.prefill.prefill_graphs)
         if self.prefill.prefill_skip_suffix is not None:
             raw["prefill"]["prefill_skip_suffix"] = list(self.prefill.prefill_skip_suffix)
+        if self.prefill.index_row_split is not None:
+            raw["prefill"]["index_row_split"] = list(self.prefill.index_row_split)
         if self.prefill.row_shard_weights is not None:
             raw["prefill"]["row_shard_weights"] = list(self.prefill.row_shard_weights)
         return raw

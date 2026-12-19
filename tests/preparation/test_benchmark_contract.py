@@ -105,7 +105,10 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "PreparedVarlenGather": 1,
     },
     "components.compressed_mla": {"PreparedCompressedCacheWriter": 1},
-    "components.dense_epilogues": {"PreparedFusedActDown:self.act_plan": 1},
+    "components.dense_epilogues": {
+        "PreparedFusedActDown:self.act_plan": 1,
+        "PreparedFusedMXFP8SwiGLUUpQuant:self.quantizer_plan": 1,  # fixed MXFP8 row-quantizer plan
+    },
     "components.embedding": {"PreparedEmbedding": 1},
     "components.fp8_indexer": {"PreparedFP8Indexer:self.query_plan": 1},
     "components.gated_delta": {"PreparedGDN:self.fused_verify_plan": 1},

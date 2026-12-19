@@ -99,6 +99,16 @@ def _dsa_bind_supports_request_mapping() -> bool:
     return _callable_accepts_kwargs(dsa.bind, ("request_ids", "query_start_loc"))
 
 
+def _dsa_caps_supports_max_kv_len() -> bool:
+    """Return True when public ``b12x.attention.dsa_indexer.Caps`` accepts ``max_kv_len``."""
+    if dataclasses.is_dataclass(dsa.Caps):
+        return any(field.name == "max_kv_len" for field in dataclasses.fields(dsa.Caps))
+    try:
+        return "max_kv_len" in inspect.signature(dsa.Caps).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _dsa_supports_persistent_merge_state() -> bool:
     return _callable_accepts_kwargs(dsa.bind, ("persistent_merge_state",)) and _dsa_caps_supports_field(
         "persistent_merge_state"
@@ -726,6 +736,7 @@ class PreparedMXFP4Indexer:
         examples=None,
         example_role=None,
         persistent_merge_state_max_rows: int = 0,
+        max_kv_len: int = 0,
     ):
         if isinstance(persistent_merge_state_max_rows, bool) or persistent_merge_state_max_rows < 0:
             raise ValueError(
@@ -839,6 +850,8 @@ class PreparedMXFP4Indexer:
             )
             caps_extra["dynamic_force_newest"] = True
             required_dcp_operands.append("force_newest_rows")
+        if int(max_kv_len or 0) > 0 and _dsa_caps_supports_max_kv_len():
+            caps_extra["max_kv_len"] = int(max_kv_len)
         caps = dsa.Caps(
             device=query.device,
             num_q_heads=query.shape[1],
