@@ -888,10 +888,166 @@ def _wg_sig(wg) -> tuple:
         bool(getattr(wg, "_wob_hiprio_compact", False)),
         bool(getattr(wg, "_unpack_evict_first", False)),
         bool(getattr(wg_pol, "unpack_evict_first", False)),
+        bool(getattr(wg, "has_rotated_groups", False)),
     )
 
 
-def _attention_sig(attn) -> tuple:
+def _layer_attn_heads(layer) -> int:
+    attn = getattr(layer, "attention", None)
+    q_shape = None if attn is None else getattr(attn, "query_shape", None)
+    if isinstance(q_shape, tuple) and len(q_shape) >= 2:
+        return int(q_shape[1])
+    return 0
+
+
+def _decoder_has_rotated_heads(decoder) -> bool:
+    layers = getattr(decoder, "layers", ()) or ()
+    heads = {_layer_attn_heads(layer) for layer in layers} - {0}
+    if len(heads) > 1:
+        return True
+    if not heads:
+        if bool(getattr(getattr(decoder, "weight_gather", None), "has_rotated_groups", False)):
+            return True
+        policy = getattr(decoder, "policy", None)
+        mem = None if policy is None else getattr(policy, "memory", None)
+        if bool(getattr(mem, "rotate_attention_groups", False)) and _decoder_world_size(decoder) > 1:
+            return True
+    return False
+
+
+def _decoder_world_size(decoder) -> int:
+    shard = getattr(getattr(decoder, "weights", None), "shard", None)
+    world = getattr(shard, "world_size", None)
+    if isinstance(world, int) and world > 1:
+        return world
+    policy = getattr(decoder, "policy", None)
+    pworld = getattr(policy, "world_size", None)
+    if isinstance(pworld, int) and pworld > 1:
+        return pworld
+    return 1
+
+
+def _append_variant_tag(variant: str, tag: str) -> str:
+    return f"{variant}_{tag}" if tag else variant
+
+
+def scope_compilation_variant_for_rank(base: str, rank: int) -> str:
+    """Append a ``rank{rank}`` token to ``base`` compilation_variant idempotently."""
+    base_str = str(base or "shared")
+    rank_tag = f"rank{int(rank)}"
+    if rank_tag in base_str.split("_"):
+        return base_str
+    return rank_tag if base_str == "shared" else f"{base_str}_{rank_tag}"
+
+
+def _layer_rotated_head_sig(layer) -> tuple:
+    """Head-count-dependent layer attributes that vary across ranks under attention-group rotation."""
+    attn = getattr(layer, "attention", None)
+    mega = getattr(layer, "cute_megakernel", None)
+    supports_split_wo = bool(
+        attn is not None
+        and callable(getattr(attn, "supports_split_wo_wait", None))
+        and attn.supports_split_wo_wait()
+    )
+    out_scratch_none = (
+        getattr(getattr(attn, "output_projection", None), "scratch", None) is None
+        if attn is not None
+        else False
+    )
+    return (
+        _layer_attn_heads(layer),
+        int(getattr(mega, "oa", 0)) if mega is not None else 0,
+        bool(getattr(attn, "mla_fuses_mxfp8_wo", False)) if attn is not None else False,
+        bool(getattr(attn, "mla_fused_q_rope", False)) if attn is not None else False,
+        bool(getattr(attn, "split_swa_h24", False)) if attn is not None else False,
+        bool(getattr(getattr(attn, "attention", None), "kv_ready_before_pdl", False))
+        if attn is not None
+        else False,
+        (getattr(attn, "concurrent_query", None) is not None) if attn is not None else False,
+        supports_split_wo,
+        out_scratch_none,
+    )
+
+
+def _rotated_head_variant_tag(layer) -> str:
+    """Compact variant suffix capturing every head-dependent attribute of a rotated layer."""
+    heads, oa, fuses_wo, fused_q_rope, split_swa, kv_pdl, has_cq, split_wo, out_scratch_none = (
+        _layer_rotated_head_sig(layer)
+    )
+    if heads <= 0:
+        return ""
+    tag = f"h{heads}"
+    if oa not in (0, heads * 128):
+        tag = f"{tag}_oa{oa}"
+    flags = (
+        (1 if fuses_wo else 0)
+        | (2 if fused_q_rope else 0)
+        | (4 if split_swa else 0)
+        | (8 if kv_pdl else 0)
+        | (16 if has_cq else 0)
+        | (32 if split_wo else 0)
+        | (64 if not out_scratch_none else 0)
+    )
+    if flags:
+        tag = f"{tag}_f{flags:x}"
+    return tag
+
+
+def _rotated_layer_variant(variant: str, decoder, layer) -> str:
+    if not _decoder_has_rotated_heads(decoder):
+        return variant
+    return _append_variant_tag(variant, _rotated_head_variant_tag(layer))
+
+
+def _rotated_layers_variant_tag(layers, *, prefix: str = "d", force: bool = False) -> str:
+    """Variant suffix capturing ordered per-layer head/oa/MLA signatures for multi-layer stages."""
+    layers = tuple(layers or ())
+    if not layers:
+        return ""
+    heads = tuple(_layer_attn_heads(layer) for layer in layers)
+    positive = {h for h in heads if h > 0}
+    if not positive:
+        return ""
+    if not force and len(positive) <= 1:
+        return ""
+    tags = tuple(_rotated_head_variant_tag(layer) or f"h{h}" for layer, h in zip(layers, heads, strict=True))
+    return f"{prefix}" + "_".join(tags)
+
+
+def _rotated_whole_graph_variant(base: str, forward) -> str:
+    """Return a rank-scoped variant when a whole-graph forward touches rotated attention layers."""
+    decoder = getattr(forward, "decoder", None)
+    if decoder is None:
+        target = getattr(forward, "target", None)
+        decoder = getattr(target, "decoder", None) if target is not None else None
+    source = getattr(forward, "source", None)
+    draft = getattr(source, "draft", None) if source is not None else getattr(forward, "draft", None)
+    wg = getattr(decoder, "weight_gather", None) if decoder is not None else None
+    has_rotated = bool(
+        (decoder is not None and _decoder_has_rotated_heads(decoder))
+        or (wg is not None and getattr(wg, "has_rotated_groups", False))
+        or bool(_rotated_layers_variant_tag(getattr(draft, "layers", ())))
+    )
+    if not has_rotated:
+        return base
+    rank = getattr(wg, "rank", None)
+    if rank is None and decoder is not None:
+        rank = getattr(getattr(getattr(decoder, "weights", None), "shard", None), "rank", None)
+    if rank is not None:
+        return scope_compilation_variant_for_rank(base, rank)
+    parts: list[str] = []
+    if decoder is not None:
+        tag = _rotated_layers_variant_tag(getattr(decoder, "layers", ()), prefix="l", force=True)
+        if tag:
+            parts.append(tag)
+    if draft is not None:
+        dtag = _rotated_layers_variant_tag(getattr(draft, "layers", ()), prefix="d", force=True)
+        if dtag:
+            parts.append(dtag)
+    return _append_variant_tag(base, "_".join(parts)) if parts else base
+
+
+def _attention_sig(attn, *, exclude_head_dependent: bool = False) -> tuple:
     if attn is None:
         return ("none",)
     global_kv = getattr(attn, "global_kv", None)
@@ -917,20 +1073,22 @@ def _attention_sig(attn) -> tuple:
         getattr(attn, "indexer_query_rows", None),
         bool(getattr(attn, "dedup_map_indexed", False)),
         bool(getattr(attn, "mla_uses_request_page_table", False)),
-        bool(getattr(attn, "mla_fuses_mxfp8_wo", False)),
-        bool(getattr(attn, "mla_fused_q_rope", False)),
+        False if exclude_head_dependent else bool(getattr(attn, "mla_fuses_mxfp8_wo", False)),
+        False if exclude_head_dependent else bool(getattr(attn, "mla_fused_q_rope", False)),
         bool(getattr(attn, "external_tail", False)),
-        bool(getattr(attn, "split_swa_h24", False)),
-        bool(getattr(getattr(attn, "attention", None), "kv_ready_before_pdl", False)),
+        False if exclude_head_dependent else bool(getattr(attn, "split_swa_h24", False)),
+        False if exclude_head_dependent else bool(getattr(getattr(attn, "attention", None), "kv_ready_before_pdl", False)),
         bool(
             getattr(attn, "fuse_window_writer", False)
             and not getattr(attn, "ratio", 0)
             and not getattr(attn, "dfly_indexed", False)
         ),
-        getattr(attn, "concurrent_query", None) is not None,
+        False if exclude_head_dependent else (getattr(attn, "concurrent_query", None) is not None),
         bool(getattr(attn, "use_attn_micro_tiling", False)),
-        supports_split_wo,
-        getattr(getattr(attn, "output_projection", None), "scratch", None) is None,
+        False if exclude_head_dependent else supports_split_wo,
+        False
+        if exclude_head_dependent
+        else (getattr(getattr(attn, "output_projection", None), "scratch", None) is None),
     )
 
 
@@ -956,7 +1114,7 @@ def _engram_obj_sig(eng) -> tuple:
     )
 
 
-def _cute_megakernel_sig(layer) -> tuple:
+def _cute_megakernel_sig(layer, *, exclude_head_dependent: bool = False) -> tuple:
     mega = getattr(layer, "cute_megakernel", None)
     if mega is None:
         return ("none",)
@@ -973,7 +1131,7 @@ def _cute_megakernel_sig(layer) -> tuple:
         int(getattr(mega, "experts", 0)),
         int(getattr(mega, "top_k", 0)),
         int(getattr(mega, "intermediate", 0)),
-        int(getattr(mega, "oa", 0)),
+        0 if exclude_head_dependent else int(getattr(mega, "oa", 0)),
         bool(getattr(mega, "csf_inline", False)),
         int(getattr(mega, "cps", 0)),
         bool(getattr(mega, "has_image_mask", False)),
@@ -1061,6 +1219,7 @@ def _layer_structural_signature(
     wg_early_woa_out: str = "none",
     wg_cur_qb_deferred: bool = False,
     engram_in_kind: str = "none",
+    exclude_head_dependent: bool = False,
 ) -> tuple:
     """Return an exhaustive hashable tuple covering every Dynamo-traced Python attribute of ``layer``."""
     experts = getattr(layer, "experts", None)
@@ -1135,7 +1294,7 @@ def _layer_structural_signature(
         bool(getattr(layer, "defer_mlp_reduce", False)),
         bool(getattr(layer, "defer_ffn_sinkhorn", False)),
         getattr(layer, "prev_ffn_hc", None) is not None,
-        _cute_megakernel_sig(layer),
+        _cute_megakernel_sig(layer, exclude_head_dependent=exclude_head_dependent),
         getattr(layer, "steering", None) is not None,
         _engram_obj_sig(getattr(layer, "engram", None)),
         bool(getattr(layer, "no_engram", False)),
@@ -1190,7 +1349,7 @@ def _layer_structural_signature(
         bool(getattr(layer, "attn_hc_emit_mxfp8", False)),
         _mhc_sig(getattr(layer, "attention_hc", None)),
         _mhc_sig(getattr(layer, "ffn_hc", None)),
-        _attention_sig(getattr(layer, "attention", None)),
+        _attention_sig(getattr(layer, "attention", None), exclude_head_dependent=exclude_head_dependent),
         experts_sig,
         bool(is_aux),
         bool(is_deferred_aux),
@@ -1791,6 +1950,18 @@ class _StagedForwardBase:
             raise AttributeError(item)
         return getattr(forward, item)
 
+    @property
+    def compilation_variant(self) -> str:
+        override = self.__dict__.get("_compilation_variant")
+        if override is not None:
+            return override
+        base = str(getattr(self.forward, "compilation_variant", "shared"))
+        return _rotated_whole_graph_variant(base, self.forward)
+
+    @compilation_variant.setter
+    def compilation_variant(self, value: str) -> None:
+        self.__dict__["_compilation_variant"] = str(value)
+
     def compiled_stages(self) -> tuple[CompiledStage, ...] | None:
         if not _policy_staged_compile_enabled(self._policy):
             return None
@@ -2229,6 +2400,7 @@ def _build_standard_body_stages(
     stages: list[CompiledStage] = []
     parity = initial_parity
     prev_out_mode = _layer_out_mode(decoder.layers[layer_indices.start - 1]) if layer_indices.start > 0 else "single"
+    rotated_heads = _decoder_has_rotated_heads(decoder)
     for pos_idx, idx in enumerate(layer_indices):
         layer = decoder.layers[idx]
         use_boundary_in = (pos_idx == 0 and first_has_boundary_slot is not None)
@@ -2324,6 +2496,7 @@ def _build_standard_body_stages(
             has_engram_s1_in=has_eng_s1_in,
             has_engram_s1_out=has_eng_s1_out,
             has_engram_proj_out=has_eng_proj_out,
+            exclude_head_dependent=rotated_heads,
         )
         sig = (
             *sig,
@@ -2383,6 +2556,45 @@ def _build_standard_body_stages(
         )
         parity = 1 - parity
         prev_out_mode = out_mode
+
+    if rotated_heads and stages:
+        world = _decoder_world_size(decoder)
+        idx_list = list(layer_indices)
+        key_indices: dict[str, list[int]] = {}
+        for idx, st in zip(idx_list, stages, strict=True):
+            key_indices.setdefault(st.key, []).append(idx)
+        adjusted: list[CompiledStage] = []
+        for idx, st in zip(idx_list, stages, strict=True):
+            layer = decoder.layers[idx]
+            heads = _layer_attn_heads(layer)
+            if heads <= 0:
+                adjusted.append(st)
+                continue
+            group_indices = key_indices[st.key]
+            residues = {i % world for i in group_indices} if world > 1 else {0}
+            head_sigs_by_h: dict[int, set[tuple]] = {}
+            for gi in group_indices:
+                gl = decoder.layers[gi]
+                head_sigs_by_h.setdefault(_layer_attn_heads(gl), set()).add(_layer_rotated_head_sig(gl))
+            same_head_uniform = all(len(s) == 1 for s in head_sigs_by_h.values())
+            if world > 1 and len(residues) == world and same_head_uniform:
+                adjusted.append(replace(st, key=f"{st.key}_h{heads}"))
+            else:
+                phase = idx % world if world > 1 else 0
+                phase_sigs = {
+                    _layer_rotated_head_sig(decoder.layers[gi])
+                    for gi in group_indices
+                    if (gi % world if world > 1 else 0) == phase
+                }
+                suffix = f"p{phase}" if len(phase_sigs) == 1 else f"l{idx}"
+                adjusted.append(
+                    replace(
+                        st,
+                        key=f"{st.key}_{suffix}",
+                        variant=_append_variant_tag(st.variant, _rotated_head_variant_tag(layer)),
+                    )
+                )
+        stages = adjusted
 
     return stages, parity, prev_out_mode
 
@@ -3571,12 +3783,20 @@ def _build_verify_or_packed_stages(
             packed.broadcast is not None,
             bool(packed.fuse_decode_prologue),
         )
+        prop_variant = _append_variant_tag(
+            variant,
+            _rotated_layers_variant_tag(
+                getattr(draft, "layers", ()),
+                prefix="d",
+                force=_decoder_has_rotated_heads(decoder),
+            ),
+        )
         stages.append(
             CompiledStage(
                 key=f"ds41_proposal_b{prop_layout.batch}_d{prop_layout.drafts}_{_short_sig_tag(prop_sig)}",
                 forward=_PackedProposalStage(packed, prop_layout),
                 example_args=None,
-                variant=variant,
+                variant=prop_variant,
                 namespace_exclude=prop_exclude,
                 writes=(("prop_stem", prop_layout.stem_count), ("prop_verify", prop_layout.verify_count)),
             )
@@ -3643,7 +3863,12 @@ def _build_verify_or_packed_stages(
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
             len(verify_r2_comp_layers),
-            _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),
+            _layer_structural_signature(
+                decoder.layers[0],
+                in_mode="single",
+                out_mode=l0_out_mode,
+                exclude_head_dependent=_decoder_has_rotated_heads(decoder),
+            ),
         )
         stages.append(
             CompiledStage(
@@ -3666,7 +3891,7 @@ def _build_verify_or_packed_stages(
                     mega_ws_nbytes=int(mega_ws_spec.shape[0]) if mega_ws_spec is not None else 0,
                 ),
                 example_args=prop_layout.stem_specs(),
-                variant=variant,
+                variant=_rotated_layer_variant(variant, decoder, decoder.layers[0]),
                 namespace_exclude=stem_ns_exclude,
                 reads=("prop_stem",),
                 writes=tuple(stem_writes),
@@ -3700,7 +3925,20 @@ def _build_verify_or_packed_stages(
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
             len(verify_r2_comp_layers),
-            _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),
+            _layer_structural_signature(
+                decoder.layers[0],
+                in_mode="single",
+                out_mode=l0_out_mode,
+                exclude_head_dependent=_decoder_has_rotated_heads(decoder),
+            ),
+        )
+        spec_stem_variant = _append_variant_tag(
+            _rotated_layer_variant(variant, decoder, decoder.layers[0]),
+            _rotated_layers_variant_tag(
+                getattr(getattr(target, "draft", None), "layers", ()),
+                prefix="d",
+                force=_decoder_has_rotated_heads(decoder),
+            ),
         )
         stages.append(
             CompiledStage(
@@ -3723,7 +3961,7 @@ def _build_verify_or_packed_stages(
                     mega_ws_nbytes=int(mega_ws_spec.shape[0]) if mega_ws_spec is not None else 0,
                 ),
                 example_args=None,
-                variant=variant,
+                variant=spec_stem_variant,
                 namespace_exclude=stem_ns_exclude,
                 writes=tuple(stem_writes),
             )
@@ -3855,6 +4093,7 @@ def _build_verify_or_packed_stages(
             out_mode="single",
             is_aux=l39_is_aux,
             is_deferred_aux=l39_is_deferred_aux,
+            exclude_head_dependent=_decoder_has_rotated_heads(decoder),
         ),
     )
     tail_ns_exclude = _stage_namespace_exclude((decoder.layers[last_idx],), base_exclude=base_exclude)
@@ -3884,7 +4123,7 @@ def _build_verify_or_packed_stages(
                 verify_r2_comp_layers=verify_r2_comp_layers,
             ),
             example_args=tuple(tail_specs),
-            variant=variant,
+            variant=_rotated_layer_variant(variant, decoder, decoder.layers[last_idx]),
             namespace_exclude=tail_ns_exclude,
             reads=tuple(tail_reads),
             writes=None,
@@ -4485,6 +4724,7 @@ def _suffix128_boundary_writes_and_stages(
             is_aux=l39_is_aux,
             is_deferred_aux=l39_is_deferred_aux,
             has_suffix_live=l39_is_aux,
+            exclude_head_dependent=_decoder_has_rotated_heads(decoder),
         ),
     )
     tail_ns_exclude = _stage_namespace_exclude((decoder.layers[last_idx],), base_exclude=suffix_base_exclude)
@@ -4508,7 +4748,7 @@ def _suffix128_boundary_writes_and_stages(
             is_shared_suffix128=True,
         ),
         example_args=tuple(tail_specs),
-        variant=suffix_variant,
+        variant=_rotated_layer_variant(suffix_variant, decoder, decoder.layers[last_idx]),
         namespace_exclude=tail_ns_exclude,
         reads=tuple(tail_reads),
         writes=None,
@@ -4633,7 +4873,12 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 getattr(decoder, "_host_rows_task", None) is not None,
                 bool(getattr(decoder, "concatenated_feedback", False)),
                 bool(getattr(decoder, "fused_feedback", False)),
-                _layer_structural_signature(enc_layers[0], in_mode="single", out_mode=l0_out_mode),
+                _layer_structural_signature(
+                    enc_layers[0],
+                    in_mode="single",
+                    out_mode=l0_out_mode,
+                    exclude_head_dependent=_decoder_has_rotated_heads(decoder),
+                ),
             )
             stages: list[CompiledStage] = [
                 CompiledStage(
@@ -4654,7 +4899,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                         mega_ws_nbytes=0,
                     ),
                     example_args=None,
-                    variant="shared",
+                    variant=_rotated_layer_variant("shared", decoder, enc_layers[0]),
                     namespace_exclude=_stage_namespace_exclude((enc_layers[0],), base_exclude=enc_base_exclude),
                     writes=tuple(stem_writes),
                 )
@@ -4831,7 +5076,12 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             int(getattr(getattr(decoder, "host_rows", None), "overlap_max_ctas", 0) or 0),
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
-            _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),
+            _layer_structural_signature(
+                decoder.layers[0],
+                in_mode="single",
+                out_mode=l0_out_mode,
+                exclude_head_dependent=_decoder_has_rotated_heads(decoder),
+            ),
         )
         stages = [
             CompiledStage(
@@ -4852,7 +5102,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                     mega_ws_nbytes=int(mega_ws_spec.shape[0]) if mega_ws_spec is not None else 0,
                 ),
                 example_args=None,
-                variant=variant,
+                variant=_rotated_layer_variant(variant, decoder, decoder.layers[0]),
                 namespace_exclude=_stage_namespace_exclude((decoder.layers[0],), base_exclude=base_exclude),
                 writes=tuple(stem_writes),
             )
@@ -4961,6 +5211,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 out_mode="single",
                 is_aux=l39_is_aux,
                 is_deferred_aux=l39_is_deferred_aux,
+                exclude_head_dependent=_decoder_has_rotated_heads(decoder),
             ),
         )
         stages.append(
@@ -4985,7 +5236,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                     is_shared_suffix128=False,
                 ),
                 example_args=tuple(tail_specs),
-                variant=variant,
+                variant=_rotated_layer_variant(variant, decoder, decoder.layers[last_idx]),
                 namespace_exclude=_stage_namespace_exclude((decoder.layers[last_idx],), base_exclude=base_exclude),
                 reads=tuple(tail_reads),
                 writes=None,
@@ -6624,6 +6875,19 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 int(pf.hide_wob_max_h if pf is not None else 0),
                 getattr(decoder, "_shard_host_rows_b_task", None) is not None,
             )
+            _mono_wg = getattr(decoder, "weight_gather", None)
+            _mono_rank = getattr(_mono_wg, "rank", None)
+            if _mono_rank is None:
+                _mono_rank = getattr(getattr(getattr(decoder, "weights", None), "shard", None), "rank", None)
+            _mono_rotated = bool(
+                (_mono_wg is not None and getattr(_mono_wg, "has_rotated_groups", False))
+                or _decoder_has_rotated_heads(decoder)
+            )
+            _mono_variant = (
+                _append_variant_tag(enc_variant, f"r{int(_mono_rank)}")
+                if _mono_rotated and _mono_rank is not None
+                else enc_variant
+            )
             mono_stage = CompiledStage(
                 key=f"ds41_rs_mono_enc_c{tokens}_{_short_sig_tag(mono_sig)}",
                 forward=_RowShardMonolithicEncoderBoundaryStage(
@@ -6637,7 +6901,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     suffix_has_aux=suffix_has_aux,
                 ),
                 example_args=None,
-                variant=enc_variant,
+                variant=_mono_variant,
                 namespace_exclude=enc_base_exclude,
                 writes=suffix_writes,
             )
@@ -6755,6 +7019,15 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 wg_early_woa_out=early_woa_modes[0],
             ),
         )
+        wg_rotated = bool(has_wg and getattr(wg, "has_rotated_groups", False))
+        stem_variant = (
+            _append_variant_tag(
+                enc_variant,
+                f"g{wg.layer_local_groups(0)}_{wg.layer_local_groups(1) if enc_count > 1 else 0}",
+            )
+            if wg_rotated
+            else enc_variant
+        )
         stages: list[CompiledStage] = [
             CompiledStage(
                 key=f"ds41_rs_stem_c{tokens}_{_short_sig_tag(stem_sig)}",
@@ -6772,7 +7045,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     has_raw_history=raw_hist_spec is not None,
                 ),
                 example_args=None,
-                variant=enc_variant,
+                variant=stem_variant,
                 namespace_exclude=_stage_namespace_exclude((enc_layers[0],), base_exclude=enc_base_exclude),
                 writes=tuple(stem_writes),
             )
@@ -6880,8 +7153,26 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     _wg_sig(wg) if has_wg else None,
                     bool(has_wg and idx in getattr(wg, "_precompact_wob_layers", ())),
                     bool(has_wg and (idx + 1) in getattr(wg, "_precompact_wob_layers", ())),
+                    (
+                        (
+                            wg.layer_rank_groups(idx),
+                            wg.layer_rank_groups(idx + 1),
+                            wg.layer_rank_groups(next_idx_b) if next_idx_b is not None else None,
+                        )
+                        if wg_rotated
+                        else None
+                    ),
                     sig_a,
                     sig_b,
+                )
+                pair_variant = (
+                    _append_variant_tag(
+                        enc_variant,
+                        f"g{wg.layer_local_groups(idx)}_{wg.layer_local_groups(idx + 1)}_"
+                        f"{wg.layer_local_groups(next_idx_b) if next_idx_b is not None else 0}",
+                    )
+                    if wg_rotated
+                    else enc_variant
                 )
                 ffn_eng_a = tuple(
                     (prep, cr_p, bound, use_g)
@@ -6937,7 +7228,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                             cur_qb_deferred_b=cur_qb_deferred_b,
                         ),
                         example_args=tuple(ex_args),
-                        variant=enc_variant,
+                        variant=pair_variant,
                         namespace_exclude=_stage_namespace_exclude((layer_a, layer_b), base_exclude=enc_base_exclude),
                         reads=tuple(reads),
                         writes=(),
@@ -7009,6 +7300,22 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 wg_alloc_woa,
                 _wg_sig(wg) if has_wg else None,
                 bool(has_wg and idx in getattr(wg, "_precompact_wob_layers", ())),
+                (
+                    (
+                        wg.layer_rank_groups(idx),
+                        wg.layer_rank_groups(next_idx) if next_idx is not None else None,
+                    )
+                    if wg_rotated
+                    else None
+                ),
+            )
+            layer_variant = (
+                _append_variant_tag(
+                    enc_variant,
+                    f"g{wg.layer_local_groups(idx)}_{wg.layer_local_groups(next_idx) if next_idx is not None else 0}",
+                )
+                if wg_rotated
+                else enc_variant
             )
             role = _layer_role_label(layer, is_aux=False, has_next_wg=(next_idx is not None), row_shard=True)
             stage_key = f"ds41_rs_c{tokens}_{role}_{_short_sig_tag(sig)}"
@@ -7039,7 +7346,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                         cur_qb_deferred=cur_qb_deferred,
                     ),
                     example_args=tuple(ex_args),
-                    variant=enc_variant,
+                    variant=layer_variant,
                     namespace_exclude=_stage_namespace_exclude((layer,), base_exclude=enc_base_exclude),
                     reads=tuple(reads),
                     writes=(),

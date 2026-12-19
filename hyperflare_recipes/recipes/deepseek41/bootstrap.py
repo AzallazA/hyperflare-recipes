@@ -757,6 +757,11 @@ class PreparationConfig(BasePreparationConfig):
         from ignition.planning import host_shape_error
 
         if self.policy is None:
+            multi_tp = bool(self.lcm_shards is not None and int(self.lcm_shards) != len(self.devices))
+            canonical_lcm = bool(self.lcm_shards is not None and int(self.lcm_shards) > 1)
+            shared_extents = bool(
+                not self.tiered_moe_offload.enabled and self.tiered_moe_offload.uses_shared_extents
+            )
             resolved = DeepSeek41TP3Policy.resolve(
                 world_size=len(self.devices),
                 prefill_chunk_size=self.prefill_chunk_size,
@@ -771,6 +776,9 @@ class PreparationConfig(BasePreparationConfig):
                 is_sm103=self.sm103 is not None,
                 is_roce=spans_hosts,
                 tiered_offload=self.tiered_moe_offload.enabled,
+                shared_extents=shared_extents,
+                multi_tp=multi_tp,
+                canonical_lcm=canonical_lcm,
                 trellismx=self.trellismx_sidecar_sha256 is not None,
                 speculative_graph_budget=int(
                     self.parameters.speculation.graph_budget
@@ -2650,6 +2658,28 @@ def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
         )
 
 
+def _reconcile_policy_for_rank(
+    policy: DeepSeek41TP3Policy | None,
+    *,
+    config: PreparationConfig,
+    lcm_shards: int | None,
+) -> DeepSeek41TP3Policy | None:
+    """Reconcile rotation-dependent policy fields when canonical LCM or shared extents are active."""
+    if policy is None or not policy.memory.rotate_attention_groups:
+        return policy
+    canonical_lcm = lcm_shards is not None and int(lcm_shards) > 1
+    shared_extents = bool(
+        not config.tiered_moe_offload.enabled
+        and config.tiered_moe_offload.uses_shared_extents
+    )
+    if not (canonical_lcm or shared_extents):
+        return policy
+    return replace(
+        policy,
+        memory=replace(policy.memory, rotate_attention_groups=False),
+    )
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -2669,7 +2699,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         EmbeddingHeadPartition.resolve_lcm_shards(24, shard.world_size, lcm_shards)
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
-    policy = config.policy
+    policy = _reconcile_policy_for_rank(config.policy, config=config, lcm_shards=lcm_shards)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
     metadata_path = manifest.metadata_path
@@ -3242,6 +3272,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     )
     catalog_bytes = {}
     catalog_previous = torch.cuda.memory_allocated(device)
+    from .staged import _StagedForwardBase, scope_compilation_variant_for_rank
+
     _wrap_staged = None
     if policy is not None and policy.prefill.staged_compile:
         from .staged import wrap_staged_forward as _wrap_staged
@@ -3265,6 +3297,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if _wrap_staged is not None:
                 forward = _wrap_staged(
                     forward, kind=kind, name=name, encoder_only=encoder_only, policy=policy,
+                )
+            # Scope unwrapped whole-graph forwards by rank here; _StagedForwardBase computes its
+            # rotated compilation_variant dynamically via _rotated_whole_graph_variant().
+            if (
+                not isinstance(forward, _StagedForwardBase)
+                and policy is not None
+                and policy.memory.rotate_attention_groups
+                and shard.world_size > 1
+                and kind in ("prefill", "terminal_prefill", "scored_prefill", "decode", "speculative")
+            ):
+                forward.compilation_variant = scope_compilation_variant_for_rank(
+                    getattr(forward, "compilation_variant", "shared"),
+                    shard.rank,
                 )
             forwards[name] = forward
             signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled,
@@ -3364,7 +3409,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                 context_factory=ctx_factory,
                                 sample=sample)
                             if getattr(decoder, "is_asym_row_shard", False):
-                                forward.compilation_variant = f"rank{shard.rank}"
+                                forward.compilation_variant = scope_compilation_variant_for_rank(
+                                    getattr(forward, "compilation_variant", "shared"),
+                                    shard.rank,
+                                )
                             fields = (*forward_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else forward_inputs
                             if graph_kind == "prefill" and lookahead_inputs is not None:
                                 fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")

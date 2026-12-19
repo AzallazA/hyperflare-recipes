@@ -26,6 +26,7 @@ from ignition.preparation.persistent import active_core_storage, persistent_copy
 
 from .config import ModelConfig, row_shard_attention_encoder_layers
 from .steering import SteeringSidecar
+from .tp3_policy import rotated_attention_group_range
 from ignition.preparation.rebuild_manifest import (
     CONTAINER_FIELDS,
     Opaque,
@@ -356,6 +357,15 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             name.split(".wo_a.slice.", 1)[0]
             for name in self._all_names
             if ".wo_a.slice." in name
+        )
+        o_groups = int(self.config.text["o_groups"])
+        canonical_lcm = lcm_shards is not None and int(lcm_shards) > 1
+        self.rotate_attention_groups = bool(
+            mem is not None
+            and mem.rotate_attention_groups
+            and shard.world_size > 1
+            and o_groups % shard.world_size != 0
+            and not canonical_lcm
         )
         self._contiguous_attn_layers = (
             frozenset(row_shard_attention_encoder_layers(self.config))
@@ -755,12 +765,24 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         prefix = f"mtp.{layer}" if draft else f"layers.{layer}"
         text, shard = self.config.text, self.shard
         attn = prefix + ".attn"
-        first, last = shard.padded_partition(8)
-        heads = first * 8 * 512, last * 8 * 512
-        groups = first * 1024, last * 1024
+        o_groups = int(text.get("o_groups", 8))
+        heads_per_group = int(text.get("num_attention_heads", 64)) // o_groups
+        head_dim = int(text.get("head_dim", 512))
+        o_lora_rank = int(text.get("o_lora_rank", 1024))
+        if getattr(self, "rotate_attention_groups", False):
+            global_layer = (self.config.layers + layer) if draft else layer
+            first, last = rotated_attention_group_range(
+                o_groups, shard.rank, shard.world_size, global_layer,
+            )
+            pad_attn = False
+        else:
+            first, last = shard.padded_partition(o_groups)
+            pad_attn = True
+        heads = first * heads_per_group * head_dim, last * heads_per_group * head_dim
+        groups = first * o_lora_rank, last * o_lora_rank
         prepack_attn = not draft and layer in getattr(self, "_contiguous_attn_layers", ())
-        qb_kw = {"row_ranges": (heads,), "pad": True}
-        wo_kw = {"pad": True}
+        qb_kw = {"row_ranges": (heads,), "pad": pad_attn}
+        wo_kw = {"pad": pad_attn}
         if isinstance(self, BlockFP8WeightLoader):
             wo_kw["retain_scale_rows"] = _retain_wo_scale_rows()
             policy = getattr(self, "policy", None)
@@ -786,7 +808,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             "output": self.load_attention_output(attn, groups, **wo_kw),
             "q_norm": self.load_tensor(attn + ".q_norm.weight"),
             "kv_norm": self.load_tensor(attn + ".kv_norm.weight"),
-            "sink": self.load_padded_tensor(attn + ".attn_sink", rows=(first * 8, last * 8)),
+            "sink": self.load_padded_tensor(attn + ".attn_sink", rows=(first * heads_per_group, last * heads_per_group)),
         }
         if not draft and layer in text["kv_source_layer_ids"]:
             ratio = text["compress_ratios"][layer]

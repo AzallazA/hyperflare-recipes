@@ -28,9 +28,12 @@ mismatches when loading rank-0 compiled forwards on ranks ``1..TP-1``.
 from __future__ import annotations
 
 import itertools
+import logging
 import weakref
 
 import torch
+
+_LOGGER = logging.getLogger(__name__)
 
 try:
     import cuda.bindings.driver as _cu_driver
@@ -134,6 +137,52 @@ def _weight_pack_kwargs(fn, weight_pack: str) -> dict[str, str]:
             "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT and weight_pack support"
         )
     return {}
+
+
+def supports_rotated_oa_workspace_alignment(
+    intermediate: int,
+    tokens: int,
+    *,
+    oa_dim: int = 2048,
+    expected_oa: int = 3072,
+) -> bool:
+    """Return True when active b12x aligns rotated ``oa=2048`` and ``oa=3072`` workspace layouts.
+
+    Verifies both the explicit ``aligned_workspace_layout_oa`` contract and exact per-region
+    offset/size equality at ``resolve_layer_max_rows(tokens)`` so rotated 24-head and 16-head
+    layers can safely share a single ``pool0`` / persistent workspace without inter-layer memsets.
+    """
+    if not _HAS_PERSISTENT_MOE or resolve_layer_max_rows is None:
+        return False
+    inter = int(intermediate)
+    oa = int(oa_dim)
+    exp_oa = int(expected_oa)
+    if inter != 768 or oa != 2048 or exp_oa != 3072 or oa not in LAYER_SUPPORTED_OA:
+        return False
+    try:
+        from b12x.moe._shared.kernels.persistent_layer import _layout as _pl_layout
+    except ImportError:
+        return False
+    aligned_fn = getattr(_pl_layout, "aligned_workspace_layout_oa", None)
+    layout_fn = getattr(_pl_layout, "persistent_layer_workspace_layout", None)
+    if not callable(aligned_fn) or not callable(layout_fn):
+        return False
+    try:
+        mr = int(resolve_layer_max_rows(int(tokens)))
+        if int(aligned_fn(inter, oa)) != exp_oa:
+            return False
+        layout_oa = layout_fn(intermediate=inter, max_rows=mr, oa=oa, full_tail=True)
+        layout_exp = layout_fn(intermediate=inter, max_rows=mr, oa=exp_oa, full_tail=True)
+        return isinstance(layout_oa, dict) and layout_oa == layout_exp
+    except (TypeError, ValueError) as exc:
+        _LOGGER.warning(
+            "supports_rotated_oa_workspace_alignment failed closed due to b12x ABI/signature mismatch "
+            "(inter=%d, oa=%d): %s",
+            inter,
+            oa,
+            exc,
+        )
+        return False
 
 
 def select_pool_workspace_owner(layers):
@@ -1391,6 +1440,7 @@ class PreparedDS41FullLayerMegakernel:
         allreduce_peer_ptrs=None,
         enabled: bool = True,
         max_rows: int = LAYER_MAX_ROWS,
+        rotate_attention_groups: bool = False,
     ) -> bool:
         if not enabled or not _HAS_PERSISTENT_MOE:
             return False
@@ -1427,8 +1477,51 @@ class PreparedDS41FullLayerMegakernel:
             )
         except ValueError:
             expected_oa = None
-        if expected_oa is None or oa_dim != expected_oa:
-            return _reject(source.device, int(source.shape[0]), f"oa_dim={oa_dim} != expected {expected_oa} for inter={inter}", tag="DS41-LAYER-MEGA")
+        if oa_dim not in LAYER_SUPPORTED_OA:
+            return _reject(
+                source.device,
+                int(source.shape[0]),
+                f"unsupported oa_dim={oa_dim} (supported {LAYER_SUPPORTED_OA}) for inter={inter}",
+                tag="DS41-LAYER-MEGA",
+            )
+        if expected_oa is None:
+            return _reject(
+                source.device,
+                int(source.shape[0]),
+                f"oa_dim={oa_dim} != expected {expected_oa} for inter={inter}",
+                tag="DS41-LAYER-MEGA",
+            )
+        if rotate_attention_groups and inter == 768 and expected_oa == 3072:
+            if oa_dim not in (expected_oa, 2048):
+                return _reject(
+                    source.device,
+                    int(source.shape[0]),
+                    f"oa_dim={oa_dim} unsupported for rotated inter={inter} (expected {expected_oa} or 2048)",
+                    tag="DS41-LAYER-MEGA",
+                )
+            # Check rotated oa=2048 workspace alignment uniformly on EVERY rank (including
+            # ranks whose current layer has oa_dim=3072) so an unaligned b12x build fails
+            # closed identically across ranks without diverging CompiledStage.key.
+            if not supports_rotated_oa_workspace_alignment(
+                inter,
+                int(source.shape[0]),
+                oa_dim=2048,
+                expected_oa=expected_oa,
+            ):
+                return _reject(
+                    source.device,
+                    int(source.shape[0]),
+                    f"rotated attention groups require aligned persistent-layer workspace for inter={inter} "
+                    f"(oa=2048 vs {expected_oa})",
+                    tag="DS41-LAYER-MEGA",
+                )
+        elif oa_dim != expected_oa:
+            return _reject(
+                source.device,
+                int(source.shape[0]),
+                f"oa_dim={oa_dim} != expected {expected_oa} for inter={inter}",
+                tag="DS41-LAYER-MEGA",
+            )
         res_w = getattr(layer_weights, "residual", None)
         if not isinstance(res_w, dict):
             return _reject(source.device, int(source.shape[0]), "missing residual weight dict", tag="DS41-LAYER-MEGA")

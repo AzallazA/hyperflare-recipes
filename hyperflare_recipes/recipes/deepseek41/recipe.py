@@ -350,6 +350,7 @@ class DeepSeek41Parameters(RecipeParameters):
         resident_budget = min((gpu.total_bytes for gpu in gpus), default=None)
         lcm_shards = None if context is None else getattr(context, "lcm_shards", None)
         multi_tp = bool(lcm_shards is not None and int(lcm_shards) != int(world))
+        canonical_lcm = bool(lcm_shards is not None and int(lcm_shards) > 1)
         offload_enabled = bool(self.tiered_moe_offload.enabled)
         shared_extents = bool(not offload_enabled and self.tiered_moe_offload.uses_shared_extents)
         spec = self.speculation
@@ -369,6 +370,7 @@ class DeepSeek41Parameters(RecipeParameters):
             tiered_offload=offload_enabled,
             shared_extents=shared_extents,
             multi_tp=multi_tp,
+            canonical_lcm=canonical_lcm,
             trellismx=is_trellismx,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
