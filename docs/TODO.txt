@@ -760,12 +760,13 @@
     and SM103 pass numerical parity and serving checks and
     `docs/models/qwen38.md` records the result.
 
-[ ] Complete DeepSeek-V4.1 grouped-superpage DCP runtime integration and
-    exported-core qualification (`#498 -> #501 -> #505 -> #506 -> #507 -> #508`
-    and `#563`, with `#502` merged on `main` and companion
-    `local-inference-lab/flashinfer` `#578/#579/#580/#581/#586/#622` merged on
-    `flashinfer@main`); close once wired DCP export and native serving pass
-    parity checks on supported SM120 topologies.
+[ ] Complete exported-core `ignition export` and `flare run` qualification for
+    DeepSeek V4.1 grouped-superpage DCP (`--dcp` / `--dcp-degree`) across
+    single-host PCIe SM120 topologies (TP2 DCP2 with `--enable-offload`, TP3
+    DCP3, TP4 DCP2 subgroups, TP4 DCP4 resident, and EXL3/TrellisMX DCP
+    checkpoints) plus long-context (256K–1M) quality/throughput A/B parity;
+    close once wired DCP export and native serving pass parity checks on
+    supported SM120 topologies.
 
 [ ] Qualify default-on same-stream Triton PDL (`triton.enable_pdl=True` via
     `hyperflare_recipes/components/pdl_compile.py`) across the remaining
