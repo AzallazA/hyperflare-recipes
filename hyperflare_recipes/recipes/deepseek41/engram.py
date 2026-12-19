@@ -151,8 +151,8 @@ class LookaheadInputs:
     @classmethod
     def allocate(cls, tokens, capacity, device):
         return cls(
-            torch.zeros(tokens, dtype=torch.int64, device=device),
-            torch.zeros(capacity, dtype=torch.int32, device=device),
+            persistent_zeros((tokens,), torch.int64, device),
+            persistent_zeros((capacity,), torch.int32, device),
         )
 
     def buffers(self):

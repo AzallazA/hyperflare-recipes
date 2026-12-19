@@ -1826,8 +1826,6 @@ class PreparedParallelDraftRound:
         if early is None:
             if getattr(self, "overlap_context", False):
                 pending_context = self.context.start_prepare(auxiliary, metadata, anchors=(logits,))
-            elif getattr(self, "overlap_context_main", False):
-                pending_context_main = self.context.start_prepare_main(auxiliary, anchors=(logits,))
         raw_lse = None
         limit_kwargs = {} if token_limits is None else {"token_limits": query_limits}
         if self.vocabulary_parallel:
@@ -1919,44 +1917,61 @@ class PreparedParallelDraftRound:
             acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
                 target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,
                 **verify_kwargs, **limit_kwargs)
+        # Defer local main_proj on dspark-context until after target.run / WordExchange completes so
+        # it does not contend with scoring tiles or WordExchange sync while still overlapping commit.
+        context_main_joined = False
+        can_overlap_logprobs = False
         logprobs_obj = getattr(commit, "logprobs", None)
-        can_overlap_logprobs = bool(
-            logprobs_obj is not None
-            and hasattr(logprobs_obj, "can_overlap")
-            and logprobs_obj.can_overlap()
-            and getattr(self, "_logprob_runtime_disjoint", True)
-            and logits.is_cuda
-            and 0 < b <= 64
-            and acceptance.valid.is_contiguous()
-            and (proposal_valid is None or proposal_valid.is_contiguous())
-            and row_slots.is_contiguous()
-            and o.inputs.live_rows.is_contiguous()
-            and o.completion is not None
-            and o.completion.requested is not None
-            and o.completion.requested.is_contiguous()
-        )
-        if can_overlap_logprobs:
-            precomputed_gate = torch.empty((1,), dtype=torch.int32, device=logits.device)
-            torch.library.wrap_triton(_verify_valid_and_logprobs_gate_kernel)[(1,)](
-                acceptance.valid,
-                acceptance.valid if proposal_valid is None else proposal_valid,
-                o.completion.requested,
-                row_slots,
-                o.inputs.live_rows,
-                precomputed_gate,
-                BATCH=b,
-                SLOTS=o.completion.records.shape[1],
-                PAD=max(16, triton.next_power_of_2(b)),
-                HAS_PROPOSAL_VALID=proposal_valid is not None,
-                num_warps=1,
-            )
-            logprobs_obj.arm_overlap(precomputed_gate)
-        elif proposal_valid is not None:
-            acceptance.valid.logical_and_(proposal_valid)
-        commit_kwargs = dict(limit_kwargs)
-        if raw_lse is not None:
-            commit_kwargs["raw_lse"] = raw_lse
         try:
+            if (
+                early is None
+                and pending_context is None
+                and self.context is not None
+                and getattr(self, "overlap_context_main", False)
+            ):
+                acc_anchor = getattr(acceptance, "valid", None)
+                if acc_anchor is None:
+                    acc_anchor = getattr(acceptance, "counts", None)
+                pending_context_main = self.context.start_prepare_main(
+                    auxiliary,
+                    anchors=(hidden,) if acc_anchor is None else (acc_anchor, hidden),
+                )
+            can_overlap_logprobs = bool(
+                logprobs_obj is not None
+                and hasattr(logprobs_obj, "can_overlap")
+                and logprobs_obj.can_overlap()
+                and getattr(self, "_logprob_runtime_disjoint", True)
+                and logits.is_cuda
+                and 0 < b <= 64
+                and acceptance.valid.is_contiguous()
+                and (proposal_valid is None or proposal_valid.is_contiguous())
+                and row_slots.is_contiguous()
+                and o.inputs.live_rows.is_contiguous()
+                and o.completion is not None
+                and o.completion.requested is not None
+                and o.completion.requested.is_contiguous()
+            )
+            if can_overlap_logprobs:
+                precomputed_gate = torch.empty((1,), dtype=torch.int32, device=logits.device)
+                torch.library.wrap_triton(_verify_valid_and_logprobs_gate_kernel)[(1,)](
+                    acceptance.valid,
+                    acceptance.valid if proposal_valid is None else proposal_valid,
+                    o.completion.requested,
+                    row_slots,
+                    o.inputs.live_rows,
+                    precomputed_gate,
+                    BATCH=b,
+                    SLOTS=o.completion.records.shape[1],
+                    PAD=max(16, triton.next_power_of_2(b)),
+                    HAS_PROPOSAL_VALID=proposal_valid is not None,
+                    num_warps=1,
+                )
+                logprobs_obj.arm_overlap(precomputed_gate)
+            elif proposal_valid is not None:
+                acceptance.valid.logical_and_(proposal_valid)
+            commit_kwargs = dict(limit_kwargs)
+            if raw_lse is not None:
+                commit_kwargs["raw_lse"] = raw_lse
             if use_compact:
                 committed = commit(logits, acceptance=acceptance, inputs=proposal.candidates,
                                    sample_indices=metadata.sample_indices, **commit_kwargs)
@@ -2031,6 +2046,7 @@ class PreparedParallelDraftRound:
                         pending_context_tail, counts, metadata, dependencies=(o.pool.last_hidden,),
                         **({} if context_angles is None else {"angles": context_angles}),
                     )
+                    context_main_joined = True
                 elif pending_context_main is not None:
                     deps = (
                         (o.pool.last_hidden,)
@@ -2041,6 +2057,7 @@ class PreparedParallelDraftRound:
                         pending_context_main, counts, metadata, dependencies=deps,
                         **({} if context_angles is None else {"angles": context_angles}),
                     )
+                    context_main_joined = True
                 elif pending_context is not None:
                     self.context.commit_prepared(pending_context, counts, metadata)
                 else:
@@ -2051,6 +2068,13 @@ class PreparedParallelDraftRound:
                         extra["angles"] = context_angles
                     self.context(auxiliary, counts, metadata, **extra)
         finally:
+            if pending_context_main is not None and not context_main_joined:
+                stream_h = int(getattr(self.context, "stream_handle", 0) or 0)
+                aux_dev = auxiliary.device
+                if stream_h and aux_dev.type == "cuda":
+                    torch.cuda.current_stream(aux_dev).wait_stream(
+                        torch.cuda.ExternalStream(stream_h, device=aux_dev)
+                    )
             if can_overlap_logprobs:
                 logprobs_obj.join_overlap(o.pool.last_hidden)
         return metadata, acceptance, committed

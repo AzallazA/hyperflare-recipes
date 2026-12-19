@@ -400,6 +400,8 @@ class MemoryPlacementPolicy:
     # Peer storage & VMM scratch-pool lifecycle.
     peer_slab: bool = False
     compact_oneshot: bool = False
+    skip_unused_bf16_twoshot: bool = False
+    share_bf16_gemv_flags: bool = False
     engram_single_chunk_decode: bool = False
     scratch_pool_split: int = 0
     examples_pool_flush_bytes: int = 0
@@ -455,6 +457,7 @@ class PrefillSchedulePolicy:
 
     # DMA & packed-prefill shaping.
     prefill_dma: bool = False
+    use_memop_sync: bool = False
     rs_only_dma: bool = False
     half_slot_prefill_ar: bool = False
     chunked_live_rows_ar: bool = False
@@ -464,6 +467,7 @@ class PrefillSchedulePolicy:
     prefill_skip_suffix: tuple[int, ...] | None = None
     index_row_split: tuple[int, ...] | None = None
     index_row_split_min_context: int | None = None
+    sym_ag_fast_mode: int = 1
 
     # Zero-rep attention weight gather (components/weight_gather.py).
     weight_prepack: bool = False
@@ -589,6 +593,8 @@ class PrefillSchedulePolicy:
             raise ValueError(
                 f"index_row_split_min_context must be positive, got {self.index_row_split_min_context!r}"
             )
+        if self.sym_ag_fast_mode not in (0, 1, 2, 3):
+            raise ValueError(f"sym_ag_fast_mode must be in 0..3, got {self.sym_ag_fast_mode!r}")
         if self.row_shard_attn_min_tokens < 0:
             raise ValueError(
                 f"row_shard_attn_min_tokens must be non-negative, got {self.row_shard_attn_min_tokens!r}"
@@ -659,6 +665,7 @@ class DecodeFusionPolicy:
     cute_megakernel_max_rows: int = 96
     cute_megakernel_draft: bool = False
     cute_megakernel_full_layer: bool = False
+    defer_mhc_join_max_m: int = 18
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "engram_side_layers", frozenset(self.engram_side_layers))
@@ -680,6 +687,8 @@ class DecodeFusionPolicy:
             raise ValueError(f"engram2_stage1_layer must be non-negative, got {self.engram2_stage1_layer!r}")
         if self.engram2_stage2_layer is not None and self.engram2_stage2_layer < 0:
             raise ValueError(f"engram2_stage2_layer must be non-negative, got {self.engram2_stage2_layer!r}")
+        if self.defer_mhc_join_max_m < 0:
+            raise ValueError(f"defer_mhc_join_max_m must be non-negative, got {self.defer_mhc_join_max_m!r}")
         if (
             self.engram2_stage1_layer is not None
             and self.engram2_stage2_layer is not None
@@ -839,7 +848,9 @@ class DeepSeek41TP3Policy:
                 engram_full_projection=True,
                 peer_slab=True,
                 compact_oneshot=True,
-                engram_single_chunk_decode=True,
+                skip_unused_bf16_twoshot=True,
+                share_bf16_gemv_flags=True,
+                engram_single_chunk_decode=not tight_tp3,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
                 graph_overhead_bytes=1 << 30,
@@ -858,6 +869,7 @@ class DeepSeek41TP3Policy:
 
             prefill = PrefillSchedulePolicy(
                 prefill_dma=True,
+                use_memop_sync=True,
                 rs_only_dma=rs_only_dma,
                 half_slot_prefill_ar=True,
                 chunked_live_rows_ar=True,
@@ -871,6 +883,7 @@ class DeepSeek41TP3Policy:
                 # to 276479 (< b12x DEEP_CTX_QT11_C2_MIN_KV_LEN = 276480) for every
                 # contiguous and prefix-cached chunk routed to base prefill18432.
                 index_row_split_min_context=258048 if deep_ctx_split else None,
+                sym_ag_fast_mode=1,
                 weight_prepack=use_rsa,
                 phased_wg_l1_19=use_rsa,
                 asym_wg_dma=use_rsa,
@@ -1037,6 +1050,7 @@ class DeepSeek41TP3Policy:
             )
             prefill = PrefillSchedulePolicy(
                 prefill_dma=True,
+                use_memop_sync=True,
                 rs_only_dma=False,
                 half_slot_prefill_ar=True,
                 chunked_live_rows_ar=True,
@@ -1163,6 +1177,7 @@ class DeepSeek41TP3Policy:
             )
             prefill = PrefillSchedulePolicy(
                 prefill_dma=sharded,
+                use_memop_sync=world in (3, 4),
                 rs_only_dma=False,
                 half_slot_prefill_ar=sharded,
                 chunked_live_rows_ar=True,

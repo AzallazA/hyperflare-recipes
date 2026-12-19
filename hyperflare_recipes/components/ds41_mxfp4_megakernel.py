@@ -153,9 +153,21 @@ def select_pool_workspace_owner(layers):
     return best
 
 
+def allocate_layer_pool_workspace(workspace_nbytes: int, device: torch.device) -> torch.Tensor:
+    """Allocate a forward-local layer workspace in ``pool0`` and zero it via cudaMemsetAsync."""
+    ws = torch.empty((int(workspace_nbytes),), dtype=torch.uint8, device=device)
+    _zero_layer_ws(ws)
+    return ws
+
+
 @torch.library.custom_op("flare::ds41_zero_layer_ws", mutates_args=("workspace",))
 def _zero_layer_ws(workspace: torch.Tensor) -> None:
-    """Zero a forward-local persistent-layer workspace via hardware cudaMemsetAsync."""
+    """Zero a forward-local persistent-layer workspace via hardware cudaMemsetAsync.
+
+    Sharing one ``pool0`` workspace across all 40 decoder layers relies on sequential
+    default-stream layer execution (no concurrent side-stream megakernel launches aliasing
+    the same workspace).
+    """
     if (
         _cu_driver is not None
         and workspace.is_cuda

@@ -690,10 +690,12 @@
     DCP export and native serving pass parity checks on supported SM120
     topologies.
 
-[ ] Replace temporary private-API `b12x._lib.*` probes and imports across
-    DeepSeek V4.1 prefill overlap policy and dense epilogue contracts
-    (`b12x._lib.dense_gemm.{config,compile,policy,buffers,_prefill_128x256}`
-    and `b12x._lib.quant.mxfp8_rows` in
-    `hyperflare_recipes/recipes/deepseek41/tp3_policy.py` and
-    `hyperflare_recipes/components/dense_epilogues.py`) with public `b12x`
+[ ] Replace temporary private-API `b12x` probes and imports across DeepSeek
+    V4.1 prefill overlap policy, dense epilogue contracts, and compressed MLA
+    decode overlap (`b12x._lib.dense_gemm.{config,compile,policy,buffers,_prefill_128x256}`,
+    `b12x._lib.quant.mxfp8_rows`, and
+    `b12x.attention._shared.mla.compressed_api` (`kv_ready_before_pdl`
+    fallback) in `hyperflare_recipes/recipes/deepseek41/tp3_policy.py`,
+    `hyperflare_recipes/components/dense_epilogues.py`, and
+    `hyperflare_recipes/components/compressed_mla.py`) with public `b12x`
     capability contracts once companion FlashInfer PRs merge on `main`.

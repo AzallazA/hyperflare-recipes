@@ -31,6 +31,7 @@ from hyperflare_recipes.components.compressed_mla import (
     PreparedCompressedCacheWriter,
     PreparedCompressedMLA,
     supports_fused_mxfp8_wo,
+    supports_kv_ready_before_pdl,
     supports_prefill_mg_mxfp8_inv_rope_out,
     supports_prefill_mg_q_angles,
     supports_request_ids as _compressed_mla_supports_request_ids,
@@ -53,6 +54,7 @@ from hyperflare_recipes.components.mla_norm_quant import (
 )
 from hyperflare_recipes.components.mxfp4_indexer import (
     PreparedMXFP4Indexer,
+    _dsa_supports_persistent_merge_state,
     _quantize as _index_quantize,
     _quantize_with_rope as _index_quantize_rope,
     quantize_q_mxfp4_with_rope,
@@ -111,6 +113,15 @@ def indexer_query_rows_for_layer(
     if default_rows is not None:
         return int(default_rows)
     return indexer_query_rows()
+
+
+def _callable_accepts_kwarg(fn, name: str) -> bool:
+    """Return True when ``fn`` accepts keyword argument ``name`` (or ``**kwargs``)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _ratio2_supports_strided_vg() -> bool:
@@ -2735,7 +2746,8 @@ class IndexSideChain:
 
 @triton.jit
 def _commit_window(Staged, Window, State, Starts, Lengths, STRIDE: tl.constexpr,
-                   STAGED_STRIDE: tl.constexpr, BLOCK: tl.constexpr):
+                   STAGED_STRIDE: tl.constexpr, BLOCK: tl.constexpr,
+                   STAGING_OFFSET: tl.constexpr = 128):
     item = tl.program_id(0)
     request = tl.program_id(1)
     length, start, row = tl.load(Lengths + request), tl.load(Starts + request), tl.load(State + request)
@@ -2743,7 +2755,7 @@ def _commit_window(Staged, Window, State, Starts, Lengths, STRIDE: tl.constexpr,
     offset = tl.arange(0, BLOCK)
     valid = (token < length) & (row > 0) & (offset < 528)
     value = tl.load(
-        Staged + request.to(tl.int64) * STAGED_STRIDE + (128 + token) * 528 + offset,
+        Staged + request.to(tl.int64) * STAGED_STRIDE + (STAGING_OFFSET + token) * 528 + offset,
         valid,
         other=0,
     )
@@ -2811,16 +2823,24 @@ def _should_use_request_page_table(
         if indexer_query_rows_limit is None
         else int(indexer_query_rows_limit)
     )
+    min_mq_rows = 2 if layer == candidate_source else 16
+    min_mq_reqs = 1 if layer == candidate_source else 2
     return (
         mode in ("verify", "draft")
         and not row_shard_attention
         and supports_mxfp4_request_ids()
         and layer <= candidate_source
-        and 16 <= idx_tokens <= max_query_rows
-        and 2 <= num_requests < idx_tokens
+        and min_mq_rows <= idx_tokens <= max_query_rows
+        and min_mq_reqs <= num_requests < idx_tokens
         and page_table_stride0 != 0
         and width_cap > 512
-        and (layer < candidate_source or (width_cap + 7) // 8 <= 32768)
+        and (
+            layer < candidate_source
+            or (
+                (width_cap + 7) // 8 <= 131072
+                and idx_tokens * ((width_cap + 7) // 8) <= 67108864
+            )
+        )
     )
 
 
@@ -3474,6 +3494,9 @@ class PreparedAttention:
                     request_ids=None if decl_request_ids is None else decl_request_ids[first:last],
                     token_pages=self.page_table[first:last] if self.use_request_page_table else None,
                     examples=examples, example_role="attention.mxfp4_indexer",
+                    persistent_merge_state_max_rows=(
+                        16 if _dsa_supports_persistent_merge_state() else 0
+                    ),
                     max_kv_len=self.dsa_max_kv_len,
                     **candidates,
                 )
@@ -3518,6 +3541,27 @@ class PreparedAttention:
             if self.fused_mxfp8_wo
             else {}
         )
+        plan_kv_ready_before_pdl = bool(
+            self.split_swa_h24
+            and not self.ratio
+            and not self.dfly_indexed
+            and mode in ("decode", "verify", "draft")
+            and (self.pinned_qproj or self.pinned_mid_qkv)
+            and self.norm_quant is not None
+            and _is_quantized_projection(self.projections["qkv_a"])
+            and self.window_writer.history is None
+            and self._want_fuse_window_writer
+            and getattr(PreparedMLANormQuant, "supports_reduce_norm", lambda: False)()
+            and supports_kv_ready_before_pdl()
+        )
+        mla_kv_ready_kwargs = (
+            {"kv_ready_before_pdl": True}
+            if (
+                plan_kv_ready_before_pdl
+                and "kv_ready_before_pdl" in inspect.signature(PreparedCompressedMLA.__init__).parameters
+            )
+            else {}
+        )
         self.attention = PreparedCompressedMLA(
             query_buf[:mla_tokens], self.window_cache,
             self.window_indices[:mla_tokens], self.window_lengths[:mla_tokens], sink_weight,
@@ -3533,9 +3577,14 @@ class PreparedAttention:
             swa_history_present=self.split_swa_h24,
             q_angles_present=mg_q_angles,
             mxfp8_inv_rope_heads_per_group=(wo_hpg if self._want_mxfp8_wo else 0),
+            **mla_kv_ready_kwargs,
             **mla_fused_kwargs,
             **indexed,
         )
+        self._attention_accepts_kv_ready_before_pdl = _callable_accepts_kwarg(
+            self.attention, "kv_ready_before_pdl"
+        )
+        self._attention_uses_kv_ready_before_pdl: bool | None = None
         indexed_pages_tensor = indexed.get("indexed") if indexed else None
         self._indexed_num_pages = int(indexed_pages_tensor.shape[0]) if indexed_pages_tensor is not None else 0
         self.dedup_map_indexed = bool(
@@ -3628,7 +3677,6 @@ class PreparedAttention:
             else:
                 self.window_gather.functional(session=session)
         self.window_writer.functional(session=session, cache=None)
-        self.attention.functional(session=session, window=None)
         if self.selectors and not overlap_indexer:
             self.index_query.functional(session=session)
             self.index_weight.functional(session=session)
@@ -3639,13 +3687,24 @@ class PreparedAttention:
         if (self.pinned_qproj or self.pinned_mid_qkv) and mode in ("decode", "verify", "draft"):
             register_finalizer(session, self.prepare_projection_norm)
         register_finalizer(session, self._finalize_standalone_rope)
+        self.attention.functional(session=session, window=None)
         register_finalizer(session, self.release_examples)
+
+    def _disable_attention_kv_ready_before_pdl(self) -> None:
+        attention = getattr(self, "attention", None)
+        if attention is not None:
+            if hasattr(attention, "disable_kv_ready_before_pdl"):
+                attention.disable_kv_ready_before_pdl()
+            elif hasattr(attention, "kv_ready_before_pdl"):
+                attention.kv_ready_before_pdl = False
+        self._attention_uses_kv_ready_before_pdl = False
 
     def prepare_projection_norm(self):
         qkv = self.projections["qkv_a"]
         if not _is_quantized_projection(qkv) or self.norm_quant is None:
             self.split_k_norm = False
             self.fuse_window_writer = False
+            self._disable_attention_kv_ready_before_pdl()
             return
         want_fuse_swa = (
             self.mode in ("decode", "verify", "draft")
@@ -3664,6 +3723,8 @@ class PreparedAttention:
             write_kv=write_kv,
         ))
         self.fuse_window_writer = bool(self.split_k_norm and want_fuse_swa)
+        if not self.fuse_window_writer:
+            self._disable_attention_kv_ready_before_pdl()
 
     def _finalize_standalone_rope(self):
         attention = getattr(self, "attention", None)
@@ -3674,6 +3735,24 @@ class PreparedAttention:
                     f"layer {self.layer} ({self.mode}) split-SWA H24 contract mismatch: "
                     f"expected uses_split_swa={self.split_swa_h24}, got {actual_split_swa}"
                 )
+        uses_kv_ready = bool(
+            attention is not None
+            and hasattr(attention, "uses_kv_ready_before_pdl")
+            and attention.uses_kv_ready_before_pdl()
+        )
+        if uses_kv_ready and not (self.fuse_window_writer and not self.ratio and not self.dfly_indexed):
+            self._disable_attention_kv_ready_before_pdl()
+            uses_kv_ready = bool(
+                attention is not None
+                and hasattr(attention, "uses_kv_ready_before_pdl")
+                and attention.uses_kv_ready_before_pdl()
+            )
+            if uses_kv_ready:
+                raise RuntimeError(
+                    f"layer {self.layer} ({self.mode}) prepared kv_ready_before_pdl=True, "
+                    "but fused pure-SWA window writer is not active and kv_ready_before_pdl could not be disabled"
+                )
+        self._attention_uses_kv_ready_before_pdl = uses_kv_ready
         self.mla_fused_q_rope = bool(
             self.angles is not None and attention is not None and getattr(attention, "uses_q_rope", lambda: False)()
         )
@@ -3801,6 +3880,9 @@ class PreparedAttention:
         self.scratch = self.metadata = self.replay_start = self.window_cache = None
         self.window_slots = self.window_indices = self.window_lengths = None
         self.lengths = self.active_width = self.index_lengths = self.page_table = None
+        attention = getattr(self, "attention", None)
+        if attention is not None and hasattr(attention, "release_kv_ready_fallback"):
+            attention.release_kv_ready_fallback()
 
     def init_window_cache(self, metadata, device):
         staging_page_size = getattr(self, "staging_page_size", self.window_page_size)
@@ -4700,19 +4782,20 @@ class PreparedAttention:
         )
 
     def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
-                 mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-                 prequant_qkv_bases=None, shard_inputs=None):
+                 mma_pads=None, pad_rows=None, after_q_b=None, after_q_b_early: bool = True,
+                 qkv_encoded_bases=None, prequant_qkv_bases=None, shard_inputs=None):
         enc_bases = qkv_encoded_bases if qkv_encoded_bases is not None else prequant_qkv_bases
         output, records, selection, _ = self._run(
             source, metadata, selection, indices=indices, replay_start=replay_start,
             window_cache=window_cache, mma_pads=mma_pads, pad_rows=pad_rows,
-            after_q_b=after_q_b, qkv_encoded_bases=enc_bases, shard_inputs=shard_inputs,
+            after_q_b=after_q_b, after_q_b_early=after_q_b_early,
+            qkv_encoded_bases=enc_bases, shard_inputs=shard_inputs,
         )
         return output, records, selection
 
     def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
-             mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-             prequant_qkv_bases=None, shard_inputs=None):
+             mma_pads=None, pad_rows=None, after_q_b=None, after_q_b_early: bool = True,
+             qkv_encoded_bases=None, prequant_qkv_bases=None, shard_inputs=None):
         if prequant_qkv_bases is None:
             prequant_qkv_bases = qkv_encoded_bases
         m = metadata
@@ -4961,7 +5044,7 @@ class PreparedAttention:
                         after_q_b is not None
                         and self.concurrent_query is not None
                         and getattr(self, "dsa_mhc_early_start", False)
-                        and getattr(after_q_b, "__name__", "") != "_finish_attn_hc_before_mla"
+                        and after_q_b_early
                     ):
                         after_q_b(query_low)
                         after_q_b = None
@@ -5024,7 +5107,7 @@ class PreparedAttention:
                         after_q_b is not None
                         and self.concurrent_query is not None
                         and getattr(self, "dsa_mhc_early_start", False)
-                        and getattr(after_q_b, "__name__", "") != "_finish_attn_hc_before_mla"
+                        and after_q_b_early
                     ):
                         early_anchor = query if joined_query else index_query
                         after_q_b(early_anchor)
@@ -5100,6 +5183,26 @@ class PreparedAttention:
             if self.split_swa_h24
             else {}
         )
+        attn_obj = getattr(self, "attention", None)
+        uses_kv_ready = getattr(self, "_attention_uses_kv_ready_before_pdl", None)
+        if uses_kv_ready is None:
+            uses_kv_ready = bool(
+                attn_obj is not None
+                and (
+                    attn_obj.uses_kv_ready_before_pdl()
+                    if hasattr(attn_obj, "uses_kv_ready_before_pdl")
+                    else getattr(attn_obj, "kv_ready_before_pdl", False)
+                )
+            )
+        kv_ready_before_pdl = bool(
+            swa_written and self.split_swa_h24 and not self.ratio and not self.dfly_indexed and uses_kv_ready
+        )
+        accepts_kv_ready = getattr(self, "_attention_accepts_kv_ready_before_pdl", None)
+        if accepts_kv_ready is None:
+            accepts_kv_ready = (
+                attn_obj is not None and _callable_accepts_kwarg(attn_obj, "kv_ready_before_pdl")
+            )
+        kv_ready_kw = {"kv_ready_before_pdl": kv_ready_before_pdl} if accepts_kv_ready else {}
         if self.dfly_indexed:
             attended = self.attention(
                 query, window_indices, window_lengths,
@@ -5107,6 +5210,7 @@ class PreparedAttention:
                 page_table=page_table, window=window_cache,
                 **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
                 **split_swa_kw,
+                **kv_ready_kw,
             )
             output = self.output_projection(
                 attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
@@ -5148,6 +5252,7 @@ class PreparedAttention:
                 **({"request_ids": m.requests.to(torch.int32).contiguous()} if (self.ratio and use_req_pt and not already_mapped) else {}),
                 **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
                 **split_swa_kw,
+                **kv_ready_kw,
             )
             if self.external_tail:
                 record = window_cache, records
@@ -5175,9 +5280,10 @@ class PreparedAttention:
 
     def commit(self, counts, records, metadata):
         window_cache, _ = records
+        staging_offset = 0 if getattr(self, "split_swa_h24", False) else 128
         torch.library.wrap_triton(_commit_window)[(128, metadata.starts.numel())](
             window_cache, self.window, metadata.state_rows, metadata.starts, counts,
-            self.window.stride(0), window_cache.stride(0), 1024,
+            self.window.stride(0), window_cache.stride(0), 1024, staging_offset,
         )
         self.commit_pending(counts, records, metadata)
 

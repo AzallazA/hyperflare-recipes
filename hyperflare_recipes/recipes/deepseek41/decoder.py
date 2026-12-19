@@ -50,6 +50,8 @@ from hyperflare_recipes.components.mhc import (
     PreparedMHC,
     PreparedMHCPost,
     supports_finalize_mxfp8,
+    supports_inplace_finalize_mxfp8,
+    supports_inplace_post_pre,
 )
 from hyperflare_recipes.components.mhc_overlap import (
     PreparedFusedMhcAllReducePostYNorm,
@@ -62,6 +64,7 @@ from hyperflare_recipes.components.ds41_mxfp4_megakernel import (
     PreparedDS41FullLayerMegakernel,
     PreparedDS41Mxfp4Megakernel,
     link_cute_megakernel_post_norm_layers as _link_cute_megakernel_post_norm_layers,
+    select_pool_workspace_owner as _select_pool_workspace_owner,
 )
 from hyperflare_recipes.components.ds41_trellismx_megakernel import (
     PreparedDS41TrellisMXLayerMegakernel,
@@ -109,6 +112,7 @@ from .attention import (
     commit_compressor_pending_3l,
     normalize,
     query_dep_tensor,
+    resolve_split_swa_h24,
 )
 from .config import DFly2Config
 from .decoder_prefill import PreparedDecoderSuffix
@@ -1616,6 +1620,15 @@ def _mhc_weights(weights, kind, norm):
         residual[f"hc_{kind}_base"],
         residual[norm + ".weight"],
     )
+
+
+def _can_post_pre_mxfp8(tokens: int, *, in_place: bool = True) -> bool:
+    """Return True when active b12x supports ``PreparedMHC(..., emit_mxfp8=True)``."""
+    if not supports_finalize_mxfp8():
+        return False
+    if in_place and tokens >= POST_PRE_INPLACE_MIN_TOKENS:
+        return bool(supports_inplace_post_pre() and supports_inplace_finalize_mxfp8())
+    return True
 
 
 _CONCURRENT_INIT_NOCOPY_ARG: dict[type, tuple[str, bool] | None] = {}
@@ -3980,6 +3993,7 @@ class PreparedLayer:
         self.engram_overlap_cr_mlp1 = bool(prefill_pol.engram_overlap_cr_mlp1)
         self.dsa_r2_hoist_kva_opt = bool(decode_pol.dsa_r2_hoist_kva)
         self.dsa_r2_hoist_kva = False
+        self.defer_mhc_join_max_m = int(decode_pol.defer_mhc_join_max_m)
         self.overlap_engram_lookup = bool(prefill_pol.overlap_engram_lookup)
         self.decouple_engram_dma = bool(prefill_pol.decouple_engram_dma)
         self.packed_stream_engram_wg = bool(prefill_pol.packed_stream_engram_wg)
@@ -4309,14 +4323,14 @@ class PreparedLayer:
                 else (source[:st],)
             )
             attn_hc_mxfp8_kw = {}
+            _can_attn_hc_mxfp8 = _can_post_pre_mxfp8(st, in_place=carry)
             if (
-                carry
+                _can_attn_hc_mxfp8
                 and self.row_shard_attention
                 and st >= POST_PRE_INPLACE_MIN_TOKENS
                 and s.attention_hc.normalized.device.type == "cuda"
                 and s.attention_hc.normalized.shape[1] % 128 == 0
                 and isinstance(weights.attention, dict)
-                and supports_finalize_mxfp8()
             ):
                 from b12x.quantization import mxfp8 as _b12x_mxfp8
                 from hyperflare_recipes.components import sm103_projection as _sm103_proj
@@ -4379,6 +4393,28 @@ class PreparedLayer:
                 )
         else:
             incoming = (s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,)
+            attn_hc_mxfp8_kw = {}
+            if (
+                not carry
+                and weights.engram is not None
+                and boundary is None
+                and tokens >= POST_PRE_INPLACE_MIN_TOKENS
+                and s.attention_hc.normalized.device.type == "cuda"
+                and s.attention_hc.normalized.shape[1] % 128 == 0
+                and isinstance(weights.attention, dict)
+                and supports_finalize_mxfp8()
+            ):
+                from b12x.quantization import mxfp8 as _b12x_mxfp8
+                from hyperflare_recipes.components import sm103_projection as _sm103_proj
+
+                if (
+                    not _sm103_proj.is_sm103(s.attention_hc.normalized.device)
+                    and isinstance(getattr(weights.attention.get("qkv_a"), "weight", None), _b12x_mxfp8.MXFP8Rows)
+                    and isinstance(getattr(weights.attention.get("q_b"), "weight", None), _b12x_mxfp8.MXFP8Rows)
+                ):
+                    self.attn_hc_emit_mxfp8 = True
+                    _needs_bf16 = bool(("compressor" in weights.attention) or ("index_q" in weights.attention))
+                    attn_hc_mxfp8_kw = dict(emit_mxfp8=True, write_bf16=_needs_bf16, mxfp8_min_amax=1e-4)
             self.attention_hc = (
                 None
                 if boundary is not None
@@ -4392,6 +4428,7 @@ class PreparedLayer:
                     pre_mix=s.pre_mix,
                     pre_out=s.attn_mix,
                     **({"in_place_post_pre": True} if carry and tokens >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
+                    **attn_hc_mxfp8_kw,
                     **options,
                 )
             )
@@ -5051,7 +5088,7 @@ class PreparedLayer:
                 and (st * top_k * 4) % 16 == 0
                 and getattr(self.ffn_packed_0, "dma", False)
                 and callable(getattr(self.ffn_packed_0.runtime, "all_gather_to_dst_targets", None))
-                and supports_finalize_mxfp8()
+                and _can_post_pre_mxfp8(st)
             ):
                 ffn_hc_mxfp8_kw = dict(emit_mxfp8=True, write_bf16=True, mxfp8_min_amax=0.0)
                 self.ffn_direct_dst_ag = True
@@ -6500,6 +6537,7 @@ class PreparedLayer:
         has_draft_ctx: bool = False,
         mega_out=None,
         mega_post_norm_out=None,
+        mega_workspace=None,
         packed_engram_blk0_prefetch=None,
     ):
         run_fn = getattr(self, "_run", None)
@@ -6551,6 +6589,7 @@ class PreparedLayer:
             has_draft_ctx=has_draft_ctx,
             mega_out=mega_out,
             mega_post_norm_out=mega_post_norm_out,
+            mega_workspace=mega_workspace,
             packed_engram_blk0_prefetch=packed_engram_blk0_prefetch,
         )
         return incoming, next_mix, records, selection
@@ -11331,6 +11370,7 @@ class PreparedLayer:
         has_draft_ctx: bool = False,
         mega_out=None,
         mega_post_norm_out=None,
+        mega_workspace=None,
         packed_engram_blk0_prefetch=None,
     ):
         if getattr(self, "row_shard_dma", False):
@@ -11572,6 +11612,8 @@ class PreparedLayer:
         else:
             pending_attn_hc = None
             prequant_qkv_bases = None
+            deferred_attn_hc_start = False
+            sinkhorn_anchors = ()
             if pipelined_attn_hc:
                 mlp_a, prev_res_a, prev_post_a, prev_comb_a, p_mlp_b, prev_res_b, prev_post_b, prev_comb_b = incoming
                 pre_mix_a, pre_mix_b = pre_mix
@@ -11641,32 +11683,45 @@ class PreparedLayer:
                         residual, normalized, attn_pq_0, attn_pq_1 = self.attention_hc.post_y_norm(
                             *incoming, pre_mix=pre_mix, **({} if mma_pads is None else {"mma_pads": mma_pads})
                         )
-                    post = comb = attn_mix = None
-                    ffn_fused = getattr(self, "ffn_fused_mhc", None)
-                    if (
-                        ffn_fused is not None and not getattr(ffn_fused, "wait_sinkhorn_flag", False)
-                    ) or getattr(self, "cute_megakernel_full_layer", False):
-                        if isinstance(attn_pq_0, tuple):
-                            sinkhorn_anchors = tuple(t for t in attn_pq_0 if isinstance(t, torch.Tensor))
-                        elif attn_pq_0 is not None and attn_pq_1 is not None:
-                            sinkhorn_anchors = (attn_pq_0, attn_pq_1)
-                        elif prequant_qkv_bases is not None:
-                            sinkhorn_anchors = tuple(t for t in prequant_qkv_bases if isinstance(t, torch.Tensor))
-                        else:
-                            sinkhorn_anchors = ()
-                        pending_attn_hc = self.attention_hc.start_sinkhorn(
-                            residual, normalized, anchors=sinkhorn_anchors
-                        )
                     if isinstance(attn_pq_0, tuple):
+                        sinkhorn_anchors = tuple(t for t in attn_pq_0 if isinstance(t, torch.Tensor))
                         prequant_qkv_bases = attn_pq_0
                     elif attn_pq_0 is not None and attn_pq_1 is not None:
+                        sinkhorn_anchors = (attn_pq_0, attn_pq_1)
                         hidden = normalized.shape[1]
                         qkv_srows = attn_pq_1.view(1, normalized.shape[0], hidden // 32)
                         qkv_smma = pack_mxfp8_scale_mma(attn_pq_1, hidden)
                         prequant_qkv_bases = (attn_pq_0.view(torch.float8_e4m3fn), qkv_srows, qkv_smma)
+                    elif prequant_qkv_bases is not None:
+                        sinkhorn_anchors = tuple(t for t in prequant_qkv_bases if isinstance(t, torch.Tensor))
+                    else:
+                        sinkhorn_anchors = ()
+                    post = comb = attn_mix = None
+                    ffn_fused = getattr(self, "ffn_fused_mhc", None)
+                    if getattr(self, "cute_megakernel_full_layer", False):
+                        if (
+                            hasattr(self.attention, "_run")
+                            and int(normalized.shape[0]) <= int(getattr(self, "defer_mhc_join_max_m", 18))
+                        ):
+                            deferred_attn_hc_start = True
+                        else:
+                            pending_attn_hc = self.attention_hc.start_sinkhorn(
+                                residual, normalized, anchors=sinkhorn_anchors
+                            )
+                    elif ffn_fused is not None and not getattr(ffn_fused, "wait_sinkhorn_flag", False):
+                        pending_attn_hc = self.attention_hc.start_sinkhorn(
+                            residual, normalized, anchors=sinkhorn_anchors
+                        )
                 else:
                     attn_mix = torch.empty_like(pre_mix)
-                    residual, post, comb, normalized = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
+                    if getattr(self, "attn_hc_emit_mxfp8", False):
+                        residual, post, comb, _norm_bf16, _fp8_vals, _fp8_smma = self.attention_hc(
+                            *incoming, pre_mix=pre_mix, pre_out=attn_mix
+                        )
+                        normalized = _norm_bf16 if _norm_bf16 is not None else _fp8_vals
+                        prequant_qkv_bases = (_fp8_vals, None, _fp8_smma)
+                    else:
+                        residual, post, comb, normalized = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
             else:
                 (residual, post, comb, normalized), attn_mix = boundary
             if residual_handoff is not None:
@@ -11701,7 +11756,37 @@ class PreparedLayer:
                 if _full_pad > _tokens:
                     full_wo_pad = _full_pad
             if hasattr(self.attention, "_run"):
-                after_q_b = _launch_engram_side if defer_engram_side else None
+                after_q_b = None
+                after_q_b_early = True
+                if deferred_attn_hc_start:
+                    def _start_attn_hc_for_mla(dep):
+                        nonlocal pending_attn_hc
+                        pending_attn_hc = self.attention_hc.start_sinkhorn(
+                            residual, dep, anchors=sinkhorn_anchors
+                        )
+
+                    after_q_b = _start_attn_hc_for_mla
+                elif (
+                    pending_attn_hc is not None
+                    and getattr(self, "cute_megakernel_full_layer", False)
+                    and int(normalized.shape[0]) > int(getattr(self, "defer_mhc_join_max_m", 18))
+                ):
+                    def _finish_attn_hc_before_mla(dep):
+                        nonlocal post, comb, attn_mix, pending_attn_hc
+                        post, comb, attn_mix = self.attention_hc.finish_sinkhorn(pending_attn_hc, dep)
+                        pending_attn_hc = None
+
+                    after_q_b = _finish_attn_hc_before_mla
+                    after_q_b_early = False
+                if defer_engram_side:
+                    prev_after_q_b = after_q_b
+
+                    def _after_q_b_with_engram(dep):
+                        if prev_after_q_b is not None:
+                            prev_after_q_b(dep)
+                        _launch_engram_side(dep)
+
+                    after_q_b = _after_q_b_with_engram
                 attended, records, selection, observations = self.attention._run(
                     normalized,
                     metadata,
@@ -11711,8 +11796,20 @@ class PreparedLayer:
                     **({} if mma_pads is None else {"mma_pads": mma_pads}),
                     **({} if full_wo_pad is None else {"pad_rows": full_wo_pad}),
                     **({} if prequant_qkv_bases is None else {"qkv_encoded_bases": prequant_qkv_bases}),
-                    **({} if after_q_b is None else {"after_q_b": after_q_b}),
+                    **(
+                        {}
+                        if after_q_b is None
+                        else (
+                            {"after_q_b": after_q_b}
+                            if after_q_b_early
+                            else {"after_q_b": after_q_b, "after_q_b_early": False}
+                        )
+                    ),
                 )
+                if deferred_attn_hc_start and pending_attn_hc is None:
+                    pending_attn_hc = self.attention_hc.start_sinkhorn(
+                        residual, attended, anchors=sinkhorn_anchors
+                    )
                 if defer_engram_side and side is None:
                     _launch_engram_side(attended)
             else:
@@ -11790,6 +11887,7 @@ class PreparedLayer:
                     norm_eps=next_hc.norm_eps,
                     min_amax=float(getattr(next_hc, "mxfp8_min_amax", 0.0)) if dense_layout is not None else 0.0,
                     token_scale=token_scale if steering is not None else None,
+                    workspace=mega_workspace,
                     **pn_out_kw,
                 )
             else:
@@ -11805,6 +11903,7 @@ class PreparedLayer:
                     num_valid_tokens=valid_tokens,
                     out=mega_out,
                     token_scale=token_scale if steering is not None else None,
+                    workspace=mega_workspace,
                 )
                 incoming = (
                     (self.post(output, residual, post, comb),) if self.post is not None else (output, residual, post, comb)
@@ -12521,15 +12620,24 @@ class PreparedDecoder:
         self._shard_host_rows_b_task = None
         self.embedding = None
         self.rotary = Rotary(weights.config, scratch.embedding.device)
+        self.split_swa_h24 = resolve_split_swa_h24(
+            scratch=scratch,
+            tokens=metadata.positions.numel(),
+            mode=mode,
+            max_query_tokens=metadata.max_query_tokens,
+            mla_compute_mode=mla_compute_mode,
+            device=metadata.positions.device,
+        )
         self.window_commit = None
         if mode == "verify":
+            staging_tokens = metadata.max_query_tokens if self.split_swa_h24 else (128 + metadata.max_query_tokens)
             staging = (
                 None
                 if examples is None
                 else declaration_tensor(
                     examples,
                     "verification.window_staging",
-                    (len(weights.layers), metadata.state_rows.numel(), (128 + metadata.max_query_tokens) * 528),
+                    (len(weights.layers), metadata.state_rows.numel(), staging_tokens * 528),
                     torch.uint8,
                     metadata.positions.device,
                 )
@@ -12543,6 +12651,7 @@ class PreparedDecoder:
                 window_tokens=128,
                 record_bytes=528,
                 staging=staging,
+                **({"compact_staging": True} if self.split_swa_h24 else {}),
             )
         ratios = weights.config.text["compress_ratios"][: len(weights.layers)]
         prefix_ratios = ratios if (self.packing is None and not self.encoder_only) else ratios[: decoder_start + 1]
@@ -12554,6 +12663,7 @@ class PreparedDecoder:
             width=128,
             ratios=set(prefix_ratios) - {0},
             fuse_decode_prologue=decode_pol.fuse_decode_prologue,
+            **({"compact_slots": True} if self.split_swa_h24 else {}),
         )
         self.suffix_window_metadata = None
         if self.packing is not None:
@@ -14247,6 +14357,8 @@ class PreparedDecoder:
         engram_partial_by_consumer = {}
         packed_engram_blk0_by_consumer = {}
         mma_pads = self._mma_pads if self._mma_pads is not None else allocate_mma_pads(self.mma_pad_layouts, dev)
+        mega_pool_owner = _select_pool_workspace_owner(self.layers)
+        mega_workspace = mega_pool_owner.allocate_pool_workspace(dev) if mega_pool_owner is not None else None
         decoder_start = self.weights.config.decoder_start
         for index, layer in enumerate(self.layers):
             boundary = None
@@ -14374,6 +14486,8 @@ class PreparedDecoder:
                 hoisted_l0_engram = None
             if has_draft_ctx:
                 layer_kw["has_draft_ctx"] = True
+            if mega_workspace is not None:
+                layer_kw["mega_workspace"] = mega_workspace
             weight_handoff = None
             if weight_gather is not None and decoder_start is not None and index < decoder_start:
                 next_layer_index = index + 1 if index + 1 < decoder_start else None

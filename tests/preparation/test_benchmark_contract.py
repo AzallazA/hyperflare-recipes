@@ -104,7 +104,10 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "PreparedAllGather": 3,  # row-gather, varlen-gather, and shard-gather declarations
         "PreparedVarlenGather": 1,
     },
-    "components.compressed_mla": {"PreparedCompressedCacheWriter": 1},
+    "components.compressed_mla": {
+        "PreparedCompressedCacheWriter": 1,
+        "PreparedCompressedMLA:new_plan": 1,  # finalize-time kv_ready_before_pdl=False override re-plan (autotune=False)
+    },
     "components.dense_epilogues": {
         "PreparedFusedActDown:self.act_plan": 1,
         "PreparedFusedMXFP8SwiGLUUpQuant:self.quantizer_plan": 1,  # fixed MXFP8 row-quantizer plan

@@ -207,8 +207,13 @@ def _dma_all_reduce_capable_target():
     return None, None
 
 
-def _dma_runtime_kwargs(target, *, use_memop_sync: bool, sym_ag_fast_mode: int = 1) -> dict[str, object]:
-    """Return ``use_memop_sync`` / ``sym_ag_fast_mode`` kwargs accepted by ``target``."""
+def _dma_runtime_kwargs(
+    target,
+    *,
+    use_memop_sync: bool,
+    sym_ag_fast_mode: int | None = None,
+) -> dict[str, object]:
+    """Return ``use_memop_sync`` (and optional ``sym_ag_fast_mode``) kwargs accepted by ``target``."""
     kwargs: dict[str, object] = {}
     try:
         callable_obj = target.__init__ if isinstance(target, type) else target
@@ -216,17 +221,11 @@ def _dma_runtime_kwargs(target, *, use_memop_sync: bool, sym_ag_fast_mode: int =
         has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
         if "use_memop_sync" in params or has_var_kw:
             kwargs["use_memop_sync"] = bool(use_memop_sync)
-        if "sym_ag_fast_mode" in params or has_var_kw:
+        if sym_ag_fast_mode is not None and ("sym_ag_fast_mode" in params or has_var_kw):
             kwargs["sym_ag_fast_mode"] = int(sym_ag_fast_mode)
     except (TypeError, ValueError):
         pass
     return kwargs
-
-
-def _dma_memop_sync_kwargs(target, use_memop_sync: bool) -> dict[str, bool]:
-    """Return ``{"use_memop_sync": bool}`` when accepted by ``target``."""
-    kw = _dma_runtime_kwargs(target, use_memop_sync=use_memop_sync)
-    return {"use_memop_sync": bool(kw["use_memop_sync"])} if "use_memop_sync" in kw else {}
 
 
 def prefill_collective_all_reduce_capable(config, *, dma_ar_mode=None) -> bool:
@@ -1212,6 +1211,7 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
     ipc = core_storage.peer_storage
     world = len(config.devices)
     policy = getattr(config, "policy", None)
+    skip_unused_twoshot = bool(policy is not None and policy.memory.skip_unused_bf16_twoshot)
     if config.tiered_moe_offload.enabled:
         # Helios rejects combining peer DMA copy nodes with AsyncTransfer channels.
         collective = create_all_reduce_runtime(
@@ -1220,6 +1220,7 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             max_tokens=max(config.pcie_all_reduce_tokens, config.prefill_chunk_size),
             hidden_size=5120,
             ipc=ipc,
+            **({"enable_bf16_twoshot": False} if skip_unused_twoshot else {}),
         )
         prefill = None
     else:
@@ -1245,7 +1246,14 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             collective_tokens = config.pcie_all_reduce_tokens
         if policy is not None and policy.memory.engram_single_chunk_decode:
             collective_tokens = max(collective_tokens, ENGRAM_SINGLE_CHUNK_DECODE_TOKENS)
-        collective = create_all_reduce_runtime(group, device, max_tokens=collective_tokens, hidden_size=5120, ipc=ipc)
+        collective = create_all_reduce_runtime(
+            group,
+            device,
+            max_tokens=collective_tokens,
+            hidden_size=5120,
+            ipc=ipc,
+            **({"enable_bf16_twoshot": False} if skip_unused_twoshot else {}),
+        )
         has_dma_prefill = any(
             _prefill_uses_dma(cap, world, stream_overlap=config.stream_overlap)
             for cap in (
@@ -1263,17 +1271,45 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             use_memop_sync = bool(policy is not None and getattr(policy.prefill, "use_memop_sync", False))
             sym_ag_fast_mode = 1 if policy is None else int(getattr(policy.prefill, "sym_ag_fast_mode", 1))
             if rs_only_prefill and dma_ar_mode == "wrapper":
-                prefill = dma_ar_target(group, device,
-                    max_tokens=dma_tokens, hidden_size=5120, ipc=ipc, all_reduce_capable=False,
-                    **_dma_runtime_kwargs(dma_ar_target, use_memop_sync=use_memop_sync, sym_ag_fast_mode=sym_ag_fast_mode))
+                prefill = dma_ar_target(
+                    group,
+                    device,
+                    max_tokens=dma_tokens,
+                    hidden_size=5120,
+                    ipc=ipc,
+                    all_reduce_capable=False,
+                    **_dma_runtime_kwargs(
+                        dma_ar_target,
+                        use_memop_sync=use_memop_sync,
+                        sym_ag_fast_mode=sym_ag_fast_mode,
+                    ),
+                )
             elif rs_only_prefill and dma_ar_mode == "direct":
-                prefill = dma_ar_target(exchange_group=group, device=device,
-                    max_bytes=dma_tokens * 5120 * 2, ipc=ipc, all_reduce_capable=False,
-                    **_dma_runtime_kwargs(dma_ar_target, use_memop_sync=use_memop_sync, sym_ag_fast_mode=sym_ag_fast_mode))
+                prefill = dma_ar_target(
+                    exchange_group=group,
+                    device=device,
+                    max_bytes=dma_tokens * 5120 * 2,
+                    ipc=ipc,
+                    all_reduce_capable=False,
+                    **_dma_runtime_kwargs(
+                        dma_ar_target,
+                        use_memop_sync=use_memop_sync,
+                        sym_ag_fast_mode=sym_ag_fast_mode,
+                    ),
+                )
             else:
-                prefill = create_dma_all_reduce_runtime(group, device,
-                    max_tokens=dma_tokens, hidden_size=5120, ipc=ipc,
-                    **_dma_runtime_kwargs(create_dma_all_reduce_runtime, use_memop_sync=use_memop_sync, sym_ag_fast_mode=sym_ag_fast_mode))
+                prefill = create_dma_all_reduce_runtime(
+                    group,
+                    device,
+                    max_tokens=dma_tokens,
+                    hidden_size=5120,
+                    ipc=ipc,
+                    **_dma_runtime_kwargs(
+                        create_dma_all_reduce_runtime,
+                        use_memop_sync=use_memop_sync,
+                        sym_ag_fast_mode=sym_ag_fast_mode,
+                    ),
+                )
         else:
             prefill = None
     _, local_vocab = TensorParallelShard(0, world).padded_partition(129280, alignment=64)
@@ -1357,6 +1393,9 @@ def _admission_host_allocator(policy, host_allocator):
 
 def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) -> None:
     """Release tuning, example, and compiled-program owners before retiring scratch pools."""
+    from hyperflare_recipes.components.linear import clear_bf16_gemv_flags_session_state
+
+    clear_bf16_gemv_flags_session_state(session)
     if tight_tp3_resident:
         clear_tuning_owners = getattr(session, "clear_tuning_owners", None)
         if callable(clear_tuning_owners):
@@ -2199,14 +2238,14 @@ def _kv_gather_runtime(config, group, device, *, coordinator, core_storage, pref
                 group, device,
                 max_tokens=world * max_kv_shard_rows, hidden_size=kv_hidden,
                 ipc=kv_ipc, all_reduce_capable=False,
-                **_dma_memop_sync_kwargs(dma_ar_target, use_memop_sync),
+                **_dma_runtime_kwargs(dma_ar_target, use_memop_sync=use_memop_sync),
             )
         if dma_ar_mode == "direct":
             return dma_ar_target(
                 exchange_group=group, device=device,
                 max_bytes=world * max_kv_shard_rows * kv_hidden * 2,
                 ipc=kv_ipc, all_reduce_capable=False,
-                **_dma_memop_sync_kwargs(dma_ar_target, use_memop_sync),
+                **_dma_runtime_kwargs(dma_ar_target, use_memop_sync=use_memop_sync),
             )
     if prefill_collective is not None and policy is not None and policy.prefill.share_kv_on_prefill:
         return None
@@ -2799,6 +2838,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     extra_host_regions: list = []
     small_peer_slab = None
     push_v2_inbox = None
+    collective = prefill_collective = draft_vocabulary_collective = None
+    vocabulary_collective = sampling_collective = logprob_collective = None
+    kv_collective = context_collective = result_collective = None
     tight_tp3_resident = bool(
         policy is not None
         and policy.memory.tight_vram_export
@@ -2981,6 +3023,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             from hyperflare_recipes.fixtures.mxfp4_indexer import set_benchmark_cache_bytes
 
             set_benchmark_cache_bytes(session, int(policy.memory.indexer_bench_mib) << 20)
+            if policy.memory.share_bf16_gemv_flags:
+                from hyperflare_recipes.components.linear import set_share_bf16_gemv_flags_by_suffix
+
+                set_share_bf16_gemv_flags_by_suffix(session, True)
         if not (tight_tp3_resident and policy.memory.unmap_dynamic_during_compile):
             session.register_benchmark_resource("continuations", pool, restore=pool.clear_for_preparation)
         arena = ScratchArena(device, overlap=config.stream_overlap)
@@ -3601,10 +3647,40 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     except BaseException as exc:
         primary_exc = exc
         if grammar_delivery is not None:
-            grammar_delivery.close()
-        tiered.close()
+            try:
+                grammar_delivery.close()
+            except Exception:
+                pass
+        try:
+            tiered.close()
+        except Exception:
+            pass
         if push_v2_inbox is not None:
-            push_v2_inbox.close()
+            try:
+                push_v2_inbox.close()
+            except Exception:
+                pass
+        for _coll in (
+            collective,
+            prefill_collective,
+            draft_vocabulary_collective,
+            vocabulary_collective,
+            sampling_collective,
+            logprob_collective,
+            kv_collective,
+            context_collective,
+            result_collective,
+        ):
+            if _coll is not None and hasattr(_coll, "close"):
+                try:
+                    _coll.close()
+                except Exception:
+                    pass
+        if small_peer_slab is not None:
+            try:
+                small_peer_slab.close()
+            except Exception:
+                pass
         raise
     finally:
         if unbacked_dynamic:

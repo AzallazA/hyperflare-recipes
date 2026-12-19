@@ -136,6 +136,8 @@ def test_tp3_resident_18k_policy_defaults():
         assert ladder[:3] == (64, 128, 256)
         assert all(bucket > 0 and bucket % 64 == 0 for bucket in ladder)
     assert p.prefill_skip_suffix == (18432,)
+    assert p.use_memop_sync is True
+    assert p.sym_ag_fast_mode == 1
     assert p.weight_prepack is True
     assert p.phased_wg_l1_19 is True
     assert p.wg_decouple_wob is True

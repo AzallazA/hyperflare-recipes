@@ -9,6 +9,9 @@ from weakref import WeakKeyDictionary
 
 import torch
 
+from hyperflare_recipes.components.ds41_mxfp4_megakernel import (
+    select_pool_workspace_owner as _select_pool_workspace_owner,
+)
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.host_embedding import HostRowGather
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -238,10 +241,17 @@ class PreparedDraft:
             if self._mma_pads is not None
             else allocate_mma_pads(self.mma_pad_layouts, embedding.device)
         )
+        mega_pool_owner = _select_pool_workspace_owner(self.layers)
+        mega_workspace = (
+            mega_pool_owner.allocate_pool_workspace(embedding.device)
+            if mega_pool_owner is not None
+            else None
+        )
         for layer in self.layers:
             incoming, pre_mix, _, selection = layer(
                 incoming, pre_mix, metadata, indices, selection,
                 **({} if mma_pads is None else {"mma_pads": mma_pads}),
+                **({} if mega_workspace is None else {"mega_workspace": mega_workspace}),
             )
         residual, = incoming
         rows = metadata.starts.numel()

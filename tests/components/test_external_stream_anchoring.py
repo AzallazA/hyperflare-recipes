@@ -1179,7 +1179,10 @@ def test_parallel_draft_actual_caller_anchors_dspark_context_before_target_run(m
     lowered_ops, names, adj = _trace_storage_dag(forward)
     assert "flare::snapshot" not in lowered_ops
     start_h = names.index(start_op)
-    target_h = names.index("flare::test_anchor_main_rw")
+    mains = _indices(names, "flare::test_anchor_main_rw")
+    # overlap_context launches before target.run (mains[0]); overlap_context_main
+    # defers past target.run+verify.run and overlaps commit/save_hidden (mains[-1]).
+    target_h = mains[0] if mode == "overlap_context" else mains[-1]
     join_h = names.index(join_op)
     assert _has_dep_path(adj, start_h, target_h)
     assert _has_dep_path(adj, target_h, join_h)
@@ -1422,7 +1425,6 @@ def test_deepseek41_split_mhc_preencoded_mxfp8_anchors_sinkhorn_without_normaliz
     # We test both the real SplitLaggedMHC.start_sinkhorn DAG AND verify PreparedLayer calls start_sinkhorn
     # with anchors=(prequant_v, prequant_s).
     captured_anchors = []
-    orig_start = hc.start_sinkhorn
 
     def _spy_start(res_arg, trig_arg, trig2_arg=None, *, anchors=()):
         captured_anchors.append(anchors)

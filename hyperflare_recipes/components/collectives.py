@@ -165,11 +165,15 @@ def create_all_reduce_runtime(
     algorithm_override=None,
     hierarchical_deferred_consumption=None,
     hierarchical_threads=None,
+    enable_bf16_twoshot: bool = True,
 ):
     """Allocate one b12x IPC channel for the largest hidden activation.
 
     Every rank supplies identical capacities before preparing graph variants.
     The bootstrap retains the runtime until every native rank worker drains.
+    When ``enable_bf16_twoshot=False`` on direct oneshot world sizes (``<= 8``),
+    constructs the underlying ``OneshotAllReducePool`` directly so the unused
+    ``PCIeTwoShotBF16`` peer slab (4 MiB on TP=3) is never allocated.
     """
     from b12x.comm.pcie import AllReduce
 
@@ -180,6 +184,154 @@ def create_all_reduce_runtime(
     nbytes = max_tokens * hidden_size * element_bytes
     if nbytes % 16:
         raise ValueError("all-reduce capacity must occupy complete 16-byte packs")
+    if not enable_bf16_twoshot:
+        import inspect
+        import sys
+        import warnings
+        import torch.distributed as dist
+
+        try:
+            factory_params = inspect.signature(AllReduce.from_exchange_group).parameters
+        except (TypeError, ValueError):
+            factory_params = {}
+        if "enable_bf16_twoshot" in factory_params:
+            return AllReduce.from_exchange_group(
+                exchange_group=group,
+                device=device,
+                single_channel=True,
+                max_size=nbytes,
+                eager_buffer_bytes=nbytes,
+                ipc=ipc,
+                algorithm_override=algorithm_override,
+                hierarchical_deferred_consumption=hierarchical_deferred_consumption,
+                hierarchical_threads=hierarchical_threads,
+                enable_bf16_twoshot=False,
+            )
+        resolved_override = algorithm_override
+        if resolved_override is None:
+            alg_fn = getattr(
+                sys.modules.get(getattr(AllReduce, "__module__", "")),
+                "_algorithm_override",
+                None,
+            )
+            resolved_override = alg_fn() if callable(alg_fn) else "auto"
+        override_norm = str(resolved_override).strip().lower()
+        world_size = dist.get_world_size(group)
+        if (
+            world_size <= 8
+            and override_norm == "auto"
+            and hierarchical_deferred_consumption is None
+            and hierarchical_threads is None
+        ):
+            oneshot_runtime = None
+            try:
+                from b12x.comm.pcie import OneshotAllReducePool
+
+                use_named_kwargs = False
+                try:
+                    init_sig = inspect.signature(AllReduce.__init__)
+                    init_params = list(init_sig.parameters.values())
+                    param_map = init_sig.parameters
+                    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in init_params)
+                    has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in init_params)
+                    pos_params = [
+                        p
+                        for p in init_params[1:]
+                        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                    ]
+                    expected_pos = ("runtime", "algorithm", "island_rs")
+                    matches_named_pos = (
+                        len(pos_params) >= 3
+                        and tuple(p.name for p in pos_params[:3]) == expected_pos
+                    )
+                    accepts_direct = (
+                        (matches_named_pos or has_var_pos)
+                        and ("algorithm_override" in param_map or has_var_kw)
+                        and ("bf16_twoshot" in param_map or has_var_kw)
+                    )
+                    if accepts_direct:
+                        use_named_kwargs = matches_named_pos and all(
+                            p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in pos_params[:3]
+                        )
+                        if use_named_kwargs:
+                            init_sig.bind(
+                                None,
+                                runtime=None,
+                                algorithm="oneshot",
+                                island_rs=None,
+                                algorithm_override=algorithm_override,
+                                bf16_twoshot=None,
+                            )
+                        else:
+                            init_sig.bind(
+                                None,
+                                None,
+                                "oneshot",
+                                None,
+                                algorithm_override=algorithm_override,
+                                bf16_twoshot=None,
+                            )
+                except (TypeError, ValueError):
+                    accepts_direct = False
+                    use_named_kwargs = False
+                if accepts_direct:
+                    oneshot_runtime = OneshotAllReducePool.from_exchange_group(
+                        exchange_group=group,
+                        device=device,
+                        single_channel=True,
+                        max_size=nbytes,
+                        eager_buffer_bytes=nbytes,
+                        ipc=ipc,
+                    )
+                    try:
+                        if use_named_kwargs:
+                            return AllReduce(
+                                runtime=oneshot_runtime,
+                                algorithm="oneshot",
+                                island_rs=None,
+                                algorithm_override=algorithm_override,
+                                bf16_twoshot=None,
+                            )
+                        return AllReduce(
+                            oneshot_runtime,
+                            "oneshot",
+                            None,
+                            algorithm_override=algorithm_override,
+                            bf16_twoshot=None,
+                        )
+                    except BaseException:
+                        close_fn = getattr(oneshot_runtime, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+                        oneshot_runtime = None
+                        raise
+                warnings.warn(
+                    "AllReduce.__init__ signature does not match direct oneshot fallback; "
+                    "falling back to AllReduce.from_exchange_group",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            except (ImportError, TypeError) as exc:
+                if oneshot_runtime is not None:
+                    close_fn = getattr(oneshot_runtime, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                warnings.warn(
+                    f"Direct AllReduce construction failed ({exc}); "
+                    "falling back to AllReduce.from_exchange_group",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        else:
+            warnings.warn(
+                "enable_bf16_twoshot=False cannot be honored by the direct oneshot fallback "
+                f"(world_size={world_size}, algorithm_override={override_norm!r}, "
+                f"hierarchical_deferred_consumption={hierarchical_deferred_consumption!r}, "
+                f"hierarchical_threads={hierarchical_threads!r}); "
+                "falling back to AllReduce.from_exchange_group",
+                RuntimeWarning,
+                stacklevel=2,
+            )
     return AllReduce.from_exchange_group(
         exchange_group=group,
         device=device,
@@ -249,20 +401,34 @@ def create_dma_all_reduce_runtime(
     hidden_size,
     ipc=None,
     element_bytes=2,
+    use_memop_sync: bool = False,
+    sym_ag_fast_mode: int | None = None,
 ):
     """Allocate a b12x copy-engine ring for prefill reductions in caller-owned shared storage."""
+    import inspect
     from b12x.comm.pcie import DmaAllReduce
 
     if any(type(value) is not int or value <= 0 for value in (max_tokens, hidden_size)):
         raise ValueError("all-reduce capacities must be positive integers")
     if element_bytes not in (2, 4):
         raise ValueError("all-reduce storage must use two- or four-byte elements")
-    return DmaAllReduce(
+    kwargs = dict(
         exchange_group=group,
         device=device,
         max_bytes=max_tokens * hidden_size * element_bytes,
         ipc=ipc,
     )
+    try:
+        params = inspect.signature(DmaAllReduce.__init__).parameters
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = False
+    if "use_memop_sync" in params or has_var_kw:
+        kwargs["use_memop_sync"] = bool(use_memop_sync)
+    if sym_ag_fast_mode is not None and ("sym_ag_fast_mode" in params or has_var_kw):
+        kwargs["sym_ag_fast_mode"] = int(sym_ag_fast_mode)
+    return DmaAllReduce(**kwargs)
 
 
 def create_prefill_dma_all_reduce_runtime(

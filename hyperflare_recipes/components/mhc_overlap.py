@@ -36,11 +36,7 @@ def _supports_readonly_fn_done_flag() -> bool:
 
 def _supports_readonly_fn_fused_m18() -> bool:
     """Return True when ``b12x`` supports single-launch ``ReadOnlyFnFusedM18`` via ``arrive_counter``."""
-    try:
-        from b12x.norm import mhc as _split_lagged
-    except ImportError:
-        return False
-    return bool(getattr(_split_lagged, "MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18", False))
+    return supports_readonly_fn_fused_m18()
 
 
 _FUSED_MHC_AR_OWNERS: weakref.WeakValueDictionary[int, "PreparedFusedMhcAllReducePostYNorm"] = (
@@ -923,6 +919,18 @@ def supports_fused_mhc_allreduce(
     return bool(supports_fn(target_device, tokens, hidden, norm_dtype, world_size))
 
 
+def supports_readonly_fn_fused_m18() -> bool:
+    """Return True when the active b12x build exposes single-kernel ``ReadOnlyFnFusedM18``."""
+    try:
+        from b12x.norm import mhc as _split_lagged
+    except ImportError:
+        return False
+    return bool(
+        getattr(_split_lagged, "MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18", False)
+        or callable(getattr(_split_lagged, "readonly_fn_fused_m18_grid_ctas", None))
+    )
+
+
 def pack_mxfp8_scale_mma(scale_rows: torch.Tensor, hidden: int) -> torch.Tensor:
     """Swizzle row-major ``[tokens, hidden // 32]`` UE8M0 scales into b12x MMA tile layout.
 
@@ -1227,7 +1235,14 @@ def _start_mhc_fn_sinkhorn(
     )
     run_kwargs: dict[str, object] = {"stream": auxiliary}
     if arrive_counter is not None:
-        run_kwargs["arrive_counter"] = arrive_counter
+        try:
+            params = inspect.signature(runner).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "arrive_counter" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            run_kwargs["arrive_counter"] = arrive_counter
     if done_flag is not None:
         run_kwargs["done_flag"] = done_flag
     with torch.cuda.stream(auxiliary):
@@ -1481,11 +1496,16 @@ class SplitLaggedMHC:
             raise ValueError(
                 "SplitLaggedMHC emit_done_flag=True requires b12x compile_readonly_fn_sinkhorn has_done_flag support"
             )
-        self.arrive_counter = (
-            persistent_zeros((1,), torch.int32, self.device)
-            if (self.emit_done_flag or _supports_readonly_fn_fused_m18())
-            else None
-        )
+        from b12x.norm import mhc as _split_lagged_mod
+
+        fused_m18_max = int(getattr(_split_lagged_mod, "SPLIT_LAGGED_FUSED_MAX_TOKENS", 8))
+        self._fused_m18_max_tokens = fused_m18_max
+        if self.emit_done_flag or (self.tokens <= fused_m18_max and supports_readonly_fn_fused_m18()):
+            counter = persistent_zeros((1,), torch.int32, self.device)
+            record_numeric_tensor(counter)
+            self.arrive_counter: torch.Tensor | None = counter
+        else:
+            self.arrive_counter = None
         self._finalized = False
         register_finalizer(session, self._finalize)
 
@@ -1536,6 +1556,7 @@ class SplitLaggedMHC:
         arrive_counter = getattr(self, "arrive_counter", None)
         if arrive_counter is None:
             arrive_counter = persistent_zeros((1,), torch.int32, self.device)
+            record_numeric_tensor(arrive_counter)
         self.arrive_counter = arrive_counter
         self.emit_done_flag = True
 
@@ -1693,6 +1714,12 @@ class SplitLaggedMHC:
         post_out = torch.empty((tokens, 4), dtype=torch.float32, device=device)
         comb_out = torch.empty((tokens, 4, 4), dtype=torch.float32, device=device)
         arrive_counter = getattr(self, "arrive_counter", None)
+        if (
+            arrive_counter is not None
+            and not emit_done
+            and tokens > getattr(self, "_fused_m18_max_tokens", 8)
+        ):
+            arrive_counter = None
         _start_mhc_fn_sinkhorn(
             residual_out,
             trigger,
@@ -1881,6 +1908,7 @@ class PreparedFusedMhcAllReducePostYNorm:
         self.has_addend = bool(has_addend)
         self.emit_mxfp8 = bool(emit_mxfp8)
         self.release_dependents = bool(release_dependents)
+        self.early_release_dependents = bool(early_release_dependents)
         self.experts = experts
         self.dense_projection = None
         self._is_roce = _is_roce_fused_mhc_runtime(runtime)
@@ -1972,6 +2000,8 @@ class PreparedFusedMhcAllReducePostYNorm:
             params = ()
         if "transport" in params:
             extra_kwargs["transport"] = self._transport()
+        if "early_release_dependents" in params:
+            extra_kwargs["early_release_dependents"] = self.early_release_dependents
         return compile_cluster_allreduce_post_y_norm(
             ordinal,
             self.hidden,
@@ -2035,6 +2065,7 @@ class PreparedFusedMhcAllReducePostYNorm:
                     dev_sel,
                     bias,
                     self.release_dependents,
+                    self.early_release_dependents,
                     transport,
                 )
             ] = runner

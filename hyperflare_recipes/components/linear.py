@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from functools import partial
+import weakref
 
 import torch
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
@@ -23,6 +24,38 @@ from ignition.preparation.scratch import ScratchArena, prime_owners, scratch_sto
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, prepare_triton
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
+
+
+_BF16_GEMV_FLAGS_SESSIONS: weakref.WeakKeyDictionary[object, tuple[dict, dict]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def set_share_bf16_gemv_flags_by_suffix(session: object, enabled: bool = True) -> None:
+    """Enable or disable cross-graph BF16 GEMV persistent-flag sharing for ``session``."""
+    if session is None:
+        return
+    try:
+        if enabled:
+            _BF16_GEMV_FLAGS_SESSIONS.setdefault(session, ({}, {}))
+        else:
+            _BF16_GEMV_FLAGS_SESSIONS.pop(session, None)
+    except TypeError:
+        return
+
+
+def clear_bf16_gemv_flags_session_state(session: object) -> None:
+    """Clear pooled BF16 GEMV persistent-flag state retained for ``session``."""
+    if session is None:
+        return
+    try:
+        state = _BF16_GEMV_FLAGS_SESSIONS.get(session)
+    except TypeError:
+        return
+    if state is not None:
+        flags_pool, graph_slots = state
+        flags_pool.clear()
+        graph_slots.clear()
 
 
 def mxfp8_scale_mma_storage(scale_mma: torch.Tensor) -> torch.Tensor:
@@ -227,6 +260,8 @@ class UnquantizedProjection:
                 record_numeric_tensor(tensor)
         self.alpha = float(alpha)
         self._device = source.device
+        self._name = str(name)
+        self._session = session
         self.persistent_flags: torch.Tensor | None = None
         # FlashInfer's GEMMs read and write contiguous rows; column slices of wider rows keep b12x's GEMV.
         rows = source.numel() // source.shape[-1]
@@ -294,7 +329,16 @@ class UnquantizedProjection:
         register_finalizer(session, self._finalize_persistent_flags)
 
     def _finalize_persistent_flags(self) -> None:
-        """Allocate a dedicated per-instance pre-zeroed persistent flags buffer for split-K TC-GEMV."""
+        """Allocate a pre-zeroed persistent flags buffer for split-K TC-GEMV.
+
+        When the owning ``PreparationSession`` opts into cross-graph suffix sharing via
+        ``set_share_bf16_gemv_flags_by_suffix(session, True)``, distinct CUDA graphs in the same
+        export (which never execute concurrently) reuse the same self-resetting flags
+        tensor for matching projection suffixes, while calls within the same graph
+        always receive distinct slots so concurrent streams inside a graph never alias.
+        """
+        session = getattr(self, "_session", None)
+        self._session = None
         if (
             self.dense
             or self.fused
@@ -311,6 +355,25 @@ class UnquantizedProjection:
             return
         if nbytes % 4 != 0:
             raise ValueError(f"persistent_flags_bytes must be a multiple of 4, got {nbytes}")
+        proj_name = getattr(self, "_name", "")
+        state_entry = None
+        if session is not None and "." in proj_name:
+            try:
+                state_entry = _BF16_GEMV_FLAGS_SESSIONS.get(session)
+            except TypeError:
+                state_entry = None
+        if state_entry is not None:
+            flags_pool, graph_slots = state_entry
+            graph_name, suffix = proj_name.split(".", 1)
+            slot = graph_slots.get((graph_name, suffix), 0)
+            graph_slots[(graph_name, suffix)] = slot + 1
+            key = (self._device, suffix, slot, nbytes)
+            buf = flags_pool.get(key)
+            if buf is None:
+                buf = persistent_zeros((nbytes // 4,), torch.uint32, self._device, alignment=128)
+                flags_pool[key] = buf
+            self.persistent_flags = buf
+            return
         self.persistent_flags = persistent_zeros((nbytes // 4,), torch.uint32, self._device)
 
     def functional(self, *, session, release_weight=False):
@@ -325,6 +388,7 @@ class UnquantizedProjection:
     def __getstate__(self):
         state = dict(self.__dict__)
         state.pop("_program", None)
+        state.pop("_session", None)
         return state
 
     def allocate(self, device):
