@@ -9,7 +9,10 @@ dispatch live inside ``b12x.attention.compressed_sparse_mla``; this module
 provides thin preparation and custom-op bindings without monkey-patching.
 """
 
+from contextlib import nullcontext
 import inspect
+import math
+import weakref
 from functools import partial
 
 import torch
@@ -20,8 +23,49 @@ from b12x.preparation.types import plan_from_handle, require_prepared
 
 from hyperflare_recipes.fixtures.compressed_mla import Inputs, benchmark_call
 from hyperflare_recipes.fixtures.resources import candidate_inputs
-from ignition.preparation.scratch import planned_scratch, prime_owners
+from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
+
+
+class _TensorShapeStride:
+    """Primitive shape/stride descriptor avoiding tensor retention in fallback metadata."""
+
+    __slots__ = ("shape", "_stride")
+
+    def __init__(self, shape: tuple[int, ...], stride: tuple[int, ...]):
+        self.shape = shape
+        self._stride = stride
+
+    def stride(self) -> tuple[int, ...]:
+        return self._stride
+
+
+def _weak_session_ref(session):
+    if session is None:
+        return lambda: None
+    try:
+        return weakref.ref(session)
+    except TypeError:
+        return lambda s=session: s
+
+
+def _specs_fit_frozen_arena(specs, workspace) -> bool:
+    if not isinstance(workspace, ScratchArena) or not workspace.frozen:
+        return True
+    needed = sum(
+        (math.prod(spec.shape) * spec.dtype.itemsize + 255) // 256 * 256
+        for spec in specs
+    )
+    return needed <= workspace.nbytes
+
+
+def _transient_storage_context():
+    try:
+        from ignition.preparation.persistent import active_core_storage
+    except ImportError:
+        return nullcontext()
+    storage = active_core_storage()
+    return nullcontext() if storage is None else storage.transient()
 
 
 def supports_prefill_mg_q_angles() -> bool:
@@ -73,6 +117,34 @@ def supports_split_swa_h24() -> bool:
 def state_uses_swa_history(state) -> bool:
     """Return True when a prepared native b12x compressed-MLA state gathers split SWA history."""
     return bool(getattr(state, "uses_swa_history", False))
+
+
+def supports_kv_ready_before_pdl() -> bool:
+    """Return True when native b12x compressed_sparse_mla exposes plan-time kv_ready_before_pdl."""
+    try:
+        return "kv_ready_before_pdl" in inspect.signature(mla.invocation_from_tensors).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _mla_forward_accepts_kv_ready_before_pdl() -> bool:
+    """Return True when native b12x compressed_sparse_mla accepts kv_ready_before_pdl at run time."""
+    try:
+        if "kv_ready_before_pdl" in inspect.signature(mla.run).parameters:
+            return True
+    except (TypeError, ValueError):
+        pass
+    try:
+        from b12x.attention._shared.mla.compressed_api import compressed_sparse_mla_decode_forward
+
+        return "kv_ready_before_pdl" in inspect.signature(compressed_sparse_mla_decode_forward).parameters
+    except (ImportError, TypeError, ValueError):
+        return False
+
+
+def state_uses_kv_ready_before_pdl(state) -> bool:
+    """Return True when a prepared native b12x compressed-MLA state enables early SWA KV prefetch."""
+    return bool(getattr(state, "uses_kv_ready_before_pdl", False))
 
 
 def _split_swa_run_kwargs(
@@ -186,7 +258,8 @@ def _attend(q: torch.Tensor, swa: torch.Tensor, indices: torch.Tensor, lengths: 
             swa_history: torch.Tensor | None = None,
             swa_history_rows: torch.Tensor | None = None,
             q_angles: torch.Tensor | None = None,
-            request_ids: torch.Tensor | None = None) -> None:
+            request_ids: torch.Tensor | None = None,
+            kv_ready_before_pdl: bool = False) -> None:
     plan = plan_from_handle(handle)
     state = require_prepared(plan, "attention.compressed_sparse_mla", q.device)
     run_kw = _split_swa_run_kwargs(
@@ -200,6 +273,8 @@ def _attend(q: torch.Tensor, swa: torch.Tensor, indices: torch.Tensor, lengths: 
         **bind_kw)
     if q_angles is not None and _mla_forward_accepts_q_angles():
         run_kw["q_angles"] = q_angles
+    if kv_ready_before_pdl and _mla_forward_accepts_kv_ready_before_pdl():
+        run_kw["kv_ready_before_pdl"] = True
     mla.run(binding=binding, swa_k_cache=swa, indexed_k_cache=indexed,
             attn_sink=sink, sm_scale=scale, out=out, **run_kw)
 
@@ -207,7 +282,8 @@ def _attend(q: torch.Tensor, swa: torch.Tensor, indices: torch.Tensor, lengths: 
 @_attend.register_fake
 def _attend_fake(q, swa, indices, lengths, indexed, indexed_indices, indexed_lengths,
                  page_table, sink, out, scratch, scale, handle,
-                 swa_history=None, swa_history_rows=None, q_angles=None, request_ids=None):
+                 swa_history=None, swa_history_rows=None, q_angles=None, request_ids=None,
+                 kv_ready_before_pdl=False):
     pass
 
 
@@ -288,6 +364,7 @@ def _attend_mxfp8_wo_fake(q, swa, indices, lengths, indexed, indexed_indices, in
 class PreparedCompressedMLA:
     fused_mxfp8_wo = False
     swa_history_present = False
+    kv_ready_before_pdl = False
 
     def __init__(self, query, window, indices, lengths, sink, output, *, indexed=None,
                  indexed_indices=None, indexed_lengths=None, page_table=None, request_ids=None,
@@ -295,11 +372,13 @@ class PreparedCompressedMLA:
                  cache_format="deepseek_v41", decode_row_capacity=None, compute_mode="auto",
                  mxfp8_wo_bases=None, positions=None, cos_sin_cache=None, mxfp8_heads_per_group=None,
                  swa_history_present: bool = False,
+                 kv_ready_before_pdl: bool = False,
                  q_angles_present=False, mxfp8_inv_rope_heads_per_group=0):
         validate_mla_compute_mode(compute_mode)
         self.device = query.device
         self.fused_mxfp8_wo = mxfp8_wo_bases is not None
         self.swa_history_present = bool(swa_history_present)
+        self.kv_ready_before_pdl = bool(kv_ready_before_pdl)
         self.mxfp8_inv_rope_heads_per_group = int(mxfp8_inv_rope_heads_per_group)
         if self.swa_history_present:
             # b12x H24 split-SWA uses Caps.swa_page_size as the physical staging row
@@ -415,6 +494,8 @@ class PreparedCompressedMLA:
                         "split-SWA H24 MLA requires b12x with invocation_from_tensors(swa_history_present)"
                     )
                 inv_kw["swa_history_present"] = True
+            if self.kv_ready_before_pdl and "kv_ready_before_pdl" in inv_params:
+                inv_kw["kv_ready_before_pdl"] = True
             if q_angles_present and "q_angles_present" in inv_params:
                 inv_kw["q_angles_present"] = True
             if self.mxfp8_inv_rope_heads_per_group > 0:
@@ -473,6 +554,8 @@ class PreparedCompressedMLA:
             )
             if uses_rope and _mla_forward_accepts_q_angles():
                 run_kw["q_angles"] = inputs.q_angles
+            if getattr(state, "uses_kv_ready_before_pdl", False):
+                run_kw["kv_ready_before_pdl"] = True
             if self.fused_mxfp8_wo:
                 return PreparedCall(
                     run=lambda: state.run(
@@ -504,10 +587,241 @@ class PreparedCompressedMLA:
         declare(session, (self.plan.request(name=name, prepare_call=prepare,
             benchmark_call=partial(benchmark_call, inputs=benchmark_inputs, workspace=workspace)),))
         register_finalizer(session, self.rebind, workspace=workspace)
+        self._is_functional = False
+        # Store only primitive descriptors + a weak session reference (zero tensors,
+        # workspace, or benchmark closures) so bound mode never leaks preparation objects.
+        self._kv_ready_fallback = (
+            (
+                caps,
+                invocation,
+                _weak_session_ref(session),
+                name,
+                cache_format,
+                window_page_size,
+                indexed_page_size,
+                fixture_kwargs,
+                tuple(int(d) for d in window.shape),
+                tuple(int(s) for s in window.stride()),
+                indexed is not None,
+            )
+            if self.kv_ready_before_pdl
+            else None
+        )
+
+    def release_kv_ready_fallback(self) -> None:
+        """Drop plan-revision metadata once kv_ready_before_pdl can no longer be revised."""
+        self._kv_ready_fallback = None
+
+    def disable_kv_ready_before_pdl(self) -> None:
+        """Re-plan with kv_ready_before_pdl=False when fused SWA write falls back at finalize time.
+
+        Fails closed without mutating ``self.kv_ready_before_pdl`` or ``self.plan`` if
+        preparation fallback metadata, declaration inputs, or an active preparation
+        session are unavailable, or if a bound frozen ``ScratchArena`` cannot fit the
+        revised plan's scratch requirements.
+        """
+        if not self.kv_ready_before_pdl:
+            return
+        fallback = getattr(self, "_kv_ready_fallback", None)
+        if fallback is None:
+            raise RuntimeError(
+                "cannot disable kv_ready_before_pdl after preparation fallback metadata was released"
+            )
+        (
+            caps,
+            invocation,
+            session_ref,
+            name,
+            cache_format,
+            window_page_size,
+            indexed_page_size,
+            fixture_kwargs,
+            window_shape,
+            window_stride,
+            has_indexed,
+        ) = fallback
+        if "kv_ready_before_pdl" not in invocation:
+            if getattr(self.plan, "prepared", None) is not None and self.uses_kv_ready_before_pdl():
+                raise RuntimeError(
+                    "cannot disable kv_ready_before_pdl: prepared plan still uses kv_ready_before_pdl"
+                )
+            self.kv_ready_before_pdl = False
+            self._kv_ready_fallback = None
+            return
+
+        session = session_ref()
+        if session is None or not hasattr(session, "prepare"):
+            raise RuntimeError(
+                "cannot disable kv_ready_before_pdl without an active preparation session"
+            )
+        if self.inputs is None or self.query is None:
+            raise RuntimeError(
+                "cannot disable kv_ready_before_pdl after functional finalization released declaration inputs"
+            )
+
+        old_plan = self.plan
+        selection = getattr(old_plan, "selection", None)
+        override = None if selection is None else getattr(selection, "config", None)
+        disabled_invocation = type(invocation)(
+            {k: v for k, v in invocation.items() if k != "kv_ready_before_pdl"}
+        )
+        new_plan = mla.plan(caps, invocation=disabled_invocation, override=override)
+
+        ws = self.workspace
+        is_functional = bool(getattr(self, "_is_functional", False))
+
+        def _prepare_fallback(state):
+            specs = tuple(state.scratch_specs())
+            fits_ws = _specs_fit_frozen_arena(specs, ws)
+            if not fits_ws and not is_functional:
+                raise RuntimeError(
+                    "frozen scratch arena cannot fit revised kv_ready_before_pdl=False plan in bound mode"
+                )
+            if fits_ws:
+                scratch = planned_scratch(specs, ws)
+                scratch_ws = ws
+            else:
+                with _transient_storage_context():
+                    views = tuple(
+                        torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+                        for spec in specs
+                    )
+                scratch = views[0] if len(views) == 1 else views
+                scratch_ws = None
+
+            if not getattr(session, "prime", True):
+                binding = state.bind_for_preparation(scratch=scratch, **self.inputs)
+
+                def _unprimed():
+                    raise RuntimeError(
+                        "PreparedCompressedMLA.prepare_call run() invoked when session.prime is False"
+                    )
+
+                owners = (
+                    prime_owners(scratch_ws, scratch, binding)
+                    if scratch_ws is not None
+                    else (scratch, binding)
+                )
+                return PreparedCall(run=_unprimed, owners=owners)
+
+            window_desc = (
+                self.window
+                if self.window is not None
+                else _TensorShapeStride(window_shape, window_stride)
+            )
+            indexed_desc = (
+                self.indexed
+                if self.indexed is not None
+                else (object() if has_indexed else None)
+            )
+            with _transient_storage_context():
+                inputs = Inputs(
+                    self.query,
+                    window_desc,
+                    indexed_desc,
+                    self.inputs,
+                    cache_format,
+                    window_page_size,
+                    indexed_page_size,
+                    **fixture_kwargs,
+                )
+            uses_swa_history = state_uses_swa_history(state)
+            if self.swa_history_present and not uses_swa_history:
+                raise RuntimeError(
+                    "split-SWA compressed MLA requires a prepared state with uses_swa_history=True"
+                )
+            uses_rope = state_uses_q_rope(state)
+            uses_mxfp8 = state_uses_mxfp8_inv_rope_out(state)
+            bind_args = dict(inputs.binding)
+            if uses_rope and _mla_bind_accepts_q_angles():
+                bind_args["q_angles"] = inputs.q_angles
+            binding = state.bind_for_preparation(scratch=scratch, **bind_args)
+            run_kw = _split_swa_run_kwargs(
+                getattr(inputs, "swa_history", None),
+                getattr(inputs, "swa_history_rows", None),
+                required=uses_swa_history,
+            )
+            if uses_rope and _mla_forward_accepts_q_angles():
+                run_kw["q_angles"] = inputs.q_angles
+            if getattr(state, "uses_kv_ready_before_pdl", False):
+                raise RuntimeError(
+                    "revised compressed MLA plan unexpectedly enabled kv_ready_before_pdl"
+                )
+            if uses_mxfp8:
+                run_kw["out_mxfp8_values"] = inputs.out_mxfp8_values
+                run_kw["out_mxfp8_scale_mma"] = inputs.out_mxfp8_scale_mma
+                run_kw["inv_rope_angles"] = inputs.q_angles
+            out_arg = None if uses_mxfp8 else inputs.out
+            owners = (
+                prime_owners(scratch_ws, inputs, scratch, binding)
+                if scratch_ws is not None
+                else (inputs, scratch, binding)
+            )
+            return PreparedCall(
+                run=lambda: state.run(
+                    binding,
+                    swa_k_cache=inputs.window,
+                    indexed_k_cache=inputs.indexed,
+                    attn_sink=inputs.sink,
+                    sm_scale=self.scale,
+                    out=out_arg,
+                    **run_kw,
+                ),
+                owners=owners,
+            )
+
+        result = session.prepare(
+            (new_plan.request(name=f"{name}.no_kv_ready_pdl", prepare_call=_prepare_fallback),),
+            autotune=False,
+        )
+        if result is not None and hasattr(result, "close"):
+            result.close()
+        if getattr(old_plan, "prepared", None) is not None and getattr(new_plan, "prepared", None) is None:
+            raise RuntimeError("revised compressed MLA plan was not prepared by session")
+        if getattr(new_plan, "prepared", None) is not None and state_uses_kv_ready_before_pdl(
+            getattr(new_plan.prepared, "state", None)
+        ):
+            if hasattr(session, "release"):
+                session.release(new_plan)
+            raise RuntimeError(
+                "revised compressed MLA plan unexpectedly enabled kv_ready_before_pdl"
+            )
+        new_specs = tuple(new_plan.scratch_specs())
+        if not is_functional and not _specs_fit_frozen_arena(new_specs, ws):
+            if hasattr(session, "release"):
+                session.release(new_plan)
+            raise RuntimeError(
+                "frozen scratch arena cannot fit revised kv_ready_before_pdl=False plan in bound mode"
+            )
+        new_scratch = None
+        if not is_functional and getattr(self, "scratch", None) is not None and self.workspace is not None:
+            try:
+                new_scratch = planned_scratch(new_specs, self.workspace)
+            except BaseException:
+                if hasattr(session, "release"):
+                    session.release(new_plan)
+                raise
+        self.plan = new_plan
+        self.kv_ready_before_pdl = False
+        self._kv_ready_fallback = None
+        if is_functional:
+            self.scratch = None
+            if getattr(self, "scratch_layout", None) is not None:
+                self.scratch_layout = tuple(
+                    (tuple(spec.shape), spec.dtype) for spec in new_specs
+                )
+        elif new_scratch is not None:
+            self.scratch = new_scratch
+        if old_plan is not None and hasattr(session, "release"):
+            session.release(old_plan)
 
     def uses_split_swa(self) -> bool:
         state = require_prepared(self.plan, "attention.compressed_sparse_mla", self.device)
         return state_uses_swa_history(state)
+
+    def uses_kv_ready_before_pdl(self) -> bool:
+        state = require_prepared(self.plan, "attention.compressed_sparse_mla", self.device)
+        return state_uses_kv_ready_before_pdl(state)
 
     def uses_q_rope(self) -> bool:
         state = require_prepared(self.plan, "attention.compressed_sparse_mla", self.device)
@@ -521,6 +835,7 @@ class PreparedCompressedMLA:
         self.scratch = planned_scratch(self.plan.scratch_specs(), self.workspace)
 
     def functional(self, *, session, window=..., indexed=...):
+        self._is_functional = True
         if window is not ...:
             self.window = window
         if indexed is not ...:
@@ -542,10 +857,11 @@ class PreparedCompressedMLA:
         self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
         self.query = self.output = self.inputs = self.workspace = self.scratch = None
         self.mxfp8_wo_bases = self.positions = self.cos_sin_cache = None
+        self._kv_ready_fallback = None
 
     def __call__(self, query=None, indices=None, lengths=None, *, indexed_indices=None,
                  indexed_lengths=None, page_table=None, request_ids=None, window=None, indexed=None, q_angles=None,
-                 swa_history=None, swa_history_rows=None,
+                 swa_history=None, swa_history_rows=None, kv_ready_before_pdl=False,
                  positions=None, cos_sin_cache=None,
                  wo_scratch=None, wo_handle=None, inv_rope_angles=None):
         if self.inputs is not None:
@@ -553,6 +869,7 @@ class PreparedCompressedMLA:
                 indexed=indexed,
                 swa_history=swa_history,
                 swa_history_rows=swa_history_rows,
+                kv_ready_before_pdl=kv_ready_before_pdl,
                 q_angles=q_angles,
                 wo_scratch=wo_scratch,
                 wo_handle=wo_handle,
@@ -587,17 +904,18 @@ class PreparedCompressedMLA:
             return wo_scratch
         shape, stride, dtype = self.output_layout
         output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
-        if q_angles is None and request_ids is None:
+        if q_angles is None and request_ids is None and not kv_ready_before_pdl:
             _attend(query, self.window if window is None else window, indices, lengths, active_indexed,
                     indexed_indices, indexed_lengths, page_table, self.sink, output, scratch, self.scale,
                     self.plan.handle, swa_history, swa_history_rows)
         else:
             _attend(query, self.window if window is None else window, indices, lengths, active_indexed,
                     indexed_indices, indexed_lengths, page_table, self.sink, output, scratch, self.scale,
-                    self.plan.handle, swa_history, swa_history_rows, q_angles, request_ids)
+                    self.plan.handle, swa_history, swa_history_rows, q_angles, request_ids,
+                    bool(kv_ready_before_pdl))
         return output
 
-    def _bound_call(self, *, indexed=None, swa_history=None, swa_history_rows=None,
+    def _bound_call(self, *, indexed=None, swa_history=None, swa_history_rows=None, kv_ready_before_pdl=False,
                     q_angles=None, wo_scratch=None, wo_handle=None, inv_rope_angles=None):
         _split_swa_run_kwargs(
             swa_history,
@@ -624,7 +942,7 @@ class PreparedCompressedMLA:
             )
             return wo_scratch
         request_ids = args.get("indexed_request_ids")
-        if q_angles is None and request_ids is None:
+        if q_angles is None and request_ids is None and not kv_ready_before_pdl:
             _attend(self.query, self.window, args["swa_indices"], args["swa_lengths"], active_indexed,
                     args["indexed_indices"], args["indexed_lengths"], args["indexed_page_table"],
                     self.sink, self.output, self.scratch, self.scale, self.plan.handle,
@@ -633,5 +951,5 @@ class PreparedCompressedMLA:
             _attend(self.query, self.window, args["swa_indices"], args["swa_lengths"], active_indexed,
                     args["indexed_indices"], args["indexed_lengths"], args["indexed_page_table"],
                     self.sink, self.output, self.scratch, self.scale, self.plan.handle,
-                    swa_history, swa_history_rows, q_angles, request_ids)
+                    swa_history, swa_history_rows, q_angles, request_ids, bool(kv_ready_before_pdl))
         return self.output

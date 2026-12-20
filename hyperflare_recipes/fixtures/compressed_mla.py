@@ -185,6 +185,8 @@ def benchmark_call(state, *, inputs, workspace):
         run_kw["out_mxfp8_values"] = inputs.out_mxfp8_values
         run_kw["out_mxfp8_scale_mma"] = inputs.out_mxfp8_scale_mma
         run_kw["inv_rope_angles"] = inputs.q_angles
+    if getattr(state, "uses_kv_ready_before_pdl", False):
+        run_kw["kv_ready_before_pdl"] = True
     out_arg = None if uses_mxfp8 else inputs.out
     return PreparedCall(
         run=lambda: state.run(

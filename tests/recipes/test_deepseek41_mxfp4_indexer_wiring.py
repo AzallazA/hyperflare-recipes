@@ -330,6 +330,7 @@ def test_layer_indexer_query_rows_dense_2048_hierarchical_512_and_attention_wiri
                 tuple(pages.shape),
                 None if c_in is None else tuple(c_in.shape),
                 None if c_out is None else tuple(c_out.shape),
+                kw.get("persistent_merge_state_max_rows"),
             ))
             self.uses_multiquery = False
 
@@ -402,6 +403,7 @@ def test_layer_indexer_query_rows_dense_2048_hierarchical_512_and_attention_wiri
     }
 
     monkeypatch.setattr(ds_attention, "supports_wide_mxfp4_indexer", lambda: True)
+    monkeypatch.setattr(ds_attention, "_dsa_supports_persistent_merge_state", lambda: True)
     for layer, expected_rows, has_cin, has_cout in (
         (2, [2048, 2048], False, False),
         (20, [512] * 8, False, True),
@@ -416,6 +418,15 @@ def test_layer_indexer_query_rows_dense_2048_hierarchical_512_and_attention_wiri
         assert [d[0] for d in selector_decls] == expected_rows
         assert all((d[2] is not None) == has_cin for d in selector_decls)
         assert all((d[3] is not None) == has_cout for d in selector_decls)
+        assert all(d[4] == 16 for d in selector_decls)
+
+    monkeypatch.setattr(ds_attention, "_dsa_supports_persistent_merge_state", lambda: False)
+    selector_decls.clear()
+    ds_attention.PreparedAttention(
+        2, weights, src, scr, meta, pool, rotary, mode="prefill", world=4,
+        session=None, name="l2_no_pms", workspace=None, window_metadata=wm, examples={},
+    )
+    assert all(d[4] == 0 for d in selector_decls)
 
     monkeypatch.setattr(ds_attention, "supports_wide_mxfp4_indexer", lambda: False)
     for layer in (2, 20, 26):
@@ -450,6 +461,9 @@ def test_attention_request_page_table_gating_and_sentinel_clamping(monkeypatch):
     assert ds_attention._should_use_request_page_table(**{**base, "mode": "draft", "layer": 20}) is True
     assert ds_attention._should_use_request_page_table(**{**base, "layer": 2, "idx_tokens": 2048}) is True
     assert ds_attention._should_use_request_page_table(**{**base, "layer": 20, "idx_tokens": 512}) is True
+    assert ds_attention._should_use_request_page_table(**{**base, "layer": 20, "idx_tokens": 5, "num_requests": 1}) is True
+    assert ds_attention._should_use_request_page_table(**{**base, "layer": 20, "idx_tokens": 2, "num_requests": 1}) is True
+    assert ds_attention._should_use_request_page_table(**{**base, "layer": 20, "idx_tokens": 1, "num_requests": 1}) is False
     assert ds_attention._should_use_request_page_table(**{**base, "layer": 20, "idx_tokens": 513}) is False
     assert ds_attention._should_use_request_page_table(**{**base, "layer": 20, "idx_tokens": 2048}) is False
     assert ds_attention._should_use_request_page_table(**{**base, "page_table_stride0": 0}) is False
@@ -461,7 +475,15 @@ def test_attention_request_page_table_gating_and_sentinel_clamping(monkeypatch):
     assert ds_attention._should_use_request_page_table(**{**base, "num_requests": 1}) is False
     assert ds_attention._should_use_request_page_table(**{**base, "num_requests": 16}) is False
     assert ds_attention._should_use_request_page_table(**{**base, "width_cap": 512}) is False
-    assert ds_attention._should_use_request_page_table(**{**base, "layer": 20, "width_cap": 32769 * 8}) is False
+    assert ds_attention._should_use_request_page_table(**{**base, "layer": 20, "width_cap": 32769 * 8}) is True
+    assert ds_attention._should_use_request_page_table(**{**base, "layer": 20, "width_cap": 131072 * 8}) is True
+    assert ds_attention._should_use_request_page_table(**{**base, "layer": 20, "width_cap": 131073 * 8}) is False
+    assert (
+        ds_attention._should_use_request_page_table(
+            **{**base, "layer": 20, "idx_tokens": 512, "width_cap": 131072 * 8}
+        )
+        is True
+    )
 
     monkeypatch.setattr(ds_attention, "supports_mxfp4_request_ids", lambda: False)
     assert ds_attention._should_use_request_page_table(**base) is False

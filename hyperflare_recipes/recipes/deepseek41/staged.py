@@ -818,6 +818,7 @@ def _mhc_sig(mhc) -> tuple:
             if (getattr(mhc, "emit_mxfp8_dense", False) or getattr(mhc, "emit_mxfp8", False))
             else 0.0
         ),
+        getattr(mhc, "arrive_counter", None) is not None,
     )
 
 
@@ -866,6 +867,12 @@ def _attention_sig(attn) -> tuple:
         bool(getattr(attn, "mla_fused_q_rope", False)),
         bool(getattr(attn, "external_tail", False)),
         bool(getattr(attn, "split_swa_h24", False)),
+        bool(getattr(getattr(attn, "attention", None), "kv_ready_before_pdl", False)),
+        bool(
+            getattr(attn, "fuse_window_writer", False)
+            and not getattr(attn, "ratio", 0)
+            and not getattr(attn, "dfly_indexed", False)
+        ),
         getattr(attn, "concurrent_query", None) is not None,
         bool(getattr(attn, "use_attn_micro_tiling", False)),
         supports_split_wo,
@@ -1030,6 +1037,7 @@ def _layer_structural_signature(
         getattr(layer, "incoming_post", None) is not None,
         bool(getattr(layer, "defer_post_a_to_engram", False)),
         bool(getattr(layer, "split_mhc", False)),
+        int(getattr(layer, "defer_mhc_join_max_m", 0)),
         getattr(layer, "attn_fused_mhc", None) is not None,
         bool(getattr(getattr(layer, "attn_fused_mhc", None), "wait_sinkhorn_flag", False)),
         len(getattr(getattr(layer, "attn_fused_mhc", None), "prefetch_tensors", ())),
@@ -3017,8 +3025,6 @@ class _VerifyTailStage:
         if early is None and t.context is not None:
             if getattr(t, "overlap_context", False):
                 pending_context = t.context.start_prepare(auxiliary, metadata)
-            elif getattr(t, "overlap_context_main", False):
-                pending_context_main = t.context.start_prepare_main(auxiliary)
         raw_lse = None
         use_compact = bool(getattr(t, "use_compact_target_logits", False))
         if t.vocabulary_parallel:
@@ -3121,42 +3127,58 @@ class _VerifyTailStage:
                 draft_valid=valid,
             )
 
+        context_main_joined = False
+        can_overlap_logprobs = False
         logprobs_obj = getattr(commit_op, "logprobs", None)
-        can_overlap_logprobs = bool(
-            logprobs_obj is not None
-            and hasattr(logprobs_obj, "can_overlap")
-            and logprobs_obj.can_overlap()
-            and self._logprob_runtime_disjoint
-            and logits.is_cuda
-            and 0 < b <= 64
-            and acceptance.valid.is_contiguous()
-            and (proposal_valid is None or proposal_valid.is_contiguous())
-            and row_slots.is_contiguous()
-            and o.inputs.live_rows.is_contiguous()
-            and o.completion is not None
-            and o.completion.requested is not None
-            and o.completion.requested.is_contiguous()
-        )
-        if can_overlap_logprobs:
-            precomputed_gate = torch.empty((1,), dtype=torch.int32, device=logits.device)
-            torch.library.wrap_triton(_verify_valid_and_logprobs_gate_kernel)[(1,)](
-                acceptance.valid,
-                acceptance.valid if proposal_valid is None else proposal_valid,
-                o.completion.requested,
-                row_slots,
-                o.inputs.live_rows,
-                precomputed_gate,
-                BATCH=b,
-                SLOTS=o.completion.records.shape[1],
-                PAD=max(16, triton.next_power_of_2(b)),
-                HAS_PROPOSAL_VALID=proposal_valid is not None,
-                num_warps=1,
-            )
-            logprobs_obj.arm_overlap(precomputed_gate)
-        elif proposal_valid is not None:
-            acceptance.valid.logical_and_(proposal_valid)
-        commit_kwargs = {"raw_lse": raw_lse} if raw_lse is not None else {}
         try:
+            if (
+                early is None
+                and t.context is not None
+                and not getattr(t, "overlap_context", False)
+                and getattr(t, "overlap_context_main", False)
+            ):
+                acc_anchor = getattr(acceptance, "valid", None)
+                if acc_anchor is None:
+                    acc_anchor = getattr(acceptance, "counts", None)
+                pending_context_main = t.context.start_prepare_main(
+                    auxiliary,
+                    anchors=(hidden,) if acc_anchor is None else (acc_anchor, hidden),
+                )
+
+            can_overlap_logprobs = bool(
+                logprobs_obj is not None
+                and hasattr(logprobs_obj, "can_overlap")
+                and logprobs_obj.can_overlap()
+                and self._logprob_runtime_disjoint
+                and logits.is_cuda
+                and 0 < b <= 64
+                and acceptance.valid.is_contiguous()
+                and (proposal_valid is None or proposal_valid.is_contiguous())
+                and row_slots.is_contiguous()
+                and o.inputs.live_rows.is_contiguous()
+                and o.completion is not None
+                and o.completion.requested is not None
+                and o.completion.requested.is_contiguous()
+            )
+            if can_overlap_logprobs:
+                precomputed_gate = torch.empty((1,), dtype=torch.int32, device=logits.device)
+                torch.library.wrap_triton(_verify_valid_and_logprobs_gate_kernel)[(1,)](
+                    acceptance.valid,
+                    acceptance.valid if proposal_valid is None else proposal_valid,
+                    o.completion.requested,
+                    row_slots,
+                    o.inputs.live_rows,
+                    precomputed_gate,
+                    BATCH=b,
+                    SLOTS=o.completion.records.shape[1],
+                    PAD=max(16, triton.next_power_of_2(b)),
+                    HAS_PROPOSAL_VALID=proposal_valid is not None,
+                    num_warps=1,
+                )
+                logprobs_obj.arm_overlap(precomputed_gate)
+            elif proposal_valid is not None:
+                acceptance.valid.logical_and_(proposal_valid)
+            commit_kwargs = {"raw_lse": raw_lse} if raw_lse is not None else {}
             if use_compact:
                 committed = commit_op(
                     logits,
@@ -3212,6 +3234,7 @@ class _VerifyTailStage:
                         dependencies=(o.pool.last_hidden,),
                         **({} if context_angles is None else {"angles": context_angles}),
                     )
+                    context_main_joined = True
                 elif pending_context_main is not None:
                     deps = (
                         (o.pool.last_hidden,)
@@ -3225,6 +3248,7 @@ class _VerifyTailStage:
                         dependencies=deps,
                         **({} if context_angles is None else {"angles": context_angles}),
                     )
+                    context_main_joined = True
                 elif pending_context is not None:
                     t.context.commit_prepared(pending_context, counts, metadata)
                 else:
@@ -3235,6 +3259,13 @@ class _VerifyTailStage:
                         extra["angles"] = context_angles
                     t.context(auxiliary, counts, metadata, **extra)
         finally:
+            if pending_context_main is not None and not context_main_joined:
+                stream_h = int(getattr(t.context, "stream_handle", 0) or 0)
+                aux_dev = auxiliary.device
+                if stream_h and aux_dev.type == "cuda":
+                    torch.cuda.current_stream(aux_dev).wait_stream(
+                        torch.cuda.ExternalStream(stream_h, device=aux_dev)
+                    )
             if can_overlap_logprobs:
                 logprobs_obj.join_overlap(o.pool.last_hidden)
 

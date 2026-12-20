@@ -14,7 +14,7 @@ from hyperflare_recipes.recipes.deepseek41 import bootstrap
 
 
 def test_dma_runtime_and_memop_sync_kwargs_gating() -> None:
-    """_dma_runtime_kwargs and _dma_memop_sync_kwargs gate cleanly on target signature."""
+    """_dma_runtime_kwargs gates use_memop_sync and sym_ag_fast_mode cleanly on target signature."""
 
     def _legacy_fn(group, device, *, max_tokens, hidden_size, ipc=None):
         pass
@@ -41,13 +41,13 @@ def test_dma_runtime_and_memop_sync_kwargs_gating() -> None:
 
     assert bootstrap._dma_runtime_kwargs(_legacy_fn, use_memop_sync=True, sym_ag_fast_mode=2) == {}
     assert bootstrap._dma_runtime_kwargs(_LegacyCls, use_memop_sync=True, sym_ag_fast_mode=2) == {}
-    assert bootstrap._dma_memop_sync_kwargs(_LegacyCls, True) == {}
+    assert bootstrap._dma_runtime_kwargs(_LegacyCls, use_memop_sync=True) == {}
 
     assert bootstrap._dma_runtime_kwargs(_ModernCls, use_memop_sync=True, sym_ag_fast_mode=2) == {
         "use_memop_sync": True,
         "sym_ag_fast_mode": 2,
     }
-    assert bootstrap._dma_memop_sync_kwargs(_ModernCls, False) == {"use_memop_sync": False}
+    assert bootstrap._dma_runtime_kwargs(_ModernCls, use_memop_sync=False) == {"use_memop_sync": False}
     assert bootstrap._dma_runtime_kwargs(_varkw_fn, use_memop_sync=False, sym_ag_fast_mode=1) == {
         "use_memop_sync": False,
         "sym_ag_fast_mode": 1,
