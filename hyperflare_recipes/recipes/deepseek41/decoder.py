@@ -99,6 +99,7 @@ from .attention import (
     _split_kv_pack_r2_views3,
     collapse_rmsnorm,
     commit_compressor_pending_3l,
+    layer_attention_heads,
     normalize,
     query_dep_tensor,
     resolve_split_swa_h24,
@@ -113,7 +114,7 @@ from .engram import (
     _engram_order_after,
 )
 from .steering import LayerSteering, steer_attention, steer_shared_expert
-from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits
+from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits, rotated_attention_rank_groups
 from .trellismx import has_trellismx_p8_attachment
 
 _mxfp8_scale_mma = pack_mxfp8_scale_mma
@@ -12382,8 +12383,29 @@ class PreparedDecoder:
         self._shard_host_rows_b_task = None
         self.embedding = None
         self.rotary = Rotary(weights.config, scratch.embedding.device)
+        _attn_scratch = getattr(scratch, "attention", None)
+        _q_buf = None if _attn_scratch is None else getattr(_attn_scratch, "query", None)
+        _default_q_heads = int(_q_buf.shape[1]) if _q_buf is not None else 0
+        _cfg_num_heads = int(weights.config.text.get("num_attention_heads", 64))
+        _cfg_head_dim = int(weights.config.text.get("head_dim", 512))
+        _cfg_o_groups = int(weights.config.text.get("o_groups", 8))
+        _layer_heads = tuple(
+            layer_attention_heads(
+                layer.attention,
+                default_heads=_default_q_heads,
+                head_dim=_cfg_head_dim,
+                heads_per_group=_cfg_num_heads // _cfg_o_groups,
+            )
+            for layer in weights.layers
+            if isinstance(getattr(layer, "attention", None), Mapping)
+        )
+        _uniform_q_heads = (
+            _layer_heads[0]
+            if (_layer_heads and len(set(_layer_heads)) == 1)
+            else (min(_layer_heads) if _layer_heads else _default_q_heads)
+        )
         self.split_swa_h24 = resolve_split_swa_h24(
-            scratch=scratch,
+            num_q_heads=_uniform_q_heads,
             tokens=metadata.positions.numel(),
             mode=mode,
             max_query_tokens=metadata.max_query_tokens,
@@ -13452,10 +13474,26 @@ class PreparedDecoder:
                 and isinstance(weights.replicated_attention.get(i), dict)
                 and weights.replicated_attention[i].get("wo_b_full") is not None
             }
+            _o_groups = int(weights.config.text["o_groups"])
+            _enc_groups = tuple(
+                int(getattr(layer.attention.get("output"), "groups", 0) or 0)
+                for layer in weights.layers[:decoder_start]
+            )
+            _use_rotated_wg = bool(
+                _o_groups % world != 0
+                and (mem_pol.rotate_attention_groups or len(set(_enc_groups)) > 1)
+            )
+            _rank_groups_per_layer = (
+                tuple(rotated_attention_rank_groups(_o_groups, world, i) for i in range(decoder_start))
+                if _use_rotated_wg
+                else None
+            )
             self.weight_gather = DS41AttentionWeightGatherer(
                 [layer.attention for layer in weights.layers[:decoder_start]],
                 weights.config.text,
                 world_size=world,
+                rank=getattr(weights.shard, "rank", None),
+                rank_groups_per_layer=_rank_groups_per_layer,
                 runtime=runtime,
                 coordinator=coordinator,
                 session=session,

@@ -156,6 +156,50 @@ _WEIGHT_OPS = weakref.WeakValueDictionary()
 _WEIGHT_OP_HANDLES = itertools.count()
 
 
+def _resolve_rank_groups(
+    world: int,
+    o_groups: int,
+    local_groups: int,
+    rank_groups: tuple[int, ...] | list[int] | None = None,
+) -> tuple[int, ...]:
+    """Return per-rank live attention group counts summing to ``o_groups``."""
+    if rank_groups is not None:
+        rg = tuple(int(v) for v in rank_groups)
+        if len(rg) != world or sum(rg) != o_groups or any(v < 0 for v in rg):
+            raise ValueError(f"invalid rank_groups={rg!r} for world={world}, o_groups={o_groups}")
+        return rg
+    last_groups = max(0, o_groups - (world - 1) * local_groups)
+    return (local_groups,) * (world - 1) + (last_groups,)
+
+
+def _rank_units_from_groups(
+    world: int,
+    full_units: int,
+    local_units: int,
+    rank_groups: tuple[int, ...] | list[int] | None,
+) -> tuple[int, ...]:
+    """Scale ``rank_groups`` into per-rank rows, columns, or tiles summing to ``full_units``."""
+    if rank_groups is not None:
+        rg = tuple(int(v) for v in rank_groups)
+        total_g = sum(rg)
+        if len(rg) != world or total_g <= 0 or full_units % total_g != 0:
+            raise ValueError(f"invalid rank_groups={rg!r} for world={world}, full_units={full_units}")
+        per_g = full_units // total_g
+        return tuple(g * per_g for g in rg)
+    last_units = max(0, full_units - (world - 1) * local_units)
+    return (local_units,) * (world - 1) + (last_units,)
+
+
+def _resolve_short_rank(counts: tuple[int, ...], local_val: int) -> tuple[int, int]:
+    """Return ``(short_rank, short_val)`` when at most one rank differs from ``local_val``."""
+    short = [(r, c) for r, c in enumerate(counts) if c != local_val]
+    if not short:
+        return len(counts) - 1, local_val
+    if len(short) == 1:
+        return short[0]
+    raise ValueError(f"expected at most one short rank relative to {local_val}, got {counts!r}")
+
+
 class _WeightGatherOp:
     """Registry wrapper around a PreparedGatherShards plan for AOT handle rebinding."""
 
@@ -174,6 +218,8 @@ class _WeightGatherOp:
         direct_dst_wg: bool = False,
         unpack_evict_first: bool = False,
         vec_unpack_views3: bool = True,
+        use_direct_segment: bool = False,
+        rank_groups: tuple[int, ...] | None = None,
     ):
         self.gather = gather
         self.src_shape = src_shape
@@ -189,6 +235,8 @@ class _WeightGatherOp:
         self.direct_dst_wg = bool(direct_dst_wg)
         self.unpack_evict_first = bool(unpack_evict_first)
         self.vec_unpack_views3 = bool(vec_unpack_views3)
+        self.use_direct_segment = bool(use_direct_segment)
+        self.rank_groups = None if rank_groups is None else tuple(int(v) for v in rank_groups)
         self._compact_in_ev: StreamEventSlot | None = StreamEventSlot() if self.hiprio_compact else None
         self._compact_done_ev: StreamEventSlot | None = StreamEventSlot() if self.hiprio_compact else None
         self._pending_dma_views = None
@@ -363,27 +411,107 @@ def _pair_prefix_segments(source: torch.Tensor, compact_spec: tuple) -> tuple[to
     return tuple(segs)
 
 
+def _prepare_src_bf16(
+    op: _WeightGatherOp,
+    source: torch.Tensor,
+    compact_buf: torch.Tensor | None,
+    *,
+    copy_source: bool,
+) -> torch.Tensor:
+    """Return a contiguous ``op.src_shape`` BF16 view without allocating inside captured ops."""
+    op_src_bytes = 2
+    for d in op.src_shape:
+        op_src_bytes *= d
+    src_bytes = source.numel() * source.element_size()
+    if src_bytes >= op_src_bytes:
+        return source.view(torch.bfloat16).reshape(op.src_shape)
+    got_bytes = 0 if compact_buf is None else compact_buf.numel() * compact_buf.element_size()
+    if compact_buf is None or got_bytes < op_src_bytes:
+        raise RuntimeError(
+            "short-rank rotated weight gather requires a pre-allocated compact_buf of at least "
+            f"{op_src_bytes} bytes (got {got_bytes})"
+        )
+    src_bf16 = compact_buf.view(torch.uint8).reshape(-1)[:op_src_bytes].view(torch.bfloat16).reshape(op.src_shape)
+    if copy_source:
+        buf_u8 = src_bf16.view(torch.uint8).reshape(-1)
+        buf_u8[:src_bytes].copy_(source.contiguous().view(torch.uint8).reshape(-1))
+        buf_u8[src_bytes:].zero_()
+    return src_bf16
+
+
 def _exec_gather(
     op: _WeightGatherOp,
     source: torch.Tensor,
     dst: torch.Tensor,
     compact_buf: torch.Tensor | None = None,
 ) -> None:
+    g = op.gather
+    use_dma_pcie = bool(getattr(g, "dma", False) or getattr(g, "pcie", False))
     segments = None
     if op.precompacted_src is not None:
-        segments = (op.precompacted_src,)
-    elif op.use_segmented_dma and op.compact_spec is not None:
+        if g.single or use_dma_pcie:
+            segments = (op.precompacted_src,)
+        else:
+            source = op.precompacted_src
+    elif op.use_direct_segment and (g.single or use_dma_pcie):
+        segments = (source.contiguous().view(torch.uint8).reshape(-1),)
+    elif op.use_segmented_dma and op.compact_spec is not None and (g.single or use_dma_pcie):
         segments = _pair_prefix_segments(source, op.compact_spec)
     elif op.compact_spec is not None:
         if compact_buf is None:
             raise RuntimeError("asymmetric weight gather requires compact_buf on last rank")
         source = _compact_last_rank_source_for_op(op, source, compact_buf, op.compact_spec)
-    src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
     dst_bf16 = _slice_dst_for_op(op, dst)
-    g = op.gather
     if g.single:
-        dst_bf16.copy_(src_bf16)
-    elif getattr(g, "dma", False) or getattr(g, "pcie", False):
+        dst_u8 = dst_bf16.view(torch.uint8).reshape(-1)
+        if segments is not None:
+            off = 0
+            for seg in segments:
+                seg_u8 = seg.contiguous().view(torch.uint8).reshape(-1)
+                n = seg_u8.numel()
+                if n > 0:
+                    dst_u8[off : off + n].copy_(seg_u8)
+                    off += n
+            if off < dst_u8.numel():
+                dst_u8[off:].zero_()
+        else:
+            src_u8 = source.contiguous().view(torch.uint8).reshape(-1)
+            dst_u8[:src_u8.numel()].copy_(src_u8)
+            if src_u8.numel() < dst_u8.numel():
+                dst_u8[src_u8.numel():].zero_()
+        return
+    if use_dma_pcie:
+        if segments is not None:
+            ag_to_dst_targets = getattr(g.runtime, "all_gather_to_dst_targets", None)
+            if callable(ag_to_dst_targets) and g.runtime.world_size != 16:
+                world = g.runtime.world_size
+                shard_bytes = op.src_shape[0] * op.src_shape[1] * 2
+                active = (
+                    tuple(int(b) for b in op.shard_bytes_per_rank)
+                    if op.shard_bytes_per_rank is not None
+                    else (shard_bytes,) * world
+                )
+                dst_targets = (
+                    (
+                        dst_bf16,
+                        (0,) * world,
+                        tuple(r * shard_bytes for r in range(world)),
+                        active,
+                    ),
+                )
+                ag_to_dst_targets(
+                    None,
+                    dst_targets,
+                    plan=g.plan,
+                    shard_bytes_per_rank=op.shard_bytes_per_rank,
+                    segments=segments,
+                    shard_shape=op.src_shape,
+                    dtype=torch.bfloat16,
+                )
+                return
+        # When falling back to positional all_gather / all_gather_to_dst, always copy &
+        # zero-pad short-rank sources so src_bf16 never points to uninitialized compact_buf.
+        src_bf16 = _prepare_src_bf16(op, source, compact_buf, copy_source=True)
         ag_kw = {} if op.shard_bytes_per_rank is None else {"shard_bytes_per_rank": op.shard_bytes_per_rank}
         if segments is not None:
             ag_kw["segments"] = segments
@@ -394,6 +522,7 @@ def _exec_gather(
         else:
             g.runtime.all_gather(src_bf16, out=dst_out, plan=g.plan, **ag_kw)
     else:
+        src_bf16 = _prepare_src_bf16(op, source, compact_buf, copy_source=True)
         g.runtime.gather_shards(src_bf16, out=dst_bf16, plan=g.plan)
 
 
@@ -410,6 +539,16 @@ def _exec_gather_to_scratch(
             shard_bytes_per_rank=op.shard_bytes_per_rank,
             local_view=op.precompacted_src,
         )
+    if op.use_direct_segment:
+        src_u8 = source.contiguous().view(torch.uint8).reshape(-1)
+        return g.runtime.all_gather_segments_to_scratch(
+            (src_u8,),
+            shard_shape=op.src_shape,
+            dtype=torch.bfloat16,
+            plan=g.plan,
+            shard_bytes_per_rank=op.shard_bytes_per_rank,
+            local_view=src_u8,
+        )
     if op.use_segmented_dma and op.compact_spec is not None:
         segs = _pair_prefix_segments(source, op.compact_spec)
         src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
@@ -425,7 +564,7 @@ def _exec_gather_to_scratch(
         if compact_buf is None:
             raise RuntimeError("asymmetric scratch-views weight gather requires compact_buf on last rank")
         source = _compact_last_rank_source_for_op(op, source, compact_buf, op.compact_spec)
-    src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
+    src_bf16 = _prepare_src_bf16(op, source, compact_buf, copy_source=True)
     ag_kw = {} if op.shard_bytes_per_rank is None else {"shard_bytes_per_rank": op.shard_bytes_per_rank}
     return g.runtime.all_gather_to_scratch(src_bf16, plan=g.plan, **ag_kw)
 
@@ -446,21 +585,44 @@ def _qb_direct_dst_targets(
     local_q_m_tiles: int,
     q_k_tiles: int,
     asym_last_rank: bool = False,
+    rank_groups: tuple[int, ...] | list[int] | None = None,
 ) -> tuple[
     tuple[torch.Tensor, tuple[int, ...], tuple[int, ...], tuple[int, ...]],
     tuple[torch.Tensor, tuple[int, ...], tuple[int, ...], tuple[int, ...]],
 ]:
     """Compute 2-target ``(vals, scales)`` direct-dst specs for ``qb`` (zero transpose)."""
-    v_bytes = local_q_rows * q_lora_rank
-    last_q_rows = max(0, full_q_rows - (world - 1) * local_q_rows)
-    last_q_m_tiles = max(0, full_q_m_tiles - (world - 1) * local_q_m_tiles)
-    last_v_bytes = (last_q_rows * q_lora_rank) if asym_last_rank else v_bytes
     v_src_offs: list[int] = []
     v_dst_offs: list[int] = []
     v_nbytes: list[int] = []
     s_src_offs: list[int] = []
     s_dst_offs: list[int] = []
     s_nbytes: list[int] = []
+    if rank_groups is not None:
+        rank_rows = _rank_units_from_groups(world, full_q_rows, local_q_rows, rank_groups)
+        rank_mt = _rank_units_from_groups(world, full_q_m_tiles, local_q_m_tiles, rank_groups)
+        r0 = 0
+        t0 = 0
+        for r in range(world):
+            rv_rows = rank_rows[r]
+            rt_tiles = rank_mt[r]
+            rv_bytes = rv_rows * q_lora_rank
+            rs_bytes = rt_tiles * q_k_tiles * 512
+            v_src_offs.append(0)
+            v_dst_offs.append(r0 * q_lora_rank)
+            v_nbytes.append(rv_bytes)
+            s_src_offs.append(rv_bytes)
+            s_dst_offs.append(t0 * q_k_tiles * 512)
+            s_nbytes.append(rs_bytes)
+            r0 += rv_rows
+            t0 += rt_tiles
+        return (
+            (qb_vals_out, tuple(v_src_offs), tuple(v_dst_offs), tuple(v_nbytes)),
+            (qb_sc_out, tuple(s_src_offs), tuple(s_dst_offs), tuple(s_nbytes)),
+        )
+    v_bytes = local_q_rows * q_lora_rank
+    last_q_rows = max(0, full_q_rows - (world - 1) * local_q_rows)
+    last_q_m_tiles = max(0, full_q_m_tiles - (world - 1) * local_q_m_tiles)
+    last_v_bytes = (last_q_rows * q_lora_rank) if asym_last_rank else v_bytes
     for r in range(world):
         is_last = asym_last_rank and (r == world - 1)
         rv_rows = last_q_rows if is_last else local_q_rows
@@ -493,6 +655,7 @@ def _woa_direct_dst_targets(
     wo_a_m_tiles: int,
     wo_a_k_tiles: int,
     asym_last_rank: bool = False,
+    rank_groups: tuple[int, ...] | list[int] | None = None,
 ) -> tuple[
     tuple[torch.Tensor, tuple[int, ...], tuple[int, ...], tuple[int, ...]],
     tuple[torch.Tensor, tuple[int, ...], tuple[int, ...], tuple[int, ...]],
@@ -500,15 +663,31 @@ def _woa_direct_dst_targets(
     """Compute 2-target ``(vals, scales)`` direct-dst specs for ``woa`` (zero transpose)."""
     g_v_bytes = o_lora_rank * group_width
     g_s_bytes = wo_a_m_tiles * wo_a_k_tiles * 512
-    v_bytes = local_groups * g_v_bytes
-    last_groups = max(0, o_groups - (world - 1) * local_groups)
-    last_v_bytes = (last_groups * g_v_bytes) if asym_last_rank else v_bytes
     v_src_offs: list[int] = []
     v_dst_offs: list[int] = []
     v_nbytes: list[int] = []
     s_src_offs: list[int] = []
     s_dst_offs: list[int] = []
     s_nbytes: list[int] = []
+    if rank_groups is not None:
+        rg_tuple = _resolve_rank_groups(world, o_groups, local_groups, rank_groups)
+        g0 = 0
+        for r in range(world):
+            rg = rg_tuple[r]
+            v_src_offs.append(0)
+            v_dst_offs.append(g0 * g_v_bytes)
+            v_nbytes.append(rg * g_v_bytes)
+            s_src_offs.append(rg * g_v_bytes)
+            s_dst_offs.append(g0 * g_s_bytes)
+            s_nbytes.append(rg * g_s_bytes)
+            g0 += rg
+        return (
+            (woa_vals_out, tuple(v_src_offs), tuple(v_dst_offs), tuple(v_nbytes)),
+            (woa_sc_out, tuple(s_src_offs), tuple(s_dst_offs), tuple(s_nbytes)),
+        )
+    v_bytes = local_groups * g_v_bytes
+    last_groups = max(0, o_groups - (world - 1) * local_groups)
+    last_v_bytes = (last_groups * g_v_bytes) if asym_last_rank else v_bytes
     for r in range(world):
         is_last = asym_last_rank and (r == world - 1)
         r_groups = last_groups if is_last else local_groups
@@ -534,6 +713,18 @@ def _exec_gather_direct_dst_targets(
     dst_targets,
 ) -> None:
     g = op.gather
+    if op.use_direct_segment:
+        src_u8 = source.contiguous().view(torch.uint8).reshape(-1)
+        g.runtime.all_gather_to_dst_targets(
+            None,
+            dst_targets,
+            plan=g.plan,
+            shard_bytes_per_rank=op.shard_bytes_per_rank,
+            segments=(src_u8,),
+            shard_shape=op.src_shape,
+            dtype=torch.bfloat16,
+        )
+        return
     if op.use_segmented_dma and op.compact_spec is not None:
         segs = _pair_prefix_segments(source, op.compact_spec)
         g.runtime.all_gather_to_dst_targets(
@@ -550,7 +741,7 @@ def _exec_gather_direct_dst_targets(
         if compact_buf is None:
             raise RuntimeError("asymmetric direct-dst weight gather requires compact_buf on last rank")
         source = _compact_last_rank_source_for_op(op, source, compact_buf, op.compact_spec)
-    src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
+    src_bf16 = _prepare_src_bf16(op, source, compact_buf, copy_source=True)
     g.runtime.all_gather_to_dst_targets(
         src_bf16,
         dst_targets,
@@ -750,15 +941,17 @@ def _fused_unpack_wob_kernel(
     RANK_SC_STRIDE_I32: tl.constexpr,
     SC_LAST_DELTA_I32: tl.constexpr,
     BLOCK_I32: tl.constexpr,
+    SHORT_RANK: tl.constexpr = -1,
 ):
     """Single-kernel transpose-unpack of ``wo_b`` values and F8_128x4 scales across ``WORLD`` ranks."""
+    S: tl.constexpr = (WORLD - 1) if SHORT_RANK < 0 else SHORT_RANK
     pid = tl.program_id(0).to(tl.int64)
     if pid < HIDDEN:
         row = pid
         for r in tl.static_range(WORLD):
-            c0 = r * LOCAL_COLS_I32
+            c0 = r * LOCAL_COLS_I32 if r <= S else (r - 1) * LOCAL_COLS_I32 + LAST_COLS_I32
             dst_base = row * FULL_COLS_I32 + c0
-            if r == WORLD - 1:
+            if r == S:
                 src_base = r * RANK_VALS_STRIDE_I32 + row * LAST_COLS_I32
                 for off in tl.static_range(0, LAST_COLS_I32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
@@ -779,9 +972,9 @@ def _fused_unpack_wob_kernel(
             last_sc_i32: tl.constexpr = LAST_KTILES * 128
             full_sc_i32: tl.constexpr = FULL_KTILES * 128
             for r in tl.static_range(WORLD):
-                k0_i32 = r * local_sc_i32
+                k0_i32 = r * local_sc_i32 if r <= S else (r - 1) * local_sc_i32 + last_sc_i32
                 dst_base = tile * full_sc_i32 + k0_i32
-                if r == WORLD - 1:
+                if r == S:
                     src_base = r * RANK_SC_STRIDE_I32 + SC_LAST_DELTA_I32 + tile * last_sc_i32
                     for off in tl.static_range(0, last_sc_i32, BLOCK_I32):
                         idx = off + tl.arange(0, BLOCK_I32)
@@ -821,8 +1014,14 @@ def _fused_unpack_woa_kernel(
     W2_SC_LAST_DELTA_I32: tl.constexpr,
     ROWS_PER_CTA: tl.constexpr,
     BLOCK_I32: tl.constexpr,
+    SHORT_RANK: tl.constexpr = -1,
+    SHORT_GROUPS: tl.constexpr = -1,
 ):
     """Single-kernel unpack of Window-1 + Window-2 ``wo_a`` values and F8_128x4 scales on ``aux``."""
+    S: tl.constexpr = (WORLD - 1) if SHORT_RANK < 0 else SHORT_RANK
+    S_GROUPS: tl.constexpr = (O_GROUPS - (WORLD - 1) * LOCAL_GROUPS) if SHORT_GROUPS < 0 else SHORT_GROUPS
+    S_START: tl.constexpr = S * LOCAL_GROUPS
+    S_END: tl.constexpr = S_START + S_GROUPS
     pid = tl.program_id(0).to(tl.int64)
     vals_ctas_per_group: tl.constexpr = O_RANK // ROWS_PER_CTA
     vals_ctas: tl.constexpr = O_GROUPS * vals_ctas_per_group
@@ -832,8 +1031,16 @@ def _fused_unpack_woa_kernel(
         g = pid // vals_ctas_per_group
         r_blk = pid - g * vals_ctas_per_group
         row0 = r_blk * ROWS_PER_CTA
-        rank = g // LOCAL_GROUPS
-        lg = g - rank * LOCAL_GROUPS
+        if g < S_START:
+            rank = g // LOCAL_GROUPS
+            lg = g - rank * LOCAL_GROUPS
+        elif g < S_END:
+            rank = tl.full([], S, tl.int64)
+            lg = g - S_START
+        else:
+            rem_g = g - S_END
+            rank = S + 1 + rem_g // LOCAL_GROUPS
+            lg = rem_g - (rank - S - 1) * LOCAL_GROUPS
         dst_base = g * group_vals_i32 + row0 * GROUP_WIDTH_I32
         total_i32: tl.constexpr = ROWS_PER_CTA * GROUP_WIDTH_I32
         if lg < W1_GROUPS:
@@ -856,13 +1063,21 @@ def _fused_unpack_woa_kernel(
         g = sc_idx // M_TILES
         mt = sc_idx - g * M_TILES
         if g < O_GROUPS:
-            rank = g // LOCAL_GROUPS
-            lg = g - rank * LOCAL_GROUPS
+            if g < S_START:
+                rank = g // LOCAL_GROUPS
+                lg = g - rank * LOCAL_GROUPS
+            elif g < S_END:
+                rank = tl.full([], S, tl.int64)
+                lg = g - S_START
+            else:
+                rem_g = g - S_END
+                rank = S + 1 + rem_g // LOCAL_GROUPS
+                lg = rem_g - (rank - S - 1) * LOCAL_GROUPS
             tile_i32: tl.constexpr = K_TILES * 128
             dst_base = g * group_sc_i32 + mt * tile_i32
-            is_last = rank == (WORLD - 1)
+            is_short = rank == S
             if lg < W1_GROUPS:
-                delta = tl.where(is_last, W1_SC_LAST_DELTA_I32, 0)
+                delta = tl.where(is_short, W1_SC_LAST_DELTA_I32, 0)
                 src_base = rank * W1_SC_STRIDE_I32 + delta + lg * group_sc_i32 + mt * tile_i32
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
@@ -871,7 +1086,7 @@ def _fused_unpack_woa_kernel(
                     tl.store(DST_SC + dst_base + idx, v, mask=mask)
             else:
                 lg2 = lg - W1_GROUPS
-                delta = tl.where(is_last, W2_SC_LAST_DELTA_I32, 0)
+                delta = tl.where(is_short, W2_SC_LAST_DELTA_I32, 0)
                 src_base = rank * W2_SC_STRIDE_I32 + delta + lg2 * group_sc_i32 + mt * tile_i32
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
@@ -897,16 +1112,34 @@ def _fused_unpack_qb_kernel(
     RANK_STRIDE_I32: tl.constexpr,
     ROWS_PER_CTA: tl.constexpr,
     BLOCK_I32: tl.constexpr,
+    SHORT_RANK: tl.constexpr = -1,
+    SHORT_Q_ROWS: tl.constexpr = -1,
+    SHORT_Q_MTILES: tl.constexpr = -1,
 ):
     """Single-kernel unpack of coalesced ``wq_b`` values+scales buffer on ``aux``."""
+    S: tl.constexpr = (WORLD - 1) if SHORT_RANK < 0 else SHORT_RANK
+    S_ROWS: tl.constexpr = (FULL_Q_ROWS - (WORLD - 1) * LOCAL_Q_ROWS) if SHORT_Q_ROWS < 0 else SHORT_Q_ROWS
+    S_MTILES: tl.constexpr = (FULL_Q_MTILES - (WORLD - 1) * LOCAL_Q_MTILES) if SHORT_Q_MTILES < 0 else SHORT_Q_MTILES
+    R_START: tl.constexpr = S * LOCAL_Q_ROWS
+    R_END: tl.constexpr = R_START + S_ROWS
+    M_START: tl.constexpr = S * LOCAL_Q_MTILES
+    M_END: tl.constexpr = M_START + S_MTILES
     pid = tl.program_id(0).to(tl.int64)
     vals_ctas: tl.constexpr = FULL_Q_ROWS // ROWS_PER_CTA
     if pid < vals_ctas:
         row0 = pid * ROWS_PER_CTA
         for dr in tl.static_range(ROWS_PER_CTA):
             row = row0 + dr
-            rank = row // LOCAL_Q_ROWS
-            lrow = row - rank * LOCAL_Q_ROWS
+            if row < R_START:
+                rank = row // LOCAL_Q_ROWS
+                lrow = row - rank * LOCAL_Q_ROWS
+            elif row < R_END:
+                rank = tl.full([], S, tl.int64)
+                lrow = row - R_START
+            else:
+                rem_r = row - R_END
+                rank = S + 1 + rem_r // LOCAL_Q_ROWS
+                lrow = rem_r - (rank - S - 1) * LOCAL_Q_ROWS
             src_base = rank * RANK_STRIDE_I32 + lrow * Q_K_I32
             dst_base = row * Q_K_I32
             for off in tl.static_range(0, Q_K_I32, BLOCK_I32):
@@ -917,10 +1150,18 @@ def _fused_unpack_qb_kernel(
     else:
         mt = pid - vals_ctas
         if mt < FULL_Q_MTILES:
-            rank = mt // LOCAL_Q_MTILES
-            lmt = mt - rank * LOCAL_Q_MTILES
+            if mt < M_START:
+                rank = mt // LOCAL_Q_MTILES
+                lmt = mt - rank * LOCAL_Q_MTILES
+            elif mt < M_END:
+                rank = tl.full([], S, tl.int64)
+                lmt = mt - M_START
+            else:
+                rem_m = mt - M_END
+                rank = S + 1 + rem_m // LOCAL_Q_MTILES
+                lmt = rem_m - (rank - S - 1) * LOCAL_Q_MTILES
             tile_i32: tl.constexpr = Q_KTILES * 128
-            vals_off = tl.where(rank == (WORLD - 1), LAST_VALS_I32, VALS_I32_PER_RANK)
+            vals_off = tl.where(rank == S, LAST_VALS_I32, VALS_I32_PER_RANK)
             src_base = rank * RANK_STRIDE_I32 + vals_off + lmt * tile_i32
             dst_base = mt * tile_i32
             for off in tl.static_range(0, tile_i32, BLOCK_I32):
@@ -938,32 +1179,35 @@ def _fused_unpack_qb_views3_kernel(
     DST_VALS,
     DST_SC,
     FULL_Q_ROWS: tl.constexpr,
-    LOCAL_Q_ROWS: tl.constexpr,
+    R0_ROWS: tl.constexpr,
+    R1_ROWS: tl.constexpr,
     Q_K_I32: tl.constexpr,
     FULL_Q_MTILES: tl.constexpr,
-    LOCAL_Q_MTILES: tl.constexpr,
+    R0_MTILES: tl.constexpr,
+    R1_MTILES: tl.constexpr,
     Q_KTILES: tl.constexpr,
-    VALS_I32_PER_RANK: tl.constexpr,
-    LAST_VALS_I32: tl.constexpr,
+    R0_VALS_I32: tl.constexpr,
+    R1_VALS_I32: tl.constexpr,
+    R2_VALS_I32: tl.constexpr,
     ROWS_PER_CTA: tl.constexpr,
     BLOCK_I32: tl.constexpr,
     EVICT_FIRST: tl.constexpr = False,
 ):
-    """Unpack ``wq_b`` directly from 3 non-adjacent DMA scratch views."""
+    """Unpack ``wq_b`` directly from 3 non-adjacent DMA scratch views (arbitrary per-rank row splits)."""
     EVICT: tl.constexpr = "evict_first" if EVICT_FIRST else ""
+    R01_ROWS: tl.constexpr = R0_ROWS + R1_ROWS
+    R01_MTILES: tl.constexpr = R0_MTILES + R1_MTILES
     pid = tl.program_id(0).to(tl.int64)
     vals_ctas: tl.constexpr = FULL_Q_ROWS // ROWS_PER_CTA
     if pid < vals_ctas:
         row0 = pid * ROWS_PER_CTA
-        if LOCAL_Q_ROWS % ROWS_PER_CTA == 0:
+        if (R0_ROWS % ROWS_PER_CTA == 0) and (R1_ROWS % ROWS_PER_CTA == 0):
             # All ROWS_PER_CTA rows belong to a single rank and form one contiguous slab;
             # hoist rank selection outside the inner loop for clean 128-bit v4.b32 vectorization.
-            rank = row0 // LOCAL_Q_ROWS
-            lrow0 = row0 - rank * LOCAL_Q_ROWS
-            src_base = lrow0 * Q_K_I32
             dst_base = row0 * Q_K_I32
             total_i32: tl.constexpr = ROWS_PER_CTA * Q_K_I32
-            if rank == 0:
+            if row0 < R0_ROWS:
+                src_base = row0 * Q_K_I32
                 for off in tl.static_range(0, total_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     if total_i32 % BLOCK_I32 == 0:
@@ -973,7 +1217,8 @@ def _fused_unpack_qb_views3_kernel(
                         mask = idx < total_i32
                         v = tl.load(V0 + src_base + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_VALS + dst_base + idx, v, mask=mask)
-            elif rank == 1:
+            elif row0 < R01_ROWS:
+                src_base = (row0 - R0_ROWS) * Q_K_I32
                 for off in tl.static_range(0, total_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     if total_i32 % BLOCK_I32 == 0:
@@ -984,6 +1229,7 @@ def _fused_unpack_qb_views3_kernel(
                         v = tl.load(V1 + src_base + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_VALS + dst_base + idx, v, mask=mask)
             else:
+                src_base = (row0 - R01_ROWS) * Q_K_I32
                 for off in tl.static_range(0, total_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     if total_i32 % BLOCK_I32 == 0:
@@ -996,23 +1242,23 @@ def _fused_unpack_qb_views3_kernel(
         else:
             for dr in tl.static_range(ROWS_PER_CTA):
                 row = row0 + dr
-                rank = row // LOCAL_Q_ROWS
-                lrow = row - rank * LOCAL_Q_ROWS
-                src_off = lrow * Q_K_I32
                 dst_base = row * Q_K_I32
-                if rank == 0:
+                if row < R0_ROWS:
+                    src_off = row * Q_K_I32
                     for off in tl.static_range(0, Q_K_I32, BLOCK_I32):
                         idx = off + tl.arange(0, BLOCK_I32)
                         mask = idx < Q_K_I32
                         v = tl.load(V0 + src_off + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_VALS + dst_base + idx, v, mask=mask)
-                elif rank == 1:
+                elif row < R01_ROWS:
+                    src_off = (row - R0_ROWS) * Q_K_I32
                     for off in tl.static_range(0, Q_K_I32, BLOCK_I32):
                         idx = off + tl.arange(0, BLOCK_I32)
                         mask = idx < Q_K_I32
                         v = tl.load(V1 + src_off + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_VALS + dst_base + idx, v, mask=mask)
                 else:
+                    src_off = (row - R01_ROWS) * Q_K_I32
                     for off in tl.static_range(0, Q_K_I32, BLOCK_I32):
                         idx = off + tl.arange(0, BLOCK_I32)
                         mask = idx < Q_K_I32
@@ -1021,39 +1267,40 @@ def _fused_unpack_qb_views3_kernel(
     else:
         mt = pid - vals_ctas
         if mt < FULL_Q_MTILES:
-            rank = mt // LOCAL_Q_MTILES
-            lmt = mt - rank * LOCAL_Q_MTILES
             tile_i32: tl.constexpr = Q_KTILES * 128
             dst_base = mt * tile_i32
-            if rank == 0:
+            if mt < R0_MTILES:
+                lmt = mt
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     if tile_i32 % BLOCK_I32 == 0:
-                        v = tl.load(V0 + VALS_I32_PER_RANK + lmt * tile_i32 + idx, eviction_policy=EVICT)
+                        v = tl.load(V0 + R0_VALS_I32 + lmt * tile_i32 + idx, eviction_policy=EVICT)
                         tl.store(DST_SC + dst_base + idx, v)
                     else:
                         mask = idx < tile_i32
-                        v = tl.load(V0 + VALS_I32_PER_RANK + lmt * tile_i32 + idx, mask=mask, eviction_policy=EVICT)
+                        v = tl.load(V0 + R0_VALS_I32 + lmt * tile_i32 + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_SC + dst_base + idx, v, mask=mask)
-            elif rank == 1:
+            elif mt < R01_MTILES:
+                lmt = mt - R0_MTILES
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     if tile_i32 % BLOCK_I32 == 0:
-                        v = tl.load(V1 + VALS_I32_PER_RANK + lmt * tile_i32 + idx, eviction_policy=EVICT)
+                        v = tl.load(V1 + R1_VALS_I32 + lmt * tile_i32 + idx, eviction_policy=EVICT)
                         tl.store(DST_SC + dst_base + idx, v)
                     else:
                         mask = idx < tile_i32
-                        v = tl.load(V1 + VALS_I32_PER_RANK + lmt * tile_i32 + idx, mask=mask, eviction_policy=EVICT)
+                        v = tl.load(V1 + R1_VALS_I32 + lmt * tile_i32 + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_SC + dst_base + idx, v, mask=mask)
             else:
+                lmt = mt - R01_MTILES
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     if tile_i32 % BLOCK_I32 == 0:
-                        v = tl.load(V2 + LAST_VALS_I32 + lmt * tile_i32 + idx, eviction_policy=EVICT)
+                        v = tl.load(V2 + R2_VALS_I32 + lmt * tile_i32 + idx, eviction_policy=EVICT)
                         tl.store(DST_SC + dst_base + idx, v)
                     else:
                         mask = idx < tile_i32
-                        v = tl.load(V2 + LAST_VALS_I32 + lmt * tile_i32 + idx, mask=mask, eviction_policy=EVICT)
+                        v = tl.load(V2 + R2_VALS_I32 + lmt * tile_i32 + idx, mask=mask, eviction_policy=EVICT)
                         tl.store(DST_SC + dst_base + idx, v, mask=mask)
 
 
@@ -1065,19 +1312,22 @@ def _fused_unpack_woa_views3_kernel(
     DST_VALS,
     DST_SC,
     O_GROUPS: tl.constexpr,
-    LOCAL_GROUPS: tl.constexpr,
+    G0: tl.constexpr,
+    G1: tl.constexpr,
     O_RANK: tl.constexpr,
     GROUP_WIDTH_I32: tl.constexpr,
     M_TILES: tl.constexpr,
     K_TILES: tl.constexpr,
-    VALS_I32_PER_RANK: tl.constexpr,
-    LAST_VALS_I32: tl.constexpr,
+    R0_VALS_I32: tl.constexpr,
+    R1_VALS_I32: tl.constexpr,
+    R2_VALS_I32: tl.constexpr,
     ROWS_PER_CTA: tl.constexpr,
     BLOCK_I32: tl.constexpr,
     EVICT_FIRST: tl.constexpr = False,
 ):
     """Unpack full packed ``wo_a`` directly from 3 non-adjacent DMA scratch views."""
     EVICT: tl.constexpr = "evict_first" if EVICT_FIRST else ""
+    G01: tl.constexpr = G0 + G1
     pid = tl.program_id(0).to(tl.int64)
     vals_ctas_per_group: tl.constexpr = O_RANK // ROWS_PER_CTA
     vals_ctas: tl.constexpr = O_GROUPS * vals_ctas_per_group
@@ -1087,12 +1337,10 @@ def _fused_unpack_woa_views3_kernel(
         g = pid // vals_ctas_per_group
         r_blk = pid - g * vals_ctas_per_group
         row0 = r_blk * ROWS_PER_CTA
-        rank = g // LOCAL_GROUPS
-        lg = g - rank * LOCAL_GROUPS
-        src_off = lg * group_vals_i32 + row0 * GROUP_WIDTH_I32
         dst_base = g * group_vals_i32 + row0 * GROUP_WIDTH_I32
         total_i32: tl.constexpr = ROWS_PER_CTA * GROUP_WIDTH_I32
-        if rank == 0:
+        if g < G0:
+            src_off = g * group_vals_i32 + row0 * GROUP_WIDTH_I32
             for off in tl.static_range(0, total_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 if total_i32 % BLOCK_I32 == 0:
@@ -1102,7 +1350,8 @@ def _fused_unpack_woa_views3_kernel(
                     mask = idx < total_i32
                     v = tl.load(V0 + src_off + idx, mask=mask, eviction_policy=EVICT)
                     tl.store(DST_VALS + dst_base + idx, v, mask=mask)
-        elif rank == 1:
+        elif g < G01:
+            src_off = (g - G0) * group_vals_i32 + row0 * GROUP_WIDTH_I32
             for off in tl.static_range(0, total_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 if total_i32 % BLOCK_I32 == 0:
@@ -1113,6 +1362,7 @@ def _fused_unpack_woa_views3_kernel(
                     v = tl.load(V1 + src_off + idx, mask=mask, eviction_policy=EVICT)
                     tl.store(DST_VALS + dst_base + idx, v, mask=mask)
         else:
+            src_off = (g - G01) * group_vals_i32 + row0 * GROUP_WIDTH_I32
             for off in tl.static_range(0, total_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 if total_i32 % BLOCK_I32 == 0:
@@ -1127,28 +1377,28 @@ def _fused_unpack_woa_views3_kernel(
         g = sc_idx // M_TILES
         mt = sc_idx - g * M_TILES
         if g < O_GROUPS:
-            rank = g // LOCAL_GROUPS
-            lg = g - rank * LOCAL_GROUPS
             tile_i32: tl.constexpr = K_TILES * 128
             dst_base = g * group_sc_i32 + mt * tile_i32
-            sc_rel = lg * group_sc_i32 + mt * tile_i32
-            if rank == 0:
+            if g < G0:
+                sc_rel = g * group_sc_i32 + mt * tile_i32
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = idx < tile_i32
-                    v = tl.load(V0 + VALS_I32_PER_RANK + sc_rel + idx, mask=mask, eviction_policy=EVICT)
+                    v = tl.load(V0 + R0_VALS_I32 + sc_rel + idx, mask=mask, eviction_policy=EVICT)
                     tl.store(DST_SC + dst_base + idx, v, mask=mask)
-            elif rank == 1:
+            elif g < G01:
+                sc_rel = (g - G0) * group_sc_i32 + mt * tile_i32
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = idx < tile_i32
-                    v = tl.load(V1 + VALS_I32_PER_RANK + sc_rel + idx, mask=mask, eviction_policy=EVICT)
+                    v = tl.load(V1 + R1_VALS_I32 + sc_rel + idx, mask=mask, eviction_policy=EVICT)
                     tl.store(DST_SC + dst_base + idx, v, mask=mask)
             else:
+                sc_rel = (g - G01) * group_sc_i32 + mt * tile_i32
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = idx < tile_i32
-                    v = tl.load(V2 + LAST_VALS_I32 + sc_rel + idx, mask=mask, eviction_policy=EVICT)
+                    v = tl.load(V2 + R2_VALS_I32 + sc_rel + idx, mask=mask, eviction_policy=EVICT)
                     tl.store(DST_SC + dst_base + idx, v, mask=mask)
 
 
@@ -1160,15 +1410,18 @@ def _fused_unpack_wob_views3_kernel(
     DST_VALS,
     DST_SC,
     HIDDEN: tl.constexpr,
-    LOCAL_COLS_I32: tl.constexpr,
-    LAST_COLS_I32: tl.constexpr,
+    R0_COLS_I32: tl.constexpr,
+    R1_COLS_I32: tl.constexpr,
+    R2_COLS_I32: tl.constexpr,
     FULL_COLS_I32: tl.constexpr,
     M_TILES: tl.constexpr,
-    LOCAL_KTILES: tl.constexpr,
-    LAST_KTILES: tl.constexpr,
+    R0_KTILES: tl.constexpr,
+    R1_KTILES: tl.constexpr,
+    R2_KTILES: tl.constexpr,
     FULL_KTILES: tl.constexpr,
-    VALS_I32_PER_RANK: tl.constexpr,
-    LAST_VALS_I32: tl.constexpr,
+    R0_VALS_I32: tl.constexpr,
+    R1_VALS_I32: tl.constexpr,
+    R2_VALS_I32: tl.constexpr,
     BLOCK_I32: tl.constexpr,
     EVICT_FIRST: tl.constexpr = False,
 ):
@@ -1179,58 +1432,61 @@ def _fused_unpack_wob_views3_kernel(
         row = pid
         # Rank 0
         dst0 = row * FULL_COLS_I32
-        src0 = row * LOCAL_COLS_I32
-        for off in tl.static_range(0, LOCAL_COLS_I32, BLOCK_I32):
+        src0 = row * R0_COLS_I32
+        for off in tl.static_range(0, R0_COLS_I32, BLOCK_I32):
             idx = off + tl.arange(0, BLOCK_I32)
-            mask = (idx < LOCAL_COLS_I32) & (idx < FULL_COLS_I32)
+            mask = (idx < R0_COLS_I32) & (idx < FULL_COLS_I32)
             v = tl.load(V0 + src0 + idx, mask=mask, eviction_policy=EVICT)
             tl.store(DST_VALS + dst0 + idx, v, mask=mask)
         # Rank 1
-        c1: tl.constexpr = LOCAL_COLS_I32
+        c1: tl.constexpr = R0_COLS_I32
         dst1 = row * FULL_COLS_I32 + c1
-        for off in tl.static_range(0, LOCAL_COLS_I32, BLOCK_I32):
+        src1 = row * R1_COLS_I32
+        for off in tl.static_range(0, R1_COLS_I32, BLOCK_I32):
             idx = off + tl.arange(0, BLOCK_I32)
-            mask = (idx < LOCAL_COLS_I32) & ((c1 + idx) < FULL_COLS_I32)
-            v = tl.load(V1 + src0 + idx, mask=mask, eviction_policy=EVICT)
+            mask = (idx < R1_COLS_I32) & ((c1 + idx) < FULL_COLS_I32)
+            v = tl.load(V1 + src1 + idx, mask=mask, eviction_policy=EVICT)
             tl.store(DST_VALS + dst1 + idx, v, mask=mask)
-        # Rank 2 (last rank)
-        c2: tl.constexpr = 2 * LOCAL_COLS_I32
+        # Rank 2
+        c2: tl.constexpr = R0_COLS_I32 + R1_COLS_I32
         dst2 = row * FULL_COLS_I32 + c2
-        src2 = row * LAST_COLS_I32
-        for off in tl.static_range(0, LAST_COLS_I32, BLOCK_I32):
+        src2 = row * R2_COLS_I32
+        for off in tl.static_range(0, R2_COLS_I32, BLOCK_I32):
             idx = off + tl.arange(0, BLOCK_I32)
-            mask = (idx < LAST_COLS_I32) & ((c2 + idx) < FULL_COLS_I32)
+            mask = (idx < R2_COLS_I32) & ((c2 + idx) < FULL_COLS_I32)
             v = tl.load(V2 + src2 + idx, mask=mask, eviction_policy=EVICT)
             tl.store(DST_VALS + dst2 + idx, v, mask=mask)
     else:
         tile = pid - HIDDEN
         if tile < M_TILES:
-            local_sc_i32: tl.constexpr = LOCAL_KTILES * 128
-            last_sc_i32: tl.constexpr = LAST_KTILES * 128
+            r0_sc_i32: tl.constexpr = R0_KTILES * 128
+            r1_sc_i32: tl.constexpr = R1_KTILES * 128
+            r2_sc_i32: tl.constexpr = R2_KTILES * 128
             full_sc_i32: tl.constexpr = FULL_KTILES * 128
             # Rank 0
             dst0 = tile * full_sc_i32
-            src0 = VALS_I32_PER_RANK + tile * local_sc_i32
-            for off in tl.static_range(0, local_sc_i32, BLOCK_I32):
+            src0 = R0_VALS_I32 + tile * r0_sc_i32
+            for off in tl.static_range(0, r0_sc_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
-                mask = (idx < local_sc_i32) & (idx < full_sc_i32)
+                mask = (idx < r0_sc_i32) & (idx < full_sc_i32)
                 v = tl.load(V0 + src0 + idx, mask=mask, eviction_policy=EVICT)
                 tl.store(DST_SC + dst0 + idx, v, mask=mask)
             # Rank 1
-            k1: tl.constexpr = local_sc_i32
+            k1: tl.constexpr = r0_sc_i32
             dst1 = tile * full_sc_i32 + k1
-            for off in tl.static_range(0, local_sc_i32, BLOCK_I32):
+            src1 = R1_VALS_I32 + tile * r1_sc_i32
+            for off in tl.static_range(0, r1_sc_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
-                mask = (idx < local_sc_i32) & ((k1 + idx) < full_sc_i32)
-                v = tl.load(V1 + src0 + idx, mask=mask, eviction_policy=EVICT)
+                mask = (idx < r1_sc_i32) & ((k1 + idx) < full_sc_i32)
+                v = tl.load(V1 + src1 + idx, mask=mask, eviction_policy=EVICT)
                 tl.store(DST_SC + dst1 + idx, v, mask=mask)
-            # Rank 2 (last rank)
-            k2: tl.constexpr = 2 * local_sc_i32
+            # Rank 2
+            k2: tl.constexpr = r0_sc_i32 + r1_sc_i32
             dst2 = tile * full_sc_i32 + k2
-            src2 = LAST_VALS_I32 + tile * last_sc_i32
-            for off in tl.static_range(0, last_sc_i32, BLOCK_I32):
+            src2 = R2_VALS_I32 + tile * r2_sc_i32
+            for off in tl.static_range(0, r2_sc_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
-                mask = (idx < last_sc_i32) & ((k2 + idx) < full_sc_i32)
+                mask = (idx < r2_sc_i32) & ((k2 + idx) < full_sc_i32)
                 v = tl.load(V2 + src2 + idx, mask=mask, eviction_policy=EVICT)
                 tl.store(DST_SC + dst2 + idx, v, mask=mask)
 
@@ -1251,14 +1507,27 @@ def _copy_unpack_qb_views(
     last_sc_offset_bytes: int | None = None,
     evict_first: bool = False,
     vec_unpack_views3: bool = True,
+    rank_groups: tuple[int, ...] | list[int] | None = None,
 ) -> None:
-    v_bytes = local_q_rows * q_lora_rank
-    s_bytes = local_q_m_tiles * q_k_tiles * 512
-    last_q_rows = max(0, full_q_rows - (world - 1) * local_q_rows)
-    last_q_m_tiles = max(0, full_q_m_tiles - (world - 1) * local_q_m_tiles)
-    last_v_bytes = (last_q_rows * q_lora_rank) if asym_last_rank else v_bytes
-    last_sc_off = last_v_bytes if last_sc_offset_bytes is None else int(last_sc_offset_bytes)
-    last_s_bytes = (last_q_m_tiles * q_k_tiles * 512) if asym_last_rank else s_bytes
+    if rank_groups is not None:
+        rank_rows = _rank_units_from_groups(world, full_q_rows, local_q_rows, rank_groups)
+        rank_mt = _rank_units_from_groups(world, full_q_m_tiles, local_q_m_tiles, rank_groups)
+        rank_v_bytes = tuple(rv * q_lora_rank for rv in rank_rows)
+        rank_sc_offs = rank_v_bytes
+        rank_s_bytes = tuple(mt * q_k_tiles * 512 for mt in rank_mt)
+    else:
+        v_bytes = local_q_rows * q_lora_rank
+        s_bytes = local_q_m_tiles * q_k_tiles * 512
+        last_q_rows = max(0, full_q_rows - (world - 1) * local_q_rows)
+        last_q_m_tiles = max(0, full_q_m_tiles - (world - 1) * local_q_m_tiles)
+        last_v_bytes = (last_q_rows * q_lora_rank) if asym_last_rank else v_bytes
+        last_sc_off = last_v_bytes if last_sc_offset_bytes is None else int(last_sc_offset_bytes)
+        last_s_bytes = (last_q_m_tiles * q_k_tiles * 512) if asym_last_rank else s_bytes
+        rank_rows = (local_q_rows,) * (world - 1) + (last_q_rows if asym_last_rank else local_q_rows,)
+        rank_mt = (local_q_m_tiles,) * (world - 1) + (last_q_m_tiles if asym_last_rank else local_q_m_tiles,)
+        rank_v_bytes = (v_bytes,) * (world - 1) + (last_v_bytes,)
+        rank_sc_offs = (v_bytes,) * (world - 1) + (last_sc_off,)
+        rank_s_bytes = (s_bytes,) * (world - 1) + (last_s_bytes,)
     if qb_vals_out.is_cuda and world == 3 and len(rank_views) == 3 and full_q_rows % 32 == 0 and q_lora_rank % 4 == 0:
         rows_per_cta = 32
         block_i32 = 512 if vec_unpack_views3 else 256
@@ -1270,13 +1539,16 @@ def _copy_unpack_qb_views(
             qb_vals_out.view(torch.uint8).reshape(-1).view(torch.int32),
             qb_sc_out.view(torch.uint8).reshape(-1).view(torch.int32),
             FULL_Q_ROWS=full_q_rows,
-            LOCAL_Q_ROWS=local_q_rows,
+            R0_ROWS=rank_rows[0],
+            R1_ROWS=rank_rows[1],
             Q_K_I32=q_lora_rank // 4,
             FULL_Q_MTILES=full_q_m_tiles,
-            LOCAL_Q_MTILES=local_q_m_tiles,
+            R0_MTILES=rank_mt[0],
+            R1_MTILES=rank_mt[1],
             Q_KTILES=q_k_tiles,
-            VALS_I32_PER_RANK=v_bytes // 4,
-            LAST_VALS_I32=last_sc_off // 4,
+            R0_VALS_I32=rank_sc_offs[0] // 4,
+            R1_VALS_I32=rank_sc_offs[1] // 4,
+            R2_VALS_I32=rank_sc_offs[2] // 4,
             ROWS_PER_CTA=rows_per_cta,
             BLOCK_I32=block_i32,
             EVICT_FIRST=bool(evict_first),
@@ -1284,22 +1556,23 @@ def _copy_unpack_qb_views(
         )
         return
     dst_v = qb_vals_out.view(torch.uint8)
+    r0 = 0
+    t0 = 0
     for r in range(world):
         view_u8 = rank_views[r].view(torch.uint8).reshape(-1)
-        is_last = asym_last_rank and (r == world - 1)
-        rv_bytes = last_v_bytes if is_last else v_bytes
-        rs_off = last_sc_off if is_last else v_bytes
-        rs_bytes = last_s_bytes if is_last else s_bytes
-        rv_rows = last_q_rows if is_last else local_q_rows
-        rt_tiles = last_q_m_tiles if is_last else local_q_m_tiles
-        r0 = r * local_q_rows
+        rv_bytes = rank_v_bytes[r]
+        rs_off = rank_sc_offs[r]
+        rs_bytes = rank_s_bytes[r]
+        rv_rows = rank_rows[r]
+        rt_tiles = rank_mt[r]
         r1 = min(r0 + rv_rows, full_q_rows)
         if r1 > r0:
             dst_v[r0:r1].copy_(view_u8[:rv_bytes].view(rv_rows, q_lora_rank)[:r1 - r0])
-        t0 = r * local_q_m_tiles
         t1 = min(t0 + rt_tiles, full_q_m_tiles)
         if t1 > t0:
             qb_sc_out[0, t0:t1].copy_(view_u8[rs_off:rs_off + rs_bytes].view(rt_tiles, q_k_tiles, 32, 4, 4)[:t1 - t0])
+        r0 += rv_rows
+        t0 += rt_tiles
 
 
 def _copy_unpack_woa_views(
@@ -1318,13 +1591,18 @@ def _copy_unpack_woa_views(
     last_sc_offset_bytes: int | None = None,
     evict_first: bool = False,
     vec_unpack_views3: bool = True,
+    rank_groups: tuple[int, ...] | list[int] | None = None,
 ) -> None:
     g_v_bytes = o_lora_rank * group_width
     g_s_bytes = wo_a_m_tiles * wo_a_k_tiles * 512
-    v_bytes = local_groups * g_v_bytes
-    last_groups = max(0, o_groups - (world - 1) * local_groups)
-    last_v_bytes = (last_groups * g_v_bytes) if asym_last_rank else v_bytes
-    last_sc_off = last_v_bytes if last_sc_offset_bytes is None else int(last_sc_offset_bytes)
+    rg = _resolve_rank_groups(world, o_groups, local_groups, rank_groups)
+    if rank_groups is not None:
+        rank_sc_offs = tuple(g * g_v_bytes for g in rg)
+    else:
+        v_bytes = local_groups * g_v_bytes
+        last_v_bytes = (rg[-1] * g_v_bytes) if asym_last_rank else v_bytes
+        last_sc_off = last_v_bytes if last_sc_offset_bytes is None else int(last_sc_offset_bytes)
+        rank_sc_offs = (v_bytes,) * (world - 1) + (last_sc_off,)
     if (
         woa_vals_out.is_cuda
         and world == 3
@@ -1342,13 +1620,15 @@ def _copy_unpack_woa_views(
             woa_vals_out.view(torch.uint8).reshape(-1).view(torch.int32),
             woa_sc_out.view(torch.uint8).reshape(-1).view(torch.int32),
             O_GROUPS=o_groups,
-            LOCAL_GROUPS=local_groups,
+            G0=rg[0],
+            G1=rg[1],
             O_RANK=o_lora_rank,
             GROUP_WIDTH_I32=group_width // 4,
             M_TILES=wo_a_m_tiles,
             K_TILES=wo_a_k_tiles,
-            VALS_I32_PER_RANK=v_bytes // 4,
-            LAST_VALS_I32=last_sc_off // 4,
+            R0_VALS_I32=rank_sc_offs[0] // 4,
+            R1_VALS_I32=rank_sc_offs[1] // 4,
+            R2_VALS_I32=rank_sc_offs[2] // 4,
             ROWS_PER_CTA=rows_per_cta,
             BLOCK_I32=block_i32,
             EVICT_FIRST=bool(evict_first),
@@ -1356,15 +1636,16 @@ def _copy_unpack_woa_views(
         )
         return
     dst_v = woa_vals_out.view(torch.uint8)
-    for g in range(o_groups):
-        r = g // local_groups
-        lg = g - r * local_groups
+    g = 0
+    for r in range(world):
         view_u8 = rank_views[r].view(torch.uint8).reshape(-1)
-        r_sc_off = last_sc_off if (asym_last_rank and r == world - 1) else v_bytes
-        v_off = lg * g_v_bytes
-        s_off = r_sc_off + lg * g_s_bytes
-        dst_v[g].copy_(view_u8[v_off:v_off + g_v_bytes].view(o_lora_rank, group_width))
-        woa_sc_out[g].copy_(view_u8[s_off:s_off + g_s_bytes].view(wo_a_m_tiles, wo_a_k_tiles, 32, 4, 4))
+        r_sc_off = rank_sc_offs[r]
+        for lg in range(rg[r]):
+            v_off = lg * g_v_bytes
+            s_off = r_sc_off + lg * g_s_bytes
+            dst_v[g].copy_(view_u8[v_off:v_off + g_v_bytes].view(o_lora_rank, group_width))
+            woa_sc_out[g].copy_(view_u8[s_off:s_off + g_s_bytes].view(wo_a_m_tiles, wo_a_k_tiles, 32, 4, 4))
+            g += 1
 
 
 def _copy_unpack_wob_views(
@@ -1382,20 +1663,25 @@ def _copy_unpack_wob_views(
     asym_last_rank: bool = False,
     evict_first: bool = False,
     vec_unpack_views3: bool = True,
+    rank_groups: tuple[int, ...] | list[int] | None = None,
 ) -> None:
-    last_o_cols = max(0, full_o_cols - (world - 1) * local_o_cols) if asym_last_rank else local_o_cols
-    last_k_tiles = (
-        max(0, full_wo_b_k_tiles - (world - 1) * local_wo_b_k_tiles)
-        if asym_last_rank else local_wo_b_k_tiles
-    )
-    v_bytes = hidden_size * local_o_cols
-    last_v_bytes = hidden_size * last_o_cols
+    if rank_groups is not None:
+        rank_cols = _rank_units_from_groups(world, full_o_cols, local_o_cols, rank_groups)
+        rank_kt = _rank_units_from_groups(world, full_wo_b_k_tiles, local_wo_b_k_tiles, rank_groups)
+    else:
+        last_o_cols = max(0, full_o_cols - (world - 1) * local_o_cols) if asym_last_rank else local_o_cols
+        last_k_tiles = (
+            max(0, full_wo_b_k_tiles - (world - 1) * local_wo_b_k_tiles)
+            if asym_last_rank else local_wo_b_k_tiles
+        )
+        rank_cols = (local_o_cols,) * (world - 1) + (last_o_cols,)
+        rank_kt = (local_wo_b_k_tiles,) * (world - 1) + (last_k_tiles,)
+    rank_v_bytes = tuple(hidden_size * c for c in rank_cols)
     if (
         wob_vals_out.is_cuda
         and world == 3
         and len(rank_views) == 3
-        and local_o_cols % 4 == 0
-        and last_o_cols % 4 == 0
+        and all(c % 4 == 0 for c in rank_cols)
         and full_o_cols % 4 == 0
     ):
         block_i32 = 512 if vec_unpack_views3 else 256
@@ -1407,40 +1693,42 @@ def _copy_unpack_wob_views(
             wob_vals_out.view(torch.uint8).reshape(-1).view(torch.int32),
             wob_sc_out.view(torch.uint8).reshape(-1).view(torch.int32),
             HIDDEN=hidden_size,
-            LOCAL_COLS_I32=local_o_cols // 4,
-            LAST_COLS_I32=last_o_cols // 4,
+            R0_COLS_I32=rank_cols[0] // 4,
+            R1_COLS_I32=rank_cols[1] // 4,
+            R2_COLS_I32=rank_cols[2] // 4,
             FULL_COLS_I32=full_o_cols // 4,
             M_TILES=wo_b_m_tiles,
-            LOCAL_KTILES=local_wo_b_k_tiles,
-            LAST_KTILES=last_k_tiles,
+            R0_KTILES=rank_kt[0],
+            R1_KTILES=rank_kt[1],
+            R2_KTILES=rank_kt[2],
             FULL_KTILES=full_wo_b_k_tiles,
-            VALS_I32_PER_RANK=v_bytes // 4,
-            LAST_VALS_I32=last_v_bytes // 4,
+            R0_VALS_I32=rank_v_bytes[0] // 4,
+            R1_VALS_I32=rank_v_bytes[1] // 4,
+            R2_VALS_I32=rank_v_bytes[2] // 4,
             BLOCK_I32=block_i32,
             EVICT_FIRST=bool(evict_first),
             num_warps=4,
         )
         return
-    s_bytes = wo_b_m_tiles * local_wo_b_k_tiles * 512
-    last_s_bytes = wo_b_m_tiles * last_k_tiles * 512
     dst_v = wob_vals_out.view(torch.uint8)
+    c0 = 0
+    k0 = 0
     for r in range(world):
         view_u8 = rank_views[r].view(torch.uint8).reshape(-1)
-        is_last = asym_last_rank and (r == world - 1)
-        rv_bytes = last_v_bytes if is_last else v_bytes
-        rs_bytes = last_s_bytes if is_last else s_bytes
-        r_cols = last_o_cols if is_last else local_o_cols
-        r_kt = last_k_tiles if is_last else local_wo_b_k_tiles
-        c0 = r * local_o_cols
+        r_cols = rank_cols[r]
+        r_kt = rank_kt[r]
+        rv_bytes = rank_v_bytes[r]
+        rs_bytes = wo_b_m_tiles * r_kt * 512
         c1 = min(c0 + r_cols, full_o_cols)
         if c1 > c0:
             dst_v[:, c0:c1].copy_(view_u8[:rv_bytes].view(hidden_size, r_cols)[:, :c1 - c0])
-        k0 = r * local_wo_b_k_tiles
         k1 = min(k0 + r_kt, full_wo_b_k_tiles)
         if k1 > k0:
             wob_sc_out[0, :, k0:k1].copy_(
                 view_u8[rv_bytes:rv_bytes + rs_bytes].view(wo_b_m_tiles, r_kt, 32, 4, 4)[:, :k1 - k0]
             )
+        c0 += r_cols
+        k0 += r_kt
 
 
 def _run_on_aux_scratch_views(
@@ -1523,16 +1811,18 @@ def _weight_dma_gather_unpack_qb_views(
     handoff_ev: int,
     done_ev: int,
     asym_last_rank: bool = False,
+    rank_groups: list[int] | None = None,
 ) -> None:
     del channel_token, dependencies
     op = _WEIGHT_OPS[op_handle]
+    eff_rg = rank_groups if rank_groups is not None else op.rank_groups
     if op.direct_dst_wg and source.is_cuda:
         targets = _qb_direct_dst_targets(
             qb_vals_out, qb_sc_out,
             world=world, full_q_rows=full_q_rows, local_q_rows=local_q_rows,
             q_lora_rank=q_lora_rank, full_q_m_tiles=full_q_m_tiles,
             local_q_m_tiles=local_q_m_tiles, q_k_tiles=q_k_tiles,
-            asym_last_rank=asym_last_rank,
+            asym_last_rank=asym_last_rank, rank_groups=eff_rg,
         )
         _run_on_aux_direct_dst_targets(op, source, compact_buf, targets, stream_handle, handoff_ev, done_ev)
         return
@@ -1549,6 +1839,7 @@ def _weight_dma_gather_unpack_qb_views(
             asym_last_rank=asym_last_rank, last_sc_offset_bytes=last_sc_off,
             evict_first=op.unpack_evict_first,
             vec_unpack_views3=op.vec_unpack_views3,
+            rank_groups=eff_rg,
         ),
         stream_handle, handoff_ev, done_ev,
     )
@@ -1558,7 +1849,7 @@ def _weight_dma_gather_unpack_qb_views(
 def _fake_weight_dma_gather_unpack_qb_views(
     source, compact_buf, qb_vals_out, qb_sc_out, channel_token, dependencies, op_handle,
     world, full_q_rows, local_q_rows, q_lora_rank, full_q_m_tiles, local_q_m_tiles, q_k_tiles,
-    stream_handle, handoff_ev, done_ev, asym_last_rank=False,
+    stream_handle, handoff_ev, done_ev, asym_last_rank=False, rank_groups=None,
 ):
     pass
 
@@ -1588,16 +1879,18 @@ def _weight_dma_gather_unpack_woa_views(
     asym_last_rank: bool = False,
     unpack_stream_handle: int = 0,
     dma_done_ev: int = -1,
+    rank_groups: list[int] | None = None,
 ) -> None:
     del channel_token, dependencies
     op = _WEIGHT_OPS[op_handle]
+    eff_rg = rank_groups if rank_groups is not None else op.rank_groups
     if op.direct_dst_wg and source.is_cuda:
         targets = _woa_direct_dst_targets(
             woa_vals_out, woa_sc_out,
             world=world, o_groups=o_groups, local_groups=local_groups,
             o_lora_rank=o_lora_rank, group_width=group_width,
             wo_a_m_tiles=wo_a_m_tiles, wo_a_k_tiles=wo_a_k_tiles,
-            asym_last_rank=asym_last_rank,
+            asym_last_rank=asym_last_rank, rank_groups=eff_rg,
         )
         _run_on_aux_direct_dst_targets(op, source, compact_buf, targets, stream_handle, handoff_ev, done_ev)
         return
@@ -1614,6 +1907,7 @@ def _weight_dma_gather_unpack_woa_views(
             asym_last_rank=asym_last_rank, last_sc_offset_bytes=last_sc_off,
             evict_first=op.unpack_evict_first,
             vec_unpack_views3=op.vec_unpack_views3,
+            rank_groups=eff_rg,
         ),
         stream_handle, handoff_ev, done_ev,
         unpack_stream_handle=unpack_stream_handle,
@@ -1626,7 +1920,7 @@ def _fake_weight_dma_gather_unpack_woa_views(
     source, compact_buf, woa_vals_out, woa_sc_out, channel_token, dependencies, op_handle,
     world, o_groups, local_groups, o_lora_rank, group_width, wo_a_m_tiles, wo_a_k_tiles,
     stream_handle, handoff_ev, done_ev, asym_last_rank=False,
-    unpack_stream_handle=0, dma_done_ev=-1,
+    unpack_stream_handle=0, dma_done_ev=-1, rank_groups=None,
 ):
     pass
 
@@ -1655,9 +1949,11 @@ def _weight_dma_gather_unpack_wob_views(
     done_ev: int,
     asym_last_rank: bool = False,
     pre_unpack_wait_ev: int = -1,
+    rank_groups: list[int] | None = None,
 ) -> None:
     del channel_token, dependencies
     op = _WEIGHT_OPS[op_handle]
+    eff_rg = rank_groups if rank_groups is not None else op.rank_groups
     _run_on_aux_scratch_views(
         op, source, compact_buf,
         lambda views: _copy_unpack_wob_views(
@@ -1668,6 +1964,7 @@ def _weight_dma_gather_unpack_wob_views(
             asym_last_rank=asym_last_rank,
             evict_first=op.unpack_evict_first,
             vec_unpack_views3=op.vec_unpack_views3,
+            rank_groups=eff_rg,
         ),
         stream_handle, handoff_ev, done_ev, pre_unpack_wait_ev=pre_unpack_wait_ev,
     )
@@ -1677,7 +1974,7 @@ def _weight_dma_gather_unpack_wob_views(
 def _fake_weight_dma_gather_unpack_wob_views(
     source, compact_buf, wob_vals_out, wob_sc_out, channel_token, dependencies, op_handle,
     world, hidden_size, local_o_cols, full_o_cols, wo_b_m_tiles, local_wo_b_k_tiles, full_wo_b_k_tiles,
-    stream_handle, handoff_ev, done_ev, asym_last_rank=False, pre_unpack_wait_ev=-1,
+    stream_handle, handoff_ev, done_ev, asym_last_rank=False, pre_unpack_wait_ev=-1, rank_groups=None,
 ):
     pass
 
@@ -1756,10 +2053,12 @@ def _weight_dma_unpack_wob_views_on_aux(
     handoff_ev: int,
     done_ev: int,
     asym_last_rank: bool = False,
+    rank_groups: list[int] | None = None,
 ) -> None:
     """Gate ``_fused_unpack_wob_views3_kernel`` on ``aux`` after ``attn_hc(B)`` on ``main``."""
     del channel_token, dependencies
     op = _WEIGHT_OPS[op_handle]
+    eff_rg = rank_groups if rank_groups is not None else op.rank_groups
 
     def _run_unpack():
         views = op._pending_dma_views
@@ -1784,6 +2083,7 @@ def _weight_dma_unpack_wob_views_on_aux(
                 asym_last_rank=asym_last_rank,
                 evict_first=op.unpack_evict_first,
                 vec_unpack_views3=op.vec_unpack_views3,
+                rank_groups=eff_rg,
             )
         finally:
             _release_gather_scratch(op)
@@ -1809,7 +2109,7 @@ def _weight_dma_unpack_wob_views_on_aux(
 def _fake_weight_dma_unpack_wob_views_on_aux(
     source, wob_vals_out, wob_sc_out, channel_token, dependencies, op_handle,
     world, hidden_size, local_o_cols, full_o_cols, wo_b_m_tiles, local_wo_b_k_tiles, full_wo_b_k_tiles,
-    stream_handle, handoff_ev, done_ev, asym_last_rank=False,
+    stream_handle, handoff_ev, done_ev, asym_last_rank=False, rank_groups=None,
 ):
     pass
 
@@ -1834,13 +2134,16 @@ def _copy_unpack_qb_packed(
     local_q_m_tiles: int,
     q_k_tiles: int,
     asym_last_rank: bool = False,
+    rank_groups: tuple[int, ...] | list[int] | None = None,
 ) -> None:
     v_bytes = local_q_rows * q_lora_rank
     s_bytes = local_q_m_tiles * q_k_tiles * 512
-    last_q_rows = max(0, full_q_rows - (world - 1) * local_q_rows)
-    last_q_m_tiles = max(0, full_q_m_tiles - (world - 1) * local_q_m_tiles)
-    last_v_bytes = (last_q_rows * q_lora_rank) if asym_last_rank else v_bytes
-    last_s_bytes = (last_q_m_tiles * q_k_tiles * 512) if asym_last_rank else s_bytes
+    rank_rows = _rank_units_from_groups(world, full_q_rows, local_q_rows, rank_groups)
+    rank_mt = _rank_units_from_groups(world, full_q_m_tiles, local_q_m_tiles, rank_groups)
+    short_rank, short_q_rows = _resolve_short_rank(rank_rows, local_q_rows)
+    short_q_m_tiles = rank_mt[short_rank]
+    is_asym = asym_last_rank or (rank_groups is not None)
+    last_v_bytes = (short_q_rows * q_lora_rank) if is_asym else v_bytes
     if qb_vals_out.is_cuda and full_q_rows % 32 == 0 and q_lora_rank % 4 == 0:
         rows_per_cta = 32
         grid = (full_q_rows // rows_per_cta + full_q_m_tiles,)
@@ -1860,27 +2163,31 @@ def _copy_unpack_qb_packed(
             RANK_STRIDE_I32=(v_bytes + s_bytes) // 4,
             ROWS_PER_CTA=rows_per_cta,
             BLOCK_I32=256,
+            SHORT_RANK=short_rank,
+            SHORT_Q_ROWS=short_q_rows,
+            SHORT_Q_MTILES=short_q_m_tiles,
             num_warps=4,
         )
         return
     per_rank = qb_packed_buf.view(torch.uint8).view(world, v_bytes + s_bytes)
     dst_v = qb_vals_out.view(torch.uint8)
+    r0 = 0
+    t0 = 0
     for r in range(world):
-        is_last = asym_last_rank and (r == world - 1)
-        rv_bytes = last_v_bytes if is_last else v_bytes
-        rs_bytes = last_s_bytes if is_last else s_bytes
-        rv_rows = last_q_rows if is_last else local_q_rows
-        rt_tiles = last_q_m_tiles if is_last else local_q_m_tiles
-        r0 = r * local_q_rows
+        rv_rows = rank_rows[r] if is_asym else local_q_rows
+        rt_tiles = rank_mt[r] if is_asym else local_q_m_tiles
+        rv_bytes = rv_rows * q_lora_rank
+        rs_bytes = rt_tiles * q_k_tiles * 512
         r1 = min(r0 + rv_rows, full_q_rows)
         if r1 > r0:
             v_slice = per_rank[r, :rv_bytes].view(rv_rows, q_lora_rank)
             dst_v[r0:r1].copy_(v_slice[:r1 - r0])
-        t0 = r * local_q_m_tiles
         t1 = min(t0 + rt_tiles, full_q_m_tiles)
         if t1 > t0:
             s_slice = per_rank[r, rv_bytes:rv_bytes + rs_bytes].view(rt_tiles, q_k_tiles, 32, 4, 4)
             qb_sc_out[0, t0:t1].copy_(s_slice[:t1 - t0])
+        r0 += rv_rows
+        t0 += rt_tiles
 
 
 @torch.library.custom_op("flare::weight_dma_unpack_qb", mutates_args=("qb_vals_out", "qb_sc_out"))
@@ -1898,6 +2205,7 @@ def _weight_dma_unpack_qb(
     stream_handle: int,
     done_ev: int,
     asym_last_rank: bool = False,
+    rank_groups: list[int] | None = None,
 ) -> None:
     """Unpack coalesced ``wq_b`` values+scales on ``aux`` before recording ``done_ev``."""
     kw = dict(
@@ -1909,6 +2217,7 @@ def _weight_dma_unpack_qb(
         local_q_m_tiles=local_q_m_tiles,
         q_k_tiles=q_k_tiles,
         asym_last_rank=asym_last_rank,
+        rank_groups=rank_groups,
     )
     if not qb_vals_out.is_cuda or stream_handle == 0:
         _copy_unpack_qb_packed(qb_packed_buf, qb_vals_out, qb_sc_out, **kw)
@@ -1925,7 +2234,7 @@ def _fake_weight_dma_unpack_qb(
     qb_packed_buf, qb_vals_out, qb_sc_out,
     world, full_q_rows, local_q_rows, q_lora_rank,
     full_q_m_tiles, local_q_m_tiles, q_k_tiles,
-    stream_handle, done_ev, asym_last_rank=False,
+    stream_handle, done_ev, asym_last_rank=False, rank_groups=None,
 ):
     pass
 
@@ -1951,13 +2260,16 @@ def _copy_unpack_wo_a(
     w2_packed: bool = False,
     asym_last_rank: bool = False,
     vec_unpack_views3: bool = True,
+    rank_groups: tuple[int, ...] | list[int] | None = None,
 ) -> None:
     w1_sc_in_w2 = (not w1_packed) and w2_packed and (len(w1_sc_bufs) == 0)
     single_w1 = len(w1_vals_bufs) == 1 and (w1_packed or w1_sc_in_w2 or len(w1_sc_bufs) == 1)
     single_w2 = (w2_groups == 0) or (len(w2_vals_bufs) == 1 and (w2_packed or len(w2_sc_bufs) == 1))
-    last_groups = max(0, o_groups - (world - 1) * local_groups)
-    last_w1_groups = min(last_groups, w1_groups)
-    last_w2_groups = max(0, last_groups - w1_groups)
+    rg = _resolve_rank_groups(world, o_groups, local_groups, rank_groups)
+    short_rank, short_groups = _resolve_short_rank(rg, local_groups)
+    is_asym = asym_last_rank or (rank_groups is not None)
+    last_w1_groups = min(short_groups, w1_groups)
+    last_w2_groups = max(0, short_groups - w1_groups)
     if woa_vals_out.is_cuda and single_w1 and single_w2 and o_lora_rank % 16 == 0 and group_width % 4 == 0:
         w1_v_i32 = (w1_groups * o_lora_rank * group_width) // 4
         w1_s_i32 = (w1_groups * wo_a_m_tiles * wo_a_k_tiles * 512) // 4
@@ -1973,7 +2285,7 @@ def _copy_unpack_wo_a(
                 w2_s_ptr = w2_v_ptr[w2_v_i32 + w1_s_i32:]
                 w1_v_stride = w1_v_i32
                 w2_v_stride = w1_s_stride = w2_s_stride = w2_v_i32 + w1_s_i32 + w2_s_i32
-                if asym_last_rank:
+                if is_asym:
                     last_w2_v_i32 = (last_w2_groups * o_lora_rank * group_width) // 4
                     last_w1_s_i32 = (last_w1_groups * wo_a_m_tiles * wo_a_k_tiles * 512) // 4
                     w1_sc_last_delta = last_w2_v_i32 - w2_v_i32
@@ -1982,7 +2294,7 @@ def _copy_unpack_wo_a(
                 if w1_packed:
                     w1_s_ptr = w1_v_ptr[w1_v_i32:]
                     w1_v_stride = w1_s_stride = w1_v_i32 + w1_s_i32
-                    if asym_last_rank:
+                    if is_asym:
                         last_w1_v_i32 = (last_w1_groups * o_lora_rank * group_width) // 4
                         w1_sc_last_delta = last_w1_v_i32 - w1_v_i32
                 else:
@@ -1991,7 +2303,7 @@ def _copy_unpack_wo_a(
                 if w2_packed:
                     w2_s_ptr = w2_v_ptr[w2_v_i32:]
                     w2_v_stride = w2_s_stride = w2_v_i32 + w2_s_i32
-                    if asym_last_rank:
+                    if is_asym:
                         last_w2_v_i32 = (last_w2_groups * o_lora_rank * group_width) // 4
                         w2_sc_last_delta = last_w2_v_i32 - w2_v_i32
                 else:
@@ -2001,7 +2313,7 @@ def _copy_unpack_wo_a(
             if w1_packed:
                 w1_s_ptr = w1_v_ptr[w1_v_i32:]
                 w1_v_stride = w1_s_stride = w1_v_i32 + w1_s_i32
-                if asym_last_rank:
+                if is_asym:
                     last_w1_v_i32 = (last_w1_groups * o_lora_rank * group_width) // 4
                     w1_sc_last_delta = last_w1_v_i32 - w1_v_i32
             else:
@@ -2035,6 +2347,8 @@ def _copy_unpack_wo_a(
             W2_SC_LAST_DELTA_I32=w2_sc_last_delta,
             ROWS_PER_CTA=rows_per_cta,
             BLOCK_I32=block_i32,
+            SHORT_RANK=short_rank,
+            SHORT_GROUPS=short_groups,
             num_warps=4,
         )
         return
@@ -2070,48 +2384,53 @@ def _copy_unpack_wo_a(
         w1_sb = w1_groups * g_s_bytes
         w2_sb = w2_groups * g_s_bytes
         per_rank = w2_vals_bufs[0].view(torch.uint8).view(world, w2_vb + w1_sb + w2_sb)
-        for g in range(o_groups):
-            r = g // local_groups
-            lg = g - r * local_groups
-            is_last = asym_last_rank and (r == world - 1)
-            r_w2_vb = last_w2_groups * g_v_bytes if is_last else w2_vb
-            r_w1_sb = last_w1_groups * g_s_bytes if is_last else w1_sb
-            if lg < w1_groups:
-                dst_v[g].copy_(w1_v[r, lg])
-                off = r_w2_vb + lg * g_s_bytes
-                woa_sc_out[g].copy_(per_rank[r, off:off + g_s_bytes].view(wo_a_m_tiles, wo_a_k_tiles, 32, 4, 4))
-            else:
-                lg2 = lg - w1_groups
-                v_off = lg2 * g_v_bytes
-                s_off = r_w2_vb + r_w1_sb + lg2 * g_s_bytes
-                dst_v[g].copy_(per_rank[r, v_off:v_off + g_v_bytes].view(o_lora_rank, group_width))
-                woa_sc_out[g].copy_(per_rank[r, s_off:s_off + g_s_bytes].view(wo_a_m_tiles, wo_a_k_tiles, 32, 4, 4))
+        g = 0
+        for r in range(world):
+            r_g = rg[r]
+            r_w1_g = min(r_g, w1_groups) if is_asym else w1_groups
+            r_w2_g = max(0, r_g - w1_groups) if is_asym else w2_groups
+            r_w2_vb = r_w2_g * g_v_bytes
+            r_w1_sb = r_w1_g * g_s_bytes
+            for lg in range(r_g):
+                if lg < w1_groups:
+                    dst_v[g].copy_(w1_v[r, lg])
+                    off = r_w2_vb + lg * g_s_bytes
+                    woa_sc_out[g].copy_(per_rank[r, off:off + g_s_bytes].view(wo_a_m_tiles, wo_a_k_tiles, 32, 4, 4))
+                else:
+                    lg2 = lg - w1_groups
+                    v_off = lg2 * g_v_bytes
+                    s_off = r_w2_vb + r_w1_sb + lg2 * g_s_bytes
+                    dst_v[g].copy_(per_rank[r, v_off:v_off + g_v_bytes].view(o_lora_rank, group_width))
+                    woa_sc_out[g].copy_(per_rank[r, s_off:s_off + g_s_bytes].view(wo_a_m_tiles, wo_a_k_tiles, 32, 4, 4))
+                g += 1
         return
-    if asym_last_rank and w2_groups == 0 and w1_packed:
+    if is_asym and w2_groups == 0 and w1_packed:
         full_vb = w1_groups * g_v_bytes
         full_sb = w1_groups * g_s_bytes
         total = world * (full_vb + full_sb)
         per_rank = w1_vals_bufs[0].view(torch.uint8).reshape(-1)[:total].view(world, full_vb + full_sb)
-        for g in range(o_groups):
-            r = g // local_groups
-            lg = g - r * local_groups
-            r_vb = (last_w1_groups * g_v_bytes) if (r == world - 1) else full_vb
-            v_off = lg * g_v_bytes
-            s_off = r_vb + lg * g_s_bytes
-            dst_v[g].copy_(per_rank[r, v_off:v_off + g_v_bytes].view(o_lora_rank, group_width))
-            woa_sc_out[g].copy_(per_rank[r, s_off:s_off + g_s_bytes].view(wo_a_m_tiles, wo_a_k_tiles, 32, 4, 4))
+        g = 0
+        for r in range(world):
+            r_vb = rg[r] * g_v_bytes
+            for lg in range(rg[r]):
+                v_off = lg * g_v_bytes
+                s_off = r_vb + lg * g_s_bytes
+                dst_v[g].copy_(per_rank[r, v_off:v_off + g_v_bytes].view(o_lora_rank, group_width))
+                woa_sc_out[g].copy_(per_rank[r, s_off:s_off + g_s_bytes].view(wo_a_m_tiles, wo_a_k_tiles, 32, 4, 4))
+                g += 1
         return
     w1_v, w1_s = _window_views(w1_vals_bufs, w1_sc_bufs, w1_groups, w1_packed)
     w2_v, w2_s = _window_views(w2_vals_bufs, w2_sc_bufs, w2_groups, w2_packed)
-    for g in range(o_groups):
-        r = g // local_groups
-        lg = g - r * local_groups
-        if lg < w1_groups:
-            dst_v[g].copy_(w1_v[r, lg])
-            woa_sc_out[g].copy_(w1_s[r, lg])
-        else:
-            dst_v[g].copy_(w2_v[r, lg - w1_groups])
-            woa_sc_out[g].copy_(w2_s[r, lg - w1_groups])
+    g = 0
+    for r in range(world):
+        for lg in range(rg[r]):
+            if lg < w1_groups:
+                dst_v[g].copy_(w1_v[r, lg])
+                woa_sc_out[g].copy_(w1_s[r, lg])
+            else:
+                dst_v[g].copy_(w2_v[r, lg - w1_groups])
+                woa_sc_out[g].copy_(w2_s[r, lg - w1_groups])
+            g += 1
 
 
 @torch.library.custom_op("flare::weight_dma_unpack_wo_a", mutates_args=("woa_vals_out", "woa_sc_out"))
@@ -2138,6 +2457,7 @@ def _weight_dma_unpack_wo_a(
     asym_last_rank: bool = False,
     wait_ev: int = -1,
     vec_unpack_views3: bool = True,
+    rank_groups: list[int] | None = None,
 ) -> None:
     """Unpack Window-1 + Window-2 ``wo_a`` values & scales on ``stream_handle`` (optionally waiting ``wait_ev``)."""
     kw = dict(
@@ -2154,6 +2474,7 @@ def _weight_dma_unpack_wo_a(
         w2_packed=w2_packed,
         asym_last_rank=asym_last_rank,
         vec_unpack_views3=vec_unpack_views3,
+        rank_groups=rank_groups,
     )
     if not woa_vals_out.is_cuda or stream_handle == 0:
         _copy_unpack_wo_a(w1_vals_bufs, w1_sc_bufs, w2_vals_bufs, w2_sc_bufs, woa_vals_out, woa_sc_out, **kw)
@@ -2180,6 +2501,7 @@ def _fake_weight_dma_unpack_wo_a(
     world, o_groups, local_groups, w1_groups, w2_groups, o_lora_rank, group_width,
     wo_a_m_tiles, wo_a_k_tiles, w1_packed, w2_packed, stream_handle, done_ev, asym_last_rank=False, wait_ev=-1,
     vec_unpack_views3=True,
+    rank_groups=None,
 ):
     pass
 
@@ -2199,12 +2521,23 @@ def _copy_unpack_wob(
     full_wo_b_k_tiles: int,
     packed: bool = False,
     asym_last_rank: bool = False,
+    rank_groups: tuple[int, ...] | list[int] | None = None,
 ) -> None:
-    last_o_cols = max(0, full_o_cols - (world - 1) * local_o_cols) if (packed and asym_last_rank) else local_o_cols
-    last_k_tiles = (
-        max(0, full_wo_b_k_tiles - (world - 1) * local_wo_b_k_tiles)
-        if (packed and asym_last_rank) else local_wo_b_k_tiles
-    )
+    is_asym = (packed and asym_last_rank) or (rank_groups is not None)
+    if rank_groups is not None:
+        rank_cols = _rank_units_from_groups(world, full_o_cols, local_o_cols, rank_groups)
+        rank_kt = _rank_units_from_groups(world, full_wo_b_k_tiles, local_wo_b_k_tiles, rank_groups)
+        short_rank, last_o_cols = _resolve_short_rank(rank_cols, local_o_cols)
+        last_k_tiles = rank_kt[short_rank]
+    else:
+        last_o_cols = max(0, full_o_cols - (world - 1) * local_o_cols) if (packed and asym_last_rank) else local_o_cols
+        last_k_tiles = (
+            max(0, full_wo_b_k_tiles - (world - 1) * local_wo_b_k_tiles)
+            if (packed and asym_last_rank) else local_wo_b_k_tiles
+        )
+        short_rank = world - 1
+        rank_cols = (local_o_cols,) * (world - 1) + (last_o_cols,)
+        rank_kt = (local_wo_b_k_tiles,) * (world - 1) + (last_k_tiles,)
     if (
         wob_vals_out.is_cuda
         and len(wob_vals_bufs) == 1
@@ -2220,7 +2553,7 @@ def _copy_unpack_wob(
         if packed:
             src_s_ptr = src_v_ptr[v_i32:]
             rank_v_stride = rank_s_stride = v_i32 + s_i32
-            sc_last_delta = (last_v_i32 - v_i32) if asym_last_rank else 0
+            sc_last_delta = (last_v_i32 - v_i32) if is_asym else 0
         else:
             src_s_ptr = wob_sc_bufs[0].view(torch.uint8).reshape(-1).view(torch.int32)
             rank_v_stride, rank_s_stride = v_i32, s_i32
@@ -2244,34 +2577,34 @@ def _copy_unpack_wob(
             RANK_SC_STRIDE_I32=rank_s_stride,
             SC_LAST_DELTA_I32=sc_last_delta,
             BLOCK_I32=256,
+            SHORT_RANK=short_rank,
             num_warps=4,
         )
         return
 
-    if packed and asym_last_rank:
+    if packed and is_asym:
         v_bytes = hidden_size * local_o_cols
         s_bytes = wo_b_m_tiles * local_wo_b_k_tiles * 512
-        last_v_bytes = hidden_size * last_o_cols
-        last_s_bytes = wo_b_m_tiles * last_k_tiles * 512
         total = world * (v_bytes + s_bytes)
         per_rank = wob_vals_bufs[0].view(torch.uint8).reshape(-1)[:total].view(world, v_bytes + s_bytes)
         dst_v = wob_vals_out.view(torch.uint8)
+        c0 = 0
+        k0 = 0
         for r in range(world):
-            is_last = r == world - 1
-            rv_bytes = last_v_bytes if is_last else v_bytes
-            rs_bytes = last_s_bytes if is_last else s_bytes
-            r_cols = last_o_cols if is_last else local_o_cols
-            r_kt = last_k_tiles if is_last else local_wo_b_k_tiles
-            c0 = r * local_o_cols
+            r_cols = rank_cols[r]
+            r_kt = rank_kt[r]
+            rv_bytes = hidden_size * r_cols
+            rs_bytes = wo_b_m_tiles * r_kt * 512
             c1 = min(c0 + r_cols, full_o_cols)
             if c1 > c0:
                 dst_v[:, c0:c1].copy_(per_rank[r, :rv_bytes].view(hidden_size, r_cols)[:, :c1 - c0])
-            k0 = r * local_wo_b_k_tiles
             k1 = min(k0 + r_kt, full_wo_b_k_tiles)
             if k1 > k0:
                 wob_sc_out[0, :, k0:k1].copy_(
                     per_rank[r, rv_bytes:rv_bytes + rs_bytes].view(wo_b_m_tiles, r_kt, 32, 4, 4)[:, :k1 - k0]
                 )
+            c0 += r_cols
+            k0 += r_kt
         return
 
     if packed:
@@ -2281,26 +2614,58 @@ def _copy_unpack_wob(
         wob_vals_bufs = (sv,)
         wob_sc_bufs = (ss,)
 
-    vals_exact = full_o_cols == world * local_o_cols
+    vals_exact = (rank_groups is None) and (full_o_cols == world * local_o_cols)
     r0 = 0
     for b in wob_vals_bufs:
+        if rank_groups is not None:
+            b_u8 = b.view(torch.uint8).view(world, -1)
+            rows_b = b_u8.shape[1] // local_o_cols
+            r1 = r0 + rows_b
+            c0 = 0
+            for r in range(world):
+                r_cols = rank_cols[r]
+                c1 = min(c0 + r_cols, full_o_cols)
+                if c1 > c0:
+                    wob_vals_out[r0:r1, c0:c1].copy_(
+                        b_u8[r, : rows_b * r_cols]
+                        .view(torch.float8_e4m3fn)
+                        .view(rows_b, r_cols)[:, : c1 - c0]
+                    )
+                c0 += r_cols
+            r0 = r1
+            continue
         src_3d = b.view(torch.float8_e4m3fn).view(world, -1, local_o_cols)
         rows_b = src_3d.shape[1]
         r1 = r0 + rows_b
         if vals_exact:
             wob_vals_out[r0:r1].view(rows_b, world, local_o_cols).permute(1, 0, 2).copy_(src_3d)
         else:
+            c0 = 0
             for r in range(world):
-                c0 = r * local_o_cols
                 c1 = min(c0 + local_o_cols, full_o_cols)
-                if c1 <= c0:
-                    break
-                wob_vals_out[r0:r1, c0:c1].copy_(src_3d[r, :, :c1 - c0])
+                if c1 > c0:
+                    wob_vals_out[r0:r1, c0:c1].copy_(src_3d[r, :, :c1 - c0])
+                c0 += local_o_cols
         r0 = r1
 
-    sc_exact = full_wo_b_k_tiles == world * local_wo_b_k_tiles
+    sc_exact = (rank_groups is None) and (full_wo_b_k_tiles == world * local_wo_b_k_tiles)
     t0 = 0
     for b in wob_sc_bufs:
+        if rank_groups is not None:
+            b_u8 = b.view(torch.uint8).view(world, -1)
+            tiles_b = b_u8.shape[1] // (local_wo_b_k_tiles * 512)
+            t1 = t0 + tiles_b
+            k0 = 0
+            for r in range(world):
+                r_kt = rank_kt[r]
+                k1 = min(k0 + r_kt, full_wo_b_k_tiles)
+                if k1 > k0:
+                    wob_sc_out[0, t0:t1, k0:k1].copy_(
+                        b_u8[r, : tiles_b * r_kt * 512].view(tiles_b, r_kt, 32, 4, 4)[:, : k1 - k0]
+                    )
+                k0 += r_kt
+            t0 = t1
+            continue
         src_6d = b.view(torch.uint8).view(world, -1, local_wo_b_k_tiles, 32, 4, 4)
         tiles_b = src_6d.shape[1]
         t1 = t0 + tiles_b
@@ -2309,12 +2674,12 @@ def _copy_unpack_wob(
                 1, 0, 2, 3, 4, 5
             ).copy_(src_6d)
         else:
+            k0 = 0
             for r in range(world):
-                k0 = r * local_wo_b_k_tiles
                 k1 = min(k0 + local_wo_b_k_tiles, full_wo_b_k_tiles)
-                if k1 <= k0:
-                    break
-                wob_sc_out[0, t0:t1, k0:k1].copy_(src_6d[r, :, :k1 - k0])
+                if k1 > k0:
+                    wob_sc_out[0, t0:t1, k0:k1].copy_(src_6d[r, :, :k1 - k0])
+                k0 += local_wo_b_k_tiles
         t0 = t1
 
 
@@ -2335,6 +2700,7 @@ def _weight_dma_unpack_wob(
     stream_handle: int,
     done_ev: int,
     asym_last_rank: bool = False,
+    rank_groups: list[int] | None = None,
 ) -> None:
     """Transpose-unpack ``wo_b`` values & scales on ``aux`` before recording ``done_ev``."""
     kw = dict(
@@ -2347,6 +2713,7 @@ def _weight_dma_unpack_wob(
         full_wo_b_k_tiles=full_wo_b_k_tiles,
         packed=packed,
         asym_last_rank=asym_last_rank,
+        rank_groups=rank_groups,
     )
     if not wob_vals_out.is_cuda or stream_handle == 0:
         _copy_unpack_wob(wob_vals_bufs, wob_sc_bufs, wob_vals_out, wob_sc_out, **kw)
@@ -2363,7 +2730,7 @@ def _fake_weight_dma_unpack_wob(
     wob_vals_bufs, wob_sc_bufs, wob_vals_out, wob_sc_out,
     world, hidden_size, local_o_cols, full_o_cols,
     wo_b_m_tiles, local_wo_b_k_tiles, full_wo_b_k_tiles,
-    packed, stream_handle, done_ev, asym_last_rank=False,
+    packed, stream_handle, done_ev, asym_last_rank=False, rank_groups=None,
 ):
     pass
 
@@ -2797,19 +3164,23 @@ def _extract_ds41_shard_views(attn: dict[str, object], geom: _DS41Geometry):
     """Return zero-copy 2D contiguous byte/FP8 shard views for one DS41 encoder layer."""
     qb = attn["q_b"]
     out = attn["output"]
+    local_groups = int(out.groups)
+    local_q_rows = int(qb.weight.values.shape[0])
+    local_q_m_tiles = local_q_rows // 128
+    local_wo_b_k_tiles = (local_groups * geom.o_lora_rank) // 128
     qb_vals = qb.weight.values
-    qb_sc = _mxfp8_scale_phys(qb.weight.scale_mma).squeeze(0).view(geom.local_q_m_tiles, geom.q_k_tiles * 512)
+    qb_sc = _mxfp8_scale_phys(qb.weight.scale_mma).squeeze(0).view(local_q_m_tiles, geom.q_k_tiles * 512)
     woa_vals = _wo_a_values_phys(
-        out.wo_a.values, geom.local_groups, geom.o_lora_rank, geom.group_width
-    ).view(geom.local_groups * geom.o_lora_rank, geom.group_width)
+        out.wo_a.values, local_groups, geom.o_lora_rank, geom.group_width
+    ).view(local_groups * geom.o_lora_rank, geom.group_width)
     woa_sc = _mxfp8_scale_phys(out.wo_a.scale_mma).view(
-        geom.local_groups * geom.wo_a_m_tiles, geom.wo_a_k_tiles * 512
+        local_groups * geom.wo_a_m_tiles, geom.wo_a_k_tiles * 512
     )
     wob_vals = out.wo_b.values
     if not wob_vals.is_contiguous():
         raise ValueError("wo_b.values must be contiguous")
     wob_sc = _mxfp8_scale_phys(out.wo_b.scale_mma).squeeze(0).view(
-        geom.wo_b_m_tiles, geom.local_wo_b_k_tiles * 512
+        geom.wo_b_m_tiles, local_wo_b_k_tiles * 512
     )
     return qb_vals, qb_sc, woa_vals, woa_sc, wob_vals, wob_sc
 
@@ -2880,17 +3251,22 @@ def _prepack_ds41_layer_shards(
     packed buffer lets Python drop the separate backing storages immediately (zero net VRAM growth).
     """
     qb_vals, qb_sc, woa_vals, woa_sc, wob_vals, wob_sc = _extract_ds41_shard_views(attn, geom)
+    local_groups = int(attn["output"].groups)
+    local_q_rows = int(qb_vals.shape[0])
+    local_q_m_tiles = local_q_rows // 128
+    local_o_cols = local_groups * geom.o_lora_rank
+    local_wo_b_k_tiles = local_o_cols // 128
     out_bufs: dict[str, torch.Tensor] = {}
 
     if pack_qb:
         v_bytes = qb_vals.numel() * qb_vals.element_size()
         s_bytes = qb_sc.numel() * qb_sc.element_size()
         packed_u8 = _prepack_pair_u8(qb_vals, qb_sc)
-        new_vals = packed_u8[:v_bytes].view(torch.float8_e4m3fn).view(geom.local_q_rows, geom.q_lora_rank)
+        new_vals = packed_u8[:v_bytes].view(torch.float8_e4m3fn).view(local_q_rows, geom.q_lora_rank)
         new_sc = (
             packed_u8[v_bytes:]
             .view(torch.float8_e8m0fnu)
-            .view(1, geom.local_q_m_tiles, geom.q_k_tiles, 32, 4, 4)
+            .view(1, local_q_m_tiles, geom.q_k_tiles, 32, 4, 4)
             .permute(3, 4, 1, 5, 2, 0)
         )
         qb_rows = attn["q_b"].weight
@@ -2905,13 +3281,13 @@ def _prepack_ds41_layer_shards(
         s_bytes = woa_sc.numel() * woa_sc.element_size()
         packed_u8 = _prepack_pair_u8(woa_vals, woa_sc)
         woa_phys = packed_u8[:v_bytes].view(torch.float8_e4m3fn).view(
-            geom.local_groups, geom.o_lora_rank, geom.group_width
+            local_groups, geom.o_lora_rank, geom.group_width
         )
-        new_vals = woa_phys[0] if geom.local_groups == 1 else woa_phys.permute(1, 2, 0)
+        new_vals = woa_phys[0] if local_groups == 1 else woa_phys.permute(1, 2, 0)
         new_sc = (
             packed_u8[v_bytes:]
             .view(torch.float8_e8m0fnu)
-            .view(geom.local_groups, geom.wo_a_m_tiles, geom.wo_a_k_tiles, 32, 4, 4)
+            .view(local_groups, geom.wo_a_m_tiles, geom.wo_a_k_tiles, 32, 4, 4)
             .permute(3, 4, 1, 5, 2, 0)
         )
         woa_rows = attn["output"].wo_a
@@ -2920,20 +3296,21 @@ def _prepack_ds41_layer_shards(
         out_bufs["woa"] = packed_u8.view(torch.bfloat16).view(
             (v_bytes + s_bytes) // _PACK_ROW_BYTES, _PACK_ROW_BF16
         )
-        if woa_w2_all_sc_shape is not None:
-            out_bufs["woa_w2_all_sc"] = packed_u8[woa_w1_vals_bytes:].view(torch.bfloat16).view(
-                woa_w2_all_sc_shape
+        if woa_w2_all_sc_shape is not None and woa_w1_vals_bytes <= v_bytes:
+            tail_u8 = packed_u8[woa_w1_vals_bytes:]
+            out_bufs["woa_w2_all_sc"] = tail_u8.view(torch.bfloat16).view(
+                tail_u8.numel() // _PACK_ROW_BYTES, _PACK_ROW_BF16
             )
 
     if pack_wob:
         v_bytes = wob_vals.numel() * wob_vals.element_size()
         s_bytes = wob_sc.numel() * wob_sc.element_size()
         packed_u8 = _prepack_pair_u8(wob_vals, wob_sc)
-        new_vals = packed_u8[:v_bytes].view(torch.float8_e4m3fn).view(geom.hidden_size, geom.local_o_cols)
+        new_vals = packed_u8[:v_bytes].view(torch.float8_e4m3fn).view(geom.hidden_size, local_o_cols)
         new_sc = (
             packed_u8[v_bytes:]
             .view(torch.float8_e8m0fnu)
-            .view(1, geom.wo_b_m_tiles, geom.local_wo_b_k_tiles, 32, 4, 4)
+            .view(1, geom.wo_b_m_tiles, local_wo_b_k_tiles, 32, 4, 4)
             .permute(3, 4, 1, 5, 2, 0)
         )
         wob_rows = attn["output"].wo_b
@@ -2950,7 +3327,37 @@ def _unpack_qb(
     qb_vals_bufs: tuple[torch.Tensor, ...],
     qb_sc_bufs: tuple[torch.Tensor, ...],
     geom: _DS41Geometry,
+    *,
+    rank_groups: tuple[int, ...] | None = None,
 ):
+    if rank_groups is not None:
+        rank_rows = _rank_units_from_groups(geom.world, geom.full_q_rows, geom.local_q_rows, rank_groups)
+        rank_mt = _rank_units_from_groups(geom.world, geom.full_q_m_tiles, geom.local_q_m_tiles, rank_groups)
+        if len(qb_vals_bufs) == 1:
+            per_r = qb_vals_bufs[0].view(torch.float8_e4m3fn).view(geom.world, geom.local_q_rows, geom.q_lora_rank)
+        else:
+            per_r = torch.cat(
+                [b.view(torch.float8_e4m3fn).view(geom.world, -1, geom.q_lora_rank) for b in qb_vals_bufs],
+                dim=1,
+            )
+        qb_vals = torch.cat([per_r[r, :rank_rows[r]] for r in range(geom.world)], dim=0).contiguous()
+        if len(qb_sc_bufs) == 1:
+            per_s = qb_sc_bufs[0].view(torch.uint8).view(geom.world, geom.local_q_m_tiles, geom.q_k_tiles, 32, 4, 4)
+        else:
+            per_s = torch.cat(
+                [b.view(torch.uint8).view(geom.world, -1, geom.q_k_tiles, 32, 4, 4) for b in qb_sc_bufs],
+                dim=1,
+            )
+        qb_sc_phys = torch.cat([per_s[r, :rank_mt[r]] for r in range(geom.world)], dim=0).contiguous().view(
+            1, geom.full_q_m_tiles, geom.q_k_tiles, 32, 4, 4
+        )
+        return _mxfp8_from_parts(
+            qb_vals, qb_sc_phys,
+            in_features=geom.q_lora_rank,
+            padded_in_features=geom.q_lora_rank,
+            out_features=geom.full_q_rows,
+            scale_rows=None,
+        )
     if len(qb_vals_bufs) == 1:
         qb_vals = qb_vals_bufs[0].view(torch.float8_e4m3fn)[:geom.full_q_rows]
     else:
@@ -2989,8 +3396,39 @@ def _unpack_wo_a(
     woa_vals_bufs: tuple[torch.Tensor, ...],
     woa_sc_bufs: tuple[torch.Tensor, ...],
     geom: _DS41Geometry,
+    *,
+    rank_groups: tuple[int, ...] | None = None,
 ):
     from b12x.quantization.mxfp8 import MXFP8Rows
+
+    if rank_groups is not None:
+        rg = _resolve_rank_groups(geom.world, geom.o_groups, geom.local_groups, rank_groups)
+        if len(woa_vals_bufs) == 1:
+            per_v = woa_vals_bufs[0].view(torch.float8_e4m3fn).view(
+                geom.world, geom.local_groups, geom.o_lora_rank, geom.group_width
+            )
+        else:
+            per_v = torch.cat(
+                [b.view(torch.float8_e4m3fn).view(geom.world, -1, geom.group_width) for b in woa_vals_bufs],
+                dim=1,
+            ).reshape(geom.world, geom.local_groups, geom.o_lora_rank, geom.group_width)
+        woa_vals = torch.cat([per_v[r, :rg[r]] for r in range(geom.world)], dim=0).contiguous().permute(1, 2, 0)
+        if len(woa_sc_bufs) == 1:
+            per_s = woa_sc_bufs[0].view(torch.uint8).view(
+                geom.world, geom.local_groups, geom.wo_a_m_tiles, geom.wo_a_k_tiles, 32, 4, 4
+            )
+        else:
+            per_s = torch.cat(
+                [b.view(torch.uint8).view(geom.world, -1, geom.wo_a_k_tiles, 32, 4, 4) for b in woa_sc_bufs],
+                dim=1,
+            ).reshape(geom.world, geom.local_groups, geom.wo_a_m_tiles, geom.wo_a_k_tiles, 32, 4, 4)
+        woa_sc = (
+            torch.cat([per_s[r, :rg[r]] for r in range(geom.world)], dim=0)
+            .contiguous()
+            .view(torch.float8_e8m0fnu)
+            .permute(3, 4, 1, 5, 2, 0)
+        )
+        return MXFP8Rows(values=woa_vals, scale_rows=None, scale_mma=woa_sc, values_tiled=None)
 
     if len(woa_vals_bufs) == 1:
         woa_vals = (
@@ -3036,8 +3474,46 @@ def _unpack_wo_b(
     wob_vals_bufs: tuple[torch.Tensor, ...],
     wob_sc_bufs: tuple[torch.Tensor, ...],
     geom: _DS41Geometry,
+    *,
+    rank_groups: tuple[int, ...] | None = None,
 ):
     from b12x.quantization.mxfp8 import MXFP8Rows
+
+    if rank_groups is not None:
+        rank_cols = _rank_units_from_groups(geom.world, geom.full_o_cols, geom.local_o_cols, rank_groups)
+        rank_kt = _rank_units_from_groups(geom.world, geom.full_wo_b_k_tiles, geom.local_wo_b_k_tiles, rank_groups)
+        val_chunks = []
+        for b in wob_vals_bufs:
+            b_u8 = b.view(torch.uint8).view(geom.world, -1)
+            rows_b = b_u8.shape[1] // geom.local_o_cols
+            val_chunks.append(
+                torch.cat(
+                    [
+                        b_u8[r, : rows_b * rank_cols[r]]
+                        .view(torch.float8_e4m3fn)
+                        .view(rows_b, rank_cols[r])
+                        for r in range(geom.world)
+                    ],
+                    dim=1,
+                )
+            )
+        wob_vals = torch.cat(val_chunks, dim=0).contiguous()
+        sc_chunks = []
+        for b in wob_sc_bufs:
+            b_u8 = b.view(torch.uint8).view(geom.world, -1)
+            tiles_b = b_u8.shape[1] // (geom.local_wo_b_k_tiles * 512)
+            sc_chunks.append(
+                torch.cat(
+                    [
+                        b_u8[r, : tiles_b * rank_kt[r] * 512].view(tiles_b, rank_kt[r], 32, 4, 4)
+                        for r in range(geom.world)
+                    ],
+                    dim=1,
+                )
+            )
+        wob_sc_phys = torch.cat(sc_chunks, dim=0).unsqueeze(0).contiguous()
+        wob_sc = wob_sc_phys.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+        return MXFP8Rows(values=wob_vals, scale_rows=None, scale_mma=wob_sc, values_tiled=None)
 
     if len(wob_vals_bufs) == 1:
         wob_vals = (
@@ -3100,12 +3576,14 @@ def _assemble_ds41_weights(
     wob_vals_bufs: tuple[torch.Tensor, ...],
     wob_sc_bufs: tuple[torch.Tensor, ...],
     geom: _DS41Geometry,
+    *,
+    rank_groups: tuple[int, ...] | None = None,
 ) -> GatheredDS41AttentionWeights:
     from b12x.gemm.wo_projection import WOProjectionMXFP8Weights
 
-    q_b = _unpack_qb(qb_vals_bufs, qb_sc_bufs, geom)
-    wo_a = _unpack_wo_a(woa_vals_bufs, woa_sc_bufs, geom)
-    wo_b = _unpack_wo_b(wob_vals_bufs, wob_sc_bufs, geom)
+    q_b = _unpack_qb(qb_vals_bufs, qb_sc_bufs, geom, rank_groups=rank_groups)
+    wo_a = _unpack_wo_a(woa_vals_bufs, woa_sc_bufs, geom, rank_groups=rank_groups)
+    wo_b = _unpack_wo_b(wob_vals_bufs, wob_sc_bufs, geom, rank_groups=rank_groups)
     output = WOProjectionMXFP8Weights(
         wo_a=wo_a,
         wo_b=wo_b,
@@ -3123,25 +3601,58 @@ def reconstruct_ds41_attention_from_rank_shards(
     config_text: dict,
     *,
     max_shard_bytes: int | None = None,
+    rank_groups: tuple[int, ...] | None = None,
 ) -> tuple[GatheredDS41AttentionWeights, dict[str, int]]:
     """Pure tensor simulation of DS41 weight all-gather + auto-chunking across all ranks.
 
     Used by CPU unit tests to verify bit-exact reconstruction across arbitrary ``world_size``
-    (TP2/TP3/TP4) and arbitrary ``shard_capacity`` (e.g. 4096-chunk vs 7680-chunk).
+    (TP2/TP3/TP4), arbitrary ``shard_capacity`` (e.g. 4096-chunk vs 7680-chunk), and unpadded
+    rotated ``rank_groups`` (e.g. ``(3, 3, 2)``, ``(3, 2, 3)``, ``(2, 3, 3)``).
     Returns ``(reconstructed_weights, chunk_counts)``.
     """
     world = len(rank_sharded_attns)
     if world < 2:
         raise ValueError("weight reconstruction requires at least 2 ranks")
-    geom = DS41AttentionWeightGatherer._build_geometry(rank_sharded_attns[0], config_text, world)
+    geom = DS41AttentionWeightGatherer._build_geometry_from_layers(rank_sharded_attns, config_text, world)
     cap = (1 << 30) if max_shard_bytes is None else int(max_shard_bytes)
     plan = DS41AttentionWeightGatherer._compute_slice_plan(geom, cap)
     rank_views = [_extract_ds41_shard_views(attn, geom) for attn in rank_sharded_attns]
+    full_cols = (
+        geom.q_lora_rank,
+        geom.q_k_tiles * 512,
+        geom.group_width,
+        geom.wo_a_k_tiles * 512,
+        geom.local_o_cols,
+        geom.local_wo_b_k_tiles * 512,
+    )
 
     def _sim_gather(tensor_idx: int, slices: tuple[tuple[int, int], ...]) -> tuple[torch.Tensor, ...]:
         bufs = []
+        exp_cols = full_cols[tensor_idx]
         for r0, r1 in slices:
-            parts = [rv[tensor_idx][r0:r1].contiguous().view(torch.bfloat16) for rv in rank_views]
+            exp_rows = r1 - r0
+            parts = []
+            for rv in rank_views:
+                t = rv[tensor_idx]
+                if t.shape[0] >= r1 and t.shape[1] == exp_cols:
+                    chunk = t[r0:r1].contiguous()
+                elif rank_groups is not None:
+                    # Rotated unpacked gathers (gather_sync / _prepare_src_bf16) copy
+                    # short-rank slices 1D flat-packed at byte offset 0 and zero-fill the tail.
+                    chunk = torch.zeros((exp_rows, exp_cols), dtype=t.dtype, device=t.device)
+                    src_slice = t[r0:r1]
+                    src_bytes = src_slice.numel() * src_slice.element_size()
+                    if src_bytes > 0:
+                        chunk.view(torch.uint8).reshape(-1)[:src_bytes].copy_(
+                            src_slice.contiguous().view(torch.uint8).reshape(-1)
+                        )
+                else:
+                    chunk = torch.zeros((exp_rows, exp_cols), dtype=t.dtype, device=t.device)
+                    sr0 = min(r0, t.shape[0])
+                    sr1 = min(r1, t.shape[0])
+                    if sr1 > sr0:
+                        chunk[:sr1 - sr0, :t.shape[1]].copy_(t[sr0:sr1])
+                parts.append(chunk.view(torch.bfloat16))
             bufs.append(torch.cat(parts, dim=0).contiguous())
         return tuple(bufs)
 
@@ -3152,7 +3663,14 @@ def reconstruct_ds41_attention_from_rank_shards(
     wob_vals_bufs = _sim_gather(4, plan["wob_vals"])
     wob_sc_bufs = _sim_gather(5, plan["wob_sc"])
     weights = _assemble_ds41_weights(
-        qb_vals_bufs, qb_sc_bufs, woa_vals_bufs, woa_sc_bufs, wob_vals_bufs, wob_sc_bufs, geom
+        qb_vals_bufs,
+        qb_sc_bufs,
+        woa_vals_bufs,
+        woa_sc_bufs,
+        wob_vals_bufs,
+        wob_sc_bufs,
+        geom,
+        rank_groups=rank_groups,
     )
     chunk_counts = {k: len(v) for k, v in plan.items()}
     return weights, chunk_counts
@@ -3164,12 +3682,15 @@ def reconstruct_ds41_attention_asymmetric_packed(
     *,
     split_woa: bool = True,
     poison_byte: int = 0xA5,
+    rank_groups: tuple[int, ...] | None = None,
 ) -> tuple[GatheredDS41AttentionWeights, dict[str, tuple[int, ...]]]:
     """Simulate asymmetric packed DMA AllGather across ranks with tail poisoning.
 
-    Compacts the last rank's live prefix, copies ONLY ``shard_bytes_per_rank[r]`` bytes per rank
-    into a poisoned (``poison_byte``) output buffer, and runs ``_copy_unpack_{qb_packed,wo_a,wob}``
-    with ``asym_last_rank=True`` to prove bit-exact reconstruction without touching padded tails.
+    When ``rank_groups`` is None, compacts the last rank's live prefix, copies ONLY
+    ``shard_bytes_per_rank[r]`` bytes per rank into a poisoned (``poison_byte``) output buffer,
+    and runs ``_copy_unpack_{qb_packed,wo_a,wob}`` with ``asym_last_rank=True``.
+    When ``rank_groups`` is provided (e.g. rotated unpadded ``(3, 3, 2)``, ``(3, 2, 3)``,
+    ``(2, 3, 3)``), copies each rank's exact unpadded bytes directly with zero compaction.
     """
     from b12x.gemm.wo_projection import WOProjectionMXFP8Weights
     from b12x.quantization.mxfp8 import MXFP8Rows
@@ -3177,15 +3698,22 @@ def reconstruct_ds41_attention_asymmetric_packed(
     world = len(rank_sharded_attns)
     if world < 2:
         raise ValueError("asymmetric weight reconstruction requires at least 2 ranks")
-    g = DS41AttentionWeightGatherer._build_geometry(rank_sharded_attns[0], config_text, world)
+    g = DS41AttentionWeightGatherer._build_geometry_from_layers(rank_sharded_attns, config_text, world)
     rank_views = [_extract_ds41_shard_views(attn, g) for attn in rank_sharded_attns]
     last_r = world - 1
     dev = rank_views[0][0].device
+    rg = (
+        _resolve_rank_groups(world, g.o_groups, g.local_groups, rank_groups)
+        if rank_groups is not None
+        else None
+    )
 
     def _sim_asym_gather(
-        per_rank_full: list[torch.Tensor], shard_bytes: tuple[int, ...], compact_spec: tuple | None
+        per_rank_full: list[torch.Tensor],
+        full_bytes: int,
+        shard_bytes: tuple[int, ...],
+        compact_spec: tuple | None,
     ) -> torch.Tensor:
-        full_bytes = per_rank_full[0].numel() * per_rank_full[0].element_size()
         out_u8 = torch.full((world, full_bytes), poison_byte, dtype=torch.uint8, device=dev)
         for r in range(world):
             src = per_rank_full[r]
@@ -3203,17 +3731,27 @@ def reconstruct_ds41_attention_asymmetric_packed(
     # 1. wq_b
     qb_full_v = g.local_q_rows * g.q_lora_rank
     qb_full_s = g.local_q_m_tiles * g.q_k_tiles * 512
-    last_q_rows = max(0, g.full_q_rows - last_r * g.local_q_rows)
-    last_q_mt = max(0, g.full_q_m_tiles - last_r * g.local_q_m_tiles)
-    qb_last_v = last_q_rows * g.q_lora_rank
-    qb_last_s = last_q_mt * g.q_k_tiles * 512
-    qb_asym = last_q_rows < g.local_q_rows
-    qb_sb = (qb_full_v + qb_full_s,) * last_r + (qb_last_v + qb_last_s,)
-    shard_bytes_map["qb"] = qb_sb
+    qb_full_bytes = qb_full_v + qb_full_s
     qb_packed_ranks = [_prepack_pair_u8(rv[0], rv[1]) for rv in rank_views]
-    qb_dst = _sim_asym_gather(
-        qb_packed_ranks, qb_sb, ("pair_prefix", qb_last_v, qb_full_v, qb_last_s) if qb_asym else None
-    )
+    if rg is not None:
+        rank_q_rows = _rank_units_from_groups(world, g.full_q_rows, g.local_q_rows, rg)
+        rank_q_mt = _rank_units_from_groups(world, g.full_q_m_tiles, g.local_q_m_tiles, rg)
+        qb_sb = tuple(
+            rank_q_rows[r] * g.q_lora_rank + rank_q_mt[r] * g.q_k_tiles * 512
+            for r in range(world)
+        )
+        qb_asym = any(b < qb_full_bytes for b in qb_sb)
+        qb_compact = None
+    else:
+        last_q_rows = max(0, g.full_q_rows - last_r * g.local_q_rows)
+        last_q_mt = max(0, g.full_q_m_tiles - last_r * g.local_q_m_tiles)
+        qb_last_v = last_q_rows * g.q_lora_rank
+        qb_last_s = last_q_mt * g.q_k_tiles * 512
+        qb_asym = last_q_rows < g.local_q_rows
+        qb_sb = (qb_full_bytes,) * last_r + (qb_last_v + qb_last_s,)
+        qb_compact = ("pair_prefix", qb_last_v, qb_full_v, qb_last_s) if qb_asym else None
+    shard_bytes_map["qb"] = qb_sb
+    qb_dst = _sim_asym_gather(qb_packed_ranks, qb_full_bytes, qb_sb, qb_compact)
     qb_vals_out = torch.empty((g.full_q_rows, g.q_lora_rank), dtype=torch.float8_e4m3fn, device=dev)
     qb_sc_out = torch.empty((1, g.full_q_m_tiles, g.q_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
     _copy_unpack_qb_packed(
@@ -3221,7 +3759,7 @@ def reconstruct_ds41_attention_asymmetric_packed(
         world=world, full_q_rows=g.full_q_rows, local_q_rows=g.local_q_rows,
         q_lora_rank=g.q_lora_rank, full_q_m_tiles=g.full_q_m_tiles,
         local_q_m_tiles=g.local_q_m_tiles, q_k_tiles=g.q_k_tiles,
-        asym_last_rank=qb_asym,
+        asym_last_rank=qb_asym, rank_groups=rg,
     )
     q_b = _mxfp8_from_parts(
         qb_vals_out, qb_sc_out,
@@ -3229,53 +3767,71 @@ def reconstruct_ds41_attention_asymmetric_packed(
     )
 
     # 2. wo_a (split w1_vals + woa_w2_all_sc, or unified packed woa)
-    last_groups = max(0, g.o_groups - last_r * g.local_groups)
-    woa_asym = last_groups < g.local_groups
     g_v = g.o_lora_rank * g.group_width
     g_s = g.wo_a_m_tiles * g.wo_a_k_tiles * 512
     woa_vals_out = torch.empty((g.o_groups, g.o_lora_rank, g.group_width), dtype=torch.float8_e4m3fn, device=dev)
     woa_sc_out = torch.empty((g.o_groups, g.wo_a_m_tiles, g.wo_a_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
     woa_packed_ranks = [_prepack_pair_u8(rv[2], rv[3]) for rv in rank_views]
     if split_woa and g.local_groups >= 2:
-        w2_groups = 1
-        w1_groups = g.local_groups - w2_groups
-        w1_v_bytes = w1_groups * g_v
-        w2_v_bytes = w2_groups * g_v
-        all_s_bytes = g.local_groups * g_s
-        last_w2_groups = max(0, last_groups - w1_groups)
-        last_w2_v = last_w2_groups * g_v
-        last_all_s = last_groups * g_s
-        w1_dst = _sim_asym_gather([p[:w1_v_bytes] for p in woa_packed_ranks], (w1_v_bytes,) * world, None)
-        w2_sb = (w2_v_bytes + all_s_bytes,) * last_r + (last_w2_v + last_all_s,)
-        shard_bytes_map["woa_w2_all_sc"] = w2_sb
-        w2_dst = _sim_asym_gather(
-            [p[w1_v_bytes:] for p in woa_packed_ranks],
-            w2_sb,
-            ("pair_prefix", last_w2_v, w2_v_bytes, last_all_s) if woa_asym else None,
+        if rg is not None:
+            w1_groups = min(min(rg), max(1, g.local_groups - 1))
+            w2_groups = g.local_groups - w1_groups
+            w1_v_bytes = w1_groups * g_v
+            w2_v_bytes = w2_groups * g_v
+            all_s_bytes = g.local_groups * g_s
+            w2_full_bytes = w2_v_bytes + all_s_bytes
+            w2_sb = tuple(max(0, rg[r] - w1_groups) * g_v + rg[r] * g_s for r in range(world))
+            woa_asym = any(b < w2_full_bytes for b in w2_sb)
+            w2_compact = None
+        else:
+            last_groups = max(0, g.o_groups - last_r * g.local_groups)
+            woa_asym = last_groups < g.local_groups
+            w2_groups = 1
+            w1_groups = g.local_groups - w2_groups
+            w1_v_bytes = w1_groups * g_v
+            w2_v_bytes = w2_groups * g_v
+            all_s_bytes = g.local_groups * g_s
+            w2_full_bytes = w2_v_bytes + all_s_bytes
+            last_w2_groups = max(0, last_groups - w1_groups)
+            last_w2_v = last_w2_groups * g_v
+            last_all_s = last_groups * g_s
+            w2_sb = (w2_full_bytes,) * last_r + (last_w2_v + last_all_s,)
+            w2_compact = ("pair_prefix", last_w2_v, w2_v_bytes, last_all_s) if woa_asym else None
+        w1_dst = _sim_asym_gather(
+            [p[:w1_v_bytes] for p in woa_packed_ranks], w1_v_bytes, (w1_v_bytes,) * world, None
         )
+        shard_bytes_map["woa_w2_all_sc"] = w2_sb
+        w2_dst = _sim_asym_gather([p[w1_v_bytes:] for p in woa_packed_ranks], w2_full_bytes, w2_sb, w2_compact)
         _copy_unpack_wo_a(
             (w1_dst,), (), (w2_dst,), (), woa_vals_out, woa_sc_out,
             world=world, o_groups=g.o_groups, local_groups=g.local_groups,
             w1_groups=w1_groups, w2_groups=w2_groups, o_lora_rank=g.o_lora_rank,
             group_width=g.group_width, wo_a_m_tiles=g.wo_a_m_tiles, wo_a_k_tiles=g.wo_a_k_tiles,
-            w1_packed=False, w2_packed=True, asym_last_rank=woa_asym,
+            w1_packed=False, w2_packed=True, asym_last_rank=woa_asym, rank_groups=rg,
         )
     else:
         full_v = g.local_groups * g_v
         full_s = g.local_groups * g_s
-        last_v = last_groups * g_v
-        last_s = last_groups * g_s
-        woa_sb = (full_v + full_s,) * last_r + (last_v + last_s,)
+        woa_full_bytes = full_v + full_s
+        if rg is not None:
+            woa_sb = tuple(rg[r] * (g_v + g_s) for r in range(world))
+            woa_asym = any(b < woa_full_bytes for b in woa_sb)
+            woa_compact = None
+        else:
+            last_groups = max(0, g.o_groups - last_r * g.local_groups)
+            woa_asym = last_groups < g.local_groups
+            last_v = last_groups * g_v
+            last_s = last_groups * g_s
+            woa_sb = (woa_full_bytes,) * last_r + (last_v + last_s,)
+            woa_compact = ("pair_prefix", last_v, full_v, last_s) if woa_asym else None
         shard_bytes_map["woa"] = woa_sb
-        woa_dst = _sim_asym_gather(
-            woa_packed_ranks, woa_sb, ("pair_prefix", last_v, full_v, last_s) if woa_asym else None
-        )
+        woa_dst = _sim_asym_gather(woa_packed_ranks, woa_full_bytes, woa_sb, woa_compact)
         _copy_unpack_wo_a(
             (woa_dst,), (), (), (), woa_vals_out, woa_sc_out,
             world=world, o_groups=g.o_groups, local_groups=g.local_groups,
             w1_groups=g.local_groups, w2_groups=0, o_lora_rank=g.o_lora_rank,
             group_width=g.group_width, wo_a_m_tiles=g.wo_a_m_tiles, wo_a_k_tiles=g.wo_a_k_tiles,
-            w1_packed=True, w2_packed=False, asym_last_rank=woa_asym,
+            w1_packed=True, w2_packed=False, asym_last_rank=woa_asym, rank_groups=rg,
         )
     wo_a = MXFP8Rows(
         values=woa_vals_out.permute(1, 2, 0),
@@ -3285,22 +3841,33 @@ def reconstruct_ds41_attention_asymmetric_packed(
     )
 
     # 3. wo_b
-    last_o_cols = max(0, g.full_o_cols - last_r * g.local_o_cols)
-    last_k_tiles = max(0, g.full_wo_b_k_tiles - last_r * g.local_wo_b_k_tiles)
-    wob_asym = last_o_cols < g.local_o_cols
     wob_full_v = g.hidden_size * g.local_o_cols
     wob_full_s = g.wo_b_m_tiles * g.local_wo_b_k_tiles * 512
-    wob_last_v = g.hidden_size * last_o_cols
-    wob_last_s = g.wo_b_m_tiles * last_k_tiles * 512
-    wob_sb = (wob_full_v + wob_full_s,) * last_r + (wob_last_v + wob_last_s,)
-    shard_bytes_map["wob"] = wob_sb
+    wob_full_bytes = wob_full_v + wob_full_s
     wob_packed_ranks = [_prepack_pair_u8(rv[4], rv[5]) for rv in rank_views]
-    wob_dst = _sim_asym_gather(
-        wob_packed_ranks,
-        wob_sb,
-        ("wob", g.hidden_size, g.local_o_cols, last_o_cols,
-         g.wo_b_m_tiles, g.local_wo_b_k_tiles, last_k_tiles) if wob_asym else None,
-    )
+    if rg is not None:
+        rank_o_cols = _rank_units_from_groups(world, g.full_o_cols, g.local_o_cols, rg)
+        rank_kt = _rank_units_from_groups(world, g.full_wo_b_k_tiles, g.local_wo_b_k_tiles, rg)
+        wob_sb = tuple(
+            g.hidden_size * rank_o_cols[r] + g.wo_b_m_tiles * rank_kt[r] * 512
+            for r in range(world)
+        )
+        wob_asym = any(b < wob_full_bytes for b in wob_sb)
+        wob_compact = None
+    else:
+        last_o_cols = max(0, g.full_o_cols - last_r * g.local_o_cols)
+        last_k_tiles = max(0, g.full_wo_b_k_tiles - last_r * g.local_wo_b_k_tiles)
+        wob_asym = last_o_cols < g.local_o_cols
+        wob_last_v = g.hidden_size * last_o_cols
+        wob_last_s = g.wo_b_m_tiles * last_k_tiles * 512
+        wob_sb = (wob_full_bytes,) * last_r + (wob_last_v + wob_last_s,)
+        wob_compact = (
+            ("wob", g.hidden_size, g.local_o_cols, last_o_cols,
+             g.wo_b_m_tiles, g.local_wo_b_k_tiles, last_k_tiles)
+            if wob_asym else None
+        )
+    shard_bytes_map["wob"] = wob_sb
+    wob_dst = _sim_asym_gather(wob_packed_ranks, wob_full_bytes, wob_sb, wob_compact)
     wob_vals_out = torch.empty((g.hidden_size, g.full_o_cols), dtype=torch.float8_e4m3fn, device=dev)
     wob_sc_out = torch.empty((1, g.wo_b_m_tiles, g.full_wo_b_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
     _copy_unpack_wob(
@@ -3308,7 +3875,7 @@ def reconstruct_ds41_attention_asymmetric_packed(
         world=world, hidden_size=g.hidden_size, local_o_cols=g.local_o_cols,
         full_o_cols=g.full_o_cols, wo_b_m_tiles=g.wo_b_m_tiles,
         local_wo_b_k_tiles=g.local_wo_b_k_tiles, full_wo_b_k_tiles=g.full_wo_b_k_tiles,
-        packed=True, asym_last_rank=wob_asym,
+        packed=True, asym_last_rank=wob_asym, rank_groups=rg,
     )
     wo_b = MXFP8Rows(
         values=wob_vals_out,
@@ -3331,6 +3898,7 @@ def reconstruct_ds41_attention_scratch_views(
     *,
     asym: bool = True,
     poison_byte: int = 0x5A,
+    rank_groups: tuple[int, ...] | None = None,
 ) -> GatheredDS41AttentionWeights:
     """Pure tensor simulation of zero-copy DMA scratch-views unpack with disjoint rank buffers."""
     from b12x.gemm.wo_projection import WOProjectionMXFP8Weights
@@ -3339,15 +3907,22 @@ def reconstruct_ds41_attention_scratch_views(
     world = len(rank_sharded_attns)
     if world < 2:
         raise ValueError("scratch-views weight reconstruction requires at least 2 ranks")
-    g = DS41AttentionWeightGatherer._build_geometry(rank_sharded_attns[0], config_text, world)
+    g = DS41AttentionWeightGatherer._build_geometry_from_layers(rank_sharded_attns, config_text, world)
     rank_views = [_extract_ds41_shard_views(attn, g) for attn in rank_sharded_attns]
     last_r = world - 1
     dev = rank_views[0][0].device
+    rg = (
+        _resolve_rank_groups(world, g.o_groups, g.local_groups, rank_groups)
+        if rank_groups is not None
+        else None
+    )
 
     def _sim_views(
-        per_rank_full: list[torch.Tensor], shard_bytes: tuple[int, ...], compact_spec: tuple | None
+        per_rank_full: list[torch.Tensor],
+        full_bytes: int,
+        shard_bytes: tuple[int, ...],
+        compact_spec: tuple | None,
     ) -> tuple[torch.Tensor, ...]:
-        full_bytes = per_rank_full[0].numel() * per_rank_full[0].element_size()
         views = []
         for r in range(world):
             src = per_rank_full[r]
@@ -3365,21 +3940,34 @@ def reconstruct_ds41_attention_scratch_views(
     # 1. wq_b
     qb_full_v = g.local_q_rows * g.q_lora_rank
     qb_full_s = g.local_q_m_tiles * g.q_k_tiles * 512
-    last_q_rows = max(0, g.full_q_rows - last_r * g.local_q_rows)
-    last_q_mt = max(0, g.full_q_m_tiles - last_r * g.local_q_m_tiles)
-    qb_last_v = last_q_rows * g.q_lora_rank
-    qb_last_s = last_q_mt * g.q_k_tiles * 512
-    qb_asym = asym and (last_q_rows < g.local_q_rows)
-    qb_sb = ((qb_full_v + qb_full_s,) * last_r + (qb_last_v + qb_last_s,)) if qb_asym else ((qb_full_v + qb_full_s,) * world)
+    qb_full_bytes = qb_full_v + qb_full_s
     qb_packed_ranks = [_prepack_pair_u8(rv[0], rv[1]) for rv in rank_views]
-    qb_views = _sim_views(qb_packed_ranks, qb_sb, ("pair_prefix", qb_last_v, qb_full_v, qb_last_s) if qb_asym else None)
+    if rg is not None:
+        rank_q_rows = _rank_units_from_groups(world, g.full_q_rows, g.local_q_rows, rg)
+        rank_q_mt = _rank_units_from_groups(world, g.full_q_m_tiles, g.local_q_m_tiles, rg)
+        qb_sb = tuple(
+            rank_q_rows[r] * g.q_lora_rank + rank_q_mt[r] * g.q_k_tiles * 512
+            for r in range(world)
+        )
+        qb_asym = any(b < qb_full_bytes for b in qb_sb)
+        qb_compact = None
+    else:
+        last_q_rows = max(0, g.full_q_rows - last_r * g.local_q_rows)
+        last_q_mt = max(0, g.full_q_m_tiles - last_r * g.local_q_m_tiles)
+        qb_last_v = last_q_rows * g.q_lora_rank
+        qb_last_s = last_q_mt * g.q_k_tiles * 512
+        qb_asym = asym and (last_q_rows < g.local_q_rows)
+        qb_sb = ((qb_full_bytes,) * last_r + (qb_last_v + qb_last_s,)) if qb_asym else ((qb_full_bytes,) * world)
+        qb_compact = ("pair_prefix", qb_last_v, qb_full_v, qb_last_s) if qb_asym else None
+    qb_views = _sim_views(qb_packed_ranks, qb_full_bytes, qb_sb, qb_compact)
     qb_vals_out = torch.empty((g.full_q_rows, g.q_lora_rank), dtype=torch.float8_e4m3fn, device=dev)
     qb_sc_out = torch.empty((1, g.full_q_m_tiles, g.q_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
     _copy_unpack_qb_views(
         qb_views, qb_vals_out, qb_sc_out,
         world=world, full_q_rows=g.full_q_rows, local_q_rows=g.local_q_rows,
         q_lora_rank=g.q_lora_rank, full_q_m_tiles=g.full_q_m_tiles,
-        local_q_m_tiles=g.local_q_m_tiles, q_k_tiles=g.q_k_tiles, asym_last_rank=qb_asym,
+        local_q_m_tiles=g.local_q_m_tiles, q_k_tiles=g.q_k_tiles,
+        asym_last_rank=qb_asym, rank_groups=rg,
     )
     q_b = _mxfp8_from_parts(
         qb_vals_out, qb_sc_out,
@@ -3391,20 +3979,28 @@ def reconstruct_ds41_attention_scratch_views(
     g_s = g.wo_a_m_tiles * g.wo_a_k_tiles * 512
     full_v = g.local_groups * g_v
     full_s = g.local_groups * g_s
-    last_groups = max(0, g.o_groups - last_r * g.local_groups)
-    last_v = last_groups * g_v
-    last_s = last_groups * g_s
-    woa_asym = asym and (last_groups < g.local_groups)
-    woa_sb = ((full_v + full_s,) * last_r + (last_v + last_s,)) if woa_asym else ((full_v + full_s,) * world)
+    woa_full_bytes = full_v + full_s
     woa_packed_ranks = [_prepack_pair_u8(rv[2], rv[3]) for rv in rank_views]
-    woa_views = _sim_views(woa_packed_ranks, woa_sb, ("pair_prefix", last_v, full_v, last_s) if woa_asym else None)
+    if rg is not None:
+        woa_sb = tuple(rg[r] * (g_v + g_s) for r in range(world))
+        woa_asym = any(b < woa_full_bytes for b in woa_sb)
+        woa_compact = None
+    else:
+        last_groups = max(0, g.o_groups - last_r * g.local_groups)
+        last_v = last_groups * g_v
+        last_s = last_groups * g_s
+        woa_asym = asym and (last_groups < g.local_groups)
+        woa_sb = ((woa_full_bytes,) * last_r + (last_v + last_s,)) if woa_asym else ((woa_full_bytes,) * world)
+        woa_compact = ("pair_prefix", last_v, full_v, last_s) if woa_asym else None
+    woa_views = _sim_views(woa_packed_ranks, woa_full_bytes, woa_sb, woa_compact)
     woa_vals_out = torch.empty((g.o_groups, g.o_lora_rank, g.group_width), dtype=torch.float8_e4m3fn, device=dev)
     woa_sc_out = torch.empty((g.o_groups, g.wo_a_m_tiles, g.wo_a_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
     _copy_unpack_woa_views(
         woa_views, woa_vals_out, woa_sc_out,
         world=world, o_groups=g.o_groups, local_groups=g.local_groups,
         o_lora_rank=g.o_lora_rank, group_width=g.group_width,
-        wo_a_m_tiles=g.wo_a_m_tiles, wo_a_k_tiles=g.wo_a_k_tiles, asym_last_rank=woa_asym,
+        wo_a_m_tiles=g.wo_a_m_tiles, wo_a_k_tiles=g.wo_a_k_tiles,
+        asym_last_rank=woa_asym, rank_groups=rg,
     )
     wo_a = MXFP8Rows(
         values=woa_vals_out.permute(1, 2, 0),
@@ -3414,20 +4010,32 @@ def reconstruct_ds41_attention_scratch_views(
     )
 
     # 3. wo_b
-    last_o_cols = max(0, g.full_o_cols - last_r * g.local_o_cols)
-    last_k_tiles = max(0, g.full_wo_b_k_tiles - last_r * g.local_wo_b_k_tiles)
-    wob_asym = asym and (last_o_cols < g.local_o_cols)
     wob_full_v = g.hidden_size * g.local_o_cols
     wob_full_s = g.wo_b_m_tiles * g.local_wo_b_k_tiles * 512
-    wob_last_v = g.hidden_size * last_o_cols
-    wob_last_s = g.wo_b_m_tiles * last_k_tiles * 512
-    wob_sb = ((wob_full_v + wob_full_s,) * last_r + (wob_last_v + wob_last_s,)) if wob_asym else ((wob_full_v + wob_full_s,) * world)
+    wob_full_bytes = wob_full_v + wob_full_s
     wob_packed_ranks = [_prepack_pair_u8(rv[4], rv[5]) for rv in rank_views]
-    wob_views = _sim_views(
-        wob_packed_ranks, wob_sb,
-        ("wob", g.hidden_size, g.local_o_cols, last_o_cols,
-         g.wo_b_m_tiles, g.local_wo_b_k_tiles, last_k_tiles) if wob_asym else None,
-    )
+    if rg is not None:
+        rank_o_cols = _rank_units_from_groups(world, g.full_o_cols, g.local_o_cols, rg)
+        rank_kt = _rank_units_from_groups(world, g.full_wo_b_k_tiles, g.local_wo_b_k_tiles, rg)
+        wob_sb = tuple(
+            g.hidden_size * rank_o_cols[r] + g.wo_b_m_tiles * rank_kt[r] * 512
+            for r in range(world)
+        )
+        wob_asym = any(b < wob_full_bytes for b in wob_sb)
+        wob_compact = None
+    else:
+        last_o_cols = max(0, g.full_o_cols - last_r * g.local_o_cols)
+        last_k_tiles = max(0, g.full_wo_b_k_tiles - last_r * g.local_wo_b_k_tiles)
+        wob_asym = asym and (last_o_cols < g.local_o_cols)
+        wob_last_v = g.hidden_size * last_o_cols
+        wob_last_s = g.wo_b_m_tiles * last_k_tiles * 512
+        wob_sb = ((wob_full_bytes,) * last_r + (wob_last_v + wob_last_s,)) if wob_asym else ((wob_full_bytes,) * world)
+        wob_compact = (
+            ("wob", g.hidden_size, g.local_o_cols, last_o_cols,
+             g.wo_b_m_tiles, g.local_wo_b_k_tiles, last_k_tiles)
+            if wob_asym else None
+        )
+    wob_views = _sim_views(wob_packed_ranks, wob_full_bytes, wob_sb, wob_compact)
     wob_vals_out = torch.empty((g.hidden_size, g.full_o_cols), dtype=torch.float8_e4m3fn, device=dev)
     wob_sc_out = torch.empty((1, g.wo_b_m_tiles, g.full_wo_b_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
     _copy_unpack_wob_views(
@@ -3435,7 +4043,7 @@ def reconstruct_ds41_attention_scratch_views(
         world=world, hidden_size=g.hidden_size, local_o_cols=g.local_o_cols,
         full_o_cols=g.full_o_cols, wo_b_m_tiles=g.wo_b_m_tiles,
         local_wo_b_k_tiles=g.local_wo_b_k_tiles, full_wo_b_k_tiles=g.full_wo_b_k_tiles,
-        asym_last_rank=wob_asym,
+        asym_last_rank=wob_asym, rank_groups=rg,
     )
     wo_b = MXFP8Rows(
         values=wob_vals_out,
@@ -3501,9 +4109,13 @@ class _BoundLayerSlot:
         "ev_qb_done",
         "ev_woa_done",
         "ev_woa_dma_done",
+        "qb_op",
+        "woa_op",
+        "woa_w2_op",
         "wob_op",
         "phased_wob_op",
         "has_precompacted_wob",
+        "rank_groups",
     )
 
     def __init__(
@@ -3518,9 +4130,13 @@ class _BoundLayerSlot:
         ev_qb_done: StreamEventSlot,
         ev_woa_done: StreamEventSlot,
         ev_woa_dma_done: StreamEventSlot,
+        qb_op: _WeightGatherOp | None = None,
+        woa_op: _WeightGatherOp | None = None,
+        woa_w2_op: _WeightGatherOp | None = None,
         wob_op: _WeightGatherOp | None = None,
         phased_wob_op: _WeightGatherOp | None = None,
         has_precompacted_wob: bool = False,
+        rank_groups: tuple[int, ...] | None = None,
         rebase: bool = False,
     ):
         self.views = tuple(rebase_view(t) for t in views) if rebase else tuple(views)
@@ -3532,9 +4148,13 @@ class _BoundLayerSlot:
         self.ev_qb_done = ev_qb_done
         self.ev_woa_done = ev_woa_done
         self.ev_woa_dma_done = ev_woa_dma_done
+        self.qb_op = qb_op
+        self.woa_op = woa_op
+        self.woa_w2_op = woa_w2_op
         self.wob_op = wob_op
         self.phased_wob_op = phased_wob_op
         self.has_precompacted_wob = bool(has_precompacted_wob)
+        self.rank_groups = None if rank_groups is None else tuple(int(x) for x in rank_groups)
 
     def rebased(self) -> "_BoundLayerSlot":
         """Return a shallow copy whose tensor views are rebased to ``storage_offset=0``."""
@@ -3548,9 +4168,13 @@ class _BoundLayerSlot:
             ev_qb_done=self.ev_qb_done,
             ev_woa_done=self.ev_woa_done,
             ev_woa_dma_done=self.ev_woa_dma_done,
+            qb_op=self.qb_op,
+            woa_op=self.woa_op,
+            woa_w2_op=self.woa_w2_op,
             wob_op=self.wob_op,
             phased_wob_op=self.phased_wob_op,
             has_precompacted_wob=self.has_precompacted_wob,
+            rank_groups=self.rank_groups,
             rebase=True,
         )
 
@@ -3582,7 +4206,15 @@ class DS41AttentionWeightGatherer:
     out_cur_woa: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @staticmethod
-    def _build_geometry(attn: dict[str, object], config_text: dict, world_size: int) -> _DS41Geometry:
+    def _build_geometry_from_layers(
+        layer_weights: list[dict[str, object]],
+        config_text: dict,
+        world_size: int,
+        *,
+        rank_groups_per_layer: tuple[tuple[int, ...], ...] | None = None,
+    ) -> _DS41Geometry:
+        if not layer_weights:
+            raise ValueError("DS41 attention weight gather requires at least one encoder layer")
         num_heads = int(config_text["num_attention_heads"])
         head_dim = int(config_text["head_dim"])
         q_lora_rank = int(config_text["q_lora_rank"])
@@ -3594,41 +4226,79 @@ class DS41AttentionWeightGatherer:
         group_width = full_q_rows // o_groups
         full_o_cols = o_groups * o_lora_rank
 
-        qb = attn["q_b"]
-        out = attn["output"]
-        if not _is_mxfp8_weight(qb) or not _is_wo_mxfp8_weights(out):
-            raise ValueError("DS41 weight gather requires MXFP8LinearWeight q_b and WOProjectionMXFP8Weights output")
-        local_q_rows, k_q = int(qb.weight.values.shape[0]), int(qb.weight.values.shape[1])
-        if k_q != q_lora_rank or local_q_rows % 128 != 0 or world_size * local_q_rows < full_q_rows:
+        if rank_groups_per_layer is not None:
+            if len(rank_groups_per_layer) != len(layer_weights):
+                raise ValueError(
+                    f"rank_groups_per_layer length {len(rank_groups_per_layer)} != "
+                    f"layer_weights length {len(layer_weights)}"
+                )
+            for idx, rg in enumerate(rank_groups_per_layer):
+                if len(rg) != world_size or sum(rg) != o_groups or any(g <= 0 for g in rg):
+                    raise ValueError(
+                        f"invalid rank_groups {rg!r} at layer {idx} for world_size={world_size}, o_groups={o_groups}"
+                    )
+            local_groups = max(max(rg) for rg in rank_groups_per_layer)
+            for idx, rg in enumerate(rank_groups_per_layer):
+                _resolve_short_rank(tuple(int(g) for g in rg), local_groups)
+        else:
+            local_groups = max(int(attn["output"].groups) for attn in layer_weights)
+
+        local_q_rows = local_groups * group_width
+        local_o_cols = local_groups * o_lora_rank
+        if local_q_rows % 128 != 0 or world_size * local_q_rows < full_q_rows:
             raise ValueError(
-                f"DS41 q_b shard shape {tuple(qb.weight.values.shape)} incompatible with "
+                f"DS41 max local_q_rows={local_q_rows} incompatible with "
                 f"full ({full_q_rows}, {q_lora_rank}) at world_size={world_size}"
             )
-        local_groups = int(out.groups)
-        local_o_cols = local_groups * o_lora_rank
-        if (
-            int(out.group_width) != group_width
-            or int(out.rank) != o_lora_rank
-            or int(out.hidden) != hidden_size
-            or world_size * local_groups < o_groups
-            or tuple(out.wo_b.values.shape) != (hidden_size, local_o_cols)
-        ):
+        if world_size * local_groups < o_groups:
             raise ValueError(
-                f"DS41 output shard geometry (groups={local_groups}, width={out.group_width}, "
-                f"rank={out.rank}, hidden={out.hidden}) incompatible with world_size={world_size}"
+                f"DS41 max local_groups={local_groups} incompatible with o_groups={o_groups} at world_size={world_size}"
             )
-        local_q_m_tiles = local_q_rows // 128
         q_k_tiles = q_lora_rank // 128
         wo_a_m_tiles = o_lora_rank // 128
         wo_a_k_tiles = group_width // 128
         wo_b_m_tiles = hidden_size // 128
+        for idx, attn in enumerate(layer_weights):
+            qb = attn["q_b"]
+            out = attn["output"]
+            if not _is_mxfp8_weight(qb) or not _is_wo_mxfp8_weights(out):
+                raise ValueError("DS41 weight gather requires MXFP8LinearWeight q_b and WOProjectionMXFP8Weights output")
+            lg = int(out.groups)
+            if lg <= 0 or lg > local_groups:
+                raise ValueError(
+                    f"DS41 layer {idx} output groups={lg} outside [1, {local_groups}]"
+                )
+            exp_q_rows = lg * group_width
+            exp_o_cols = lg * o_lora_rank
+            if (
+                tuple(qb.weight.values.shape) != (exp_q_rows, q_lora_rank)
+                or exp_q_rows % 128 != 0
+            ):
+                raise ValueError(
+                    f"DS41 layer {idx} q_b shard shape {tuple(qb.weight.values.shape)} incompatible with "
+                    f"expected ({exp_q_rows}, {q_lora_rank})"
+                )
+            if (
+                int(out.group_width) != group_width
+                or int(out.rank) != o_lora_rank
+                or int(out.hidden) != hidden_size
+                or tuple(out.wo_b.values.shape) != (hidden_size, exp_o_cols)
+            ):
+                raise ValueError(
+                    f"DS41 layer {idx} output shard geometry (groups={lg}, width={out.group_width}, "
+                    f"rank={out.rank}, hidden={out.hidden}) incompatible with world_size={world_size}"
+                )
+            lg_q_mt = exp_q_rows // 128
+            lg_wob_kt = exp_o_cols // 128
+            if tuple(qb.weight.scale_mma.shape) != (32, 4, lg_q_mt, 4, q_k_tiles, 1):
+                raise ValueError(f"unexpected q_b.scale_mma shape {tuple(qb.weight.scale_mma.shape)}")
+            if tuple(out.wo_a.scale_mma.shape) != (32, 4, wo_a_m_tiles, 4, wo_a_k_tiles, lg):
+                raise ValueError(f"unexpected wo_a.scale_mma shape {tuple(out.wo_a.scale_mma.shape)}")
+            if tuple(out.wo_b.scale_mma.shape) != (32, 4, wo_b_m_tiles, 4, lg_wob_kt, 1):
+                raise ValueError(f"unexpected wo_b.scale_mma shape {tuple(out.wo_b.scale_mma.shape)}")
+
+        local_q_m_tiles = local_q_rows // 128
         local_wo_b_k_tiles = local_o_cols // 128
-        if tuple(qb.weight.scale_mma.shape) != (32, 4, local_q_m_tiles, 4, q_k_tiles, 1):
-            raise ValueError(f"unexpected q_b.scale_mma shape {tuple(qb.weight.scale_mma.shape)}")
-        if tuple(out.wo_a.scale_mma.shape) != (32, 4, wo_a_m_tiles, 4, wo_a_k_tiles, local_groups):
-            raise ValueError(f"unexpected wo_a.scale_mma shape {tuple(out.wo_a.scale_mma.shape)}")
-        if tuple(out.wo_b.scale_mma.shape) != (32, 4, wo_b_m_tiles, 4, local_wo_b_k_tiles, 1):
-            raise ValueError(f"unexpected wo_b.scale_mma shape {tuple(out.wo_b.scale_mma.shape)}")
         return _DS41Geometry(
             world=int(world_size),
             num_heads=num_heads,
@@ -3651,8 +4321,12 @@ class DS41AttentionWeightGatherer:
             local_groups=local_groups,
             local_o_cols=local_o_cols,
             local_wo_b_k_tiles=local_wo_b_k_tiles,
-            sfb_k_replicated=bool(getattr(out, "sfb_k_replicated", False)),
+            sfb_k_replicated=bool(getattr(layer_weights[0]["output"], "sfb_k_replicated", False)),
         )
+
+    @staticmethod
+    def _build_geometry(attn: dict[str, object], config_text: dict, world_size: int) -> _DS41Geometry:
+        return DS41AttentionWeightGatherer._build_geometry_from_layers([attn], config_text, world_size)
 
     @staticmethod
     def _compute_slice_plan(geom: _DS41Geometry, max_shard_bytes: int) -> dict[str, tuple[tuple[int, int], ...]]:
@@ -3675,6 +4349,8 @@ class DS41AttentionWeightGatherer:
         config_text: dict,
         *,
         world_size: int,
+        rank: int | None = None,
+        rank_groups_per_layer: tuple[tuple[int, ...], ...] | None = None,
         runtime,
         coordinator,
         session,
@@ -3691,13 +4367,37 @@ class DS41AttentionWeightGatherer:
             raise ValueError("DS41 attention weight gather requires at least one encoder layer")
         self.policy = WeightGatherPolicy.from_policy(policy)
         self.world = int(world_size)
+        rt_rank = getattr(runtime, "rank", None)
+        self.rank: int | None = (
+            int(rank) if rank is not None else (int(rt_rank) if rt_rank is not None else None)
+        )
+        self._rank_groups_per_layer: tuple[tuple[int, ...], ...] | None = (
+            tuple(tuple(int(x) for x in rg) for rg in rank_groups_per_layer)
+            if rank_groups_per_layer is not None
+            else None
+        )
+        self.has_rotated_groups: bool = self._rank_groups_per_layer is not None
         self.runtime = runtime
         self.device = device
         self.replicated_wob: dict[int, object] = dict(replicated_wob) if replicated_wob else {}
         self.all_wob_replicated: bool = bool(
             self.replicated_wob and all(i in self.replicated_wob for i in range(len(layer_weights)))
         )
-        self.geom = self._build_geometry(layer_weights[0], config_text, self.world)
+        self.geom = self._build_geometry_from_layers(
+            layer_weights,
+            config_text,
+            self.world,
+            rank_groups_per_layer=self._rank_groups_per_layer,
+        )
+        if self.has_rotated_groups and self.rank is not None:
+            for i, attn in enumerate(layer_weights):
+                exp_lg = self._rank_groups_per_layer[i][self.rank]
+                got_lg = int(attn["output"].groups)
+                if got_lg != exp_lg:
+                    raise ValueError(
+                        f"DS41 rotated layer {i} on rank {self.rank} has {got_lg} groups, "
+                        f"expected {exp_lg} from rank_groups={self._rank_groups_per_layer[i]}"
+                    )
         self.max_shard_bytes = _max_shard_bytes(runtime, self.world)
         self.slice_plan = self._compute_slice_plan(self.geom, self.max_shard_bytes)
         self.is_roce = runtime is not None and _roce(runtime)
@@ -3730,8 +4430,13 @@ class DS41AttentionWeightGatherer:
         # Rebalance 1 of local_groups `wo_a` groups from Window 1 to Window 2 when local_groups >= 2
         # (e.g., TP3 local_groups=3 -> 2 groups in Window 1 + 1 group in Window 2) so Window 1 stays
         # hidden behind FFN A even with faster MoE kernels.
-        self.woa_w2_groups = 1 if self.geom.local_groups >= 2 else 0
-        self.woa_w1_groups = self.geom.local_groups - self.woa_w2_groups
+        if self.has_rotated_groups and self.geom.local_groups >= 2:
+            min_rg = min(min(rg) for rg in self._rank_groups_per_layer)
+            self.woa_w1_groups = min(min_rg, max(1, self.geom.local_groups - 1))
+            self.woa_w2_groups = self.geom.local_groups - self.woa_w1_groups
+        else:
+            self.woa_w2_groups = 1 if self.geom.local_groups >= 2 else 0
+            self.woa_w1_groups = self.geom.local_groups - self.woa_w2_groups
         w1_vals_rows = self.woa_w1_groups * self.geom.o_lora_rank
         w2_vals_rows = self.woa_w2_groups * self.geom.o_lora_rank
         w1_sc_rows = self.woa_w1_groups * self.geom.wo_a_m_tiles
@@ -3946,7 +4651,7 @@ class DS41AttentionWeightGatherer:
             and caps.scratch_views
         )
         self._asym_specs: dict[str, tuple[tuple[int, ...], tuple]] = {}
-        if self.asym_enabled:
+        if self.asym_enabled and not self.has_rotated_groups:
             last_r = self.world - 1
             last_q_rows = max(0, g.full_q_rows - last_r * g.local_q_rows)
             last_q_m_tiles = max(0, g.full_q_m_tiles - last_r * g.local_q_m_tiles)
@@ -3999,7 +4704,11 @@ class DS41AttentionWeightGatherer:
                          g.wo_b_m_tiles, g.local_wo_b_k_tiles, last_k_tiles),
                     )
 
-        self._asym_packed_keys: set[str] = set(self._asym_specs)
+        self._asym_packed_keys: set[str] = (
+            {k for k in ("qb", "woa", "woa_w2_all_sc", "wob") if k in packed_specs}
+            if self.has_rotated_groups
+            else set(self._asym_specs)
+        )
         is_last_rank = getattr(runtime, "rank", -1) == (self.world - 1)
         # When runtime supports segmented PCIe DMA AllGather, pair_prefix keys
         # (`qb`, `woa`, `woa_w2_all_sc`) transmit `(vals[:last_v], sc[:last_s])` directly with
@@ -4025,6 +4734,9 @@ class DS41AttentionWeightGatherer:
         self._use_all_gather_to_dst = bool(
             self.wg_decouple_wob and caps.all_gather_to_dst
         )
+        self._direct_dst_targets_available = bool(
+            not self.is_roce and self.world != 16 and caps.direct_dst_targets
+        )
         self._direct_dst_wg_enabled = bool(self.policy.direct_dst_wg and caps.direct_dst_targets)
         self._unpack_evict_first = bool(self.policy.unpack_evict_first)
         self._asym_segmented_keys: set[str] = {
@@ -4032,14 +4744,26 @@ class DS41AttentionWeightGatherer:
             for pkey, (_, cspec) in self._asym_specs.items()
             if self.segmented_dma_enabled and cspec[0] == "pair_prefix"
         }
-        self._asym_compact_bytes: dict[str, int] = {
-            pkey: (
-                0
-                if pkey in self._asym_segmented_keys
-                else packed_specs[pkey][6][0] * packed_specs[pkey][6][1] * 2
-            )
-            for pkey in self._asym_packed_keys
-        }
+        can_direct_segment = bool(not self.is_roce and caps.segmented_all_gather)
+        self._asym_compact_bytes: dict[str, int] = (
+            {
+                pkey: (
+                    0
+                    if can_direct_segment
+                    else packed_specs[pkey][6][0] * packed_specs[pkey][6][1] * 2
+                )
+                for pkey in self._asym_packed_keys
+            }
+            if self.has_rotated_groups
+            else {
+                pkey: (
+                    0
+                    if pkey in self._asym_segmented_keys
+                    else packed_specs[pkey][6][0] * packed_specs[pkey][6][1] * 2
+                )
+                for pkey in self._asym_packed_keys
+            }
+        )
 
         for sh in src_shapes:
             self._get_or_create_op(sh, runtime=runtime, coordinator=coordinator, session=session, name=name)
@@ -4050,11 +4774,17 @@ class DS41AttentionWeightGatherer:
             for key, slices in self.window_slice_plan.items()
         }
         n_layers = len(layer_weights)
-        req_precompact_layers, wob_hiprio_compact = _precompact_wob_config(
-            self.policy.precompact_wob_mode, n_layers
-        )
+        if self.has_rotated_groups:
+            # Rotated ranks already hold unpadded slices (use_direct_segment=True), so there is
+            # no padding tail to precompact regardless of policy.precompact_wob_mode.
+            req_precompact_layers, wob_hiprio_compact = frozenset(), False
+        else:
+            req_precompact_layers, wob_hiprio_compact = _precompact_wob_config(
+                self.policy.precompact_wob_mode, n_layers
+            )
         can_precompact_wob = bool(
-            "wob" in self._asym_specs
+            not self.has_rotated_groups
+            and "wob" in self._asym_specs
             and "wob" in packed_specs
             and self.prepack_enabled
             and not self.is_roce
@@ -4074,38 +4804,87 @@ class DS41AttentionWeightGatherer:
             if can_precompact_wob
             else frozenset()
         )
-        self._wob_hiprio_compact = bool(wob_hiprio_compact and "wob" in self._asym_specs)
+        self._wob_hiprio_compact = bool(
+            not self.has_rotated_groups and wob_hiprio_compact and "wob" in self._asym_specs
+        )
 
         self._packed_ops: dict[str, tuple[int, int, int, int, int, int, _WeightGatherOp]] = {}
-        for pkey, (v_idx, v_r0, v_r1, s_idx, s_r0, s_r1, sh) in packed_specs.items():
-            if pkey in self._asym_specs:
-                shard_bytes, compact_spec = self._asym_specs[pkey]
-                op = self._get_or_create_op(
-                    sh,
-                    runtime=runtime,
-                    coordinator=coordinator,
-                    session=session,
-                    name=name,
-                    asym_tag=pkey,
-                    shard_bytes_per_rank=shard_bytes,
-                    compact_spec=compact_spec if is_last_rank else None,
-                    use_segmented_dma=pkey in self._asym_segmented_keys,
-                    use_all_gather_to_dst=bool(pkey == "woa" and self._use_all_gather_to_dst),
-                    hiprio_compact=bool(pkey == "wob" and self._wob_hiprio_compact),
-                )
-            elif pkey == "woa" and self._use_all_gather_to_dst:
-                op = self._get_or_create_op(
-                    sh,
-                    runtime=runtime,
-                    coordinator=coordinator,
-                    session=session,
-                    name=name,
-                    asym_tag="woa_dst",
-                    use_all_gather_to_dst=True,
-                )
-            else:
-                op = self._ops[sh]
-            self._packed_ops[pkey] = (v_idx, v_r0, v_r1, s_idx, s_r0, s_r1, op)
+        self._rot_ops: dict[tuple[str, tuple[int, ...]], _WeightGatherOp] = {}
+        if self.has_rotated_groups:
+            g_v_bytes = g.o_lora_rank * g.group_width
+            g_s_bytes = g.wo_a_m_tiles * g.wo_a_k_tiles * 512
+            for rg in dict.fromkeys(self._rank_groups_per_layer):
+                tag = "_".join(str(x) for x in rg)
+                rank_q_rows = _rank_units_from_groups(self.world, g.full_q_rows, g.local_q_rows, rg)
+                rank_q_mt = _rank_units_from_groups(self.world, g.full_q_m_tiles, g.local_q_m_tiles, rg)
+                rank_o_cols = _rank_units_from_groups(self.world, g.full_o_cols, g.local_o_cols, rg)
+                rank_kt = _rank_units_from_groups(self.world, g.full_wo_b_k_tiles, g.local_wo_b_k_tiles, rg)
+                rot_sb = {
+                    "qb": tuple(
+                        rank_q_rows[r] * g.q_lora_rank + rank_q_mt[r] * g.q_k_tiles * 512
+                        for r in range(self.world)
+                    ),
+                    "woa": tuple(rg[r] * (g_v_bytes + g_s_bytes) for r in range(self.world)),
+                    "woa_w2_all_sc": tuple(
+                        max(0, rg[r] - self.woa_w1_groups) * g_v_bytes + rg[r] * g_s_bytes
+                        for r in range(self.world)
+                    ),
+                    "wob": tuple(
+                        g.hidden_size * rank_o_cols[r] + g.wo_b_m_tiles * rank_kt[r] * 512
+                        for r in range(self.world)
+                    ),
+                }
+                for pkey, sb in rot_sb.items():
+                    if pkey not in packed_specs:
+                        continue
+                    sh = packed_specs[pkey][6]
+                    self._rot_ops[(pkey, rg)] = self._get_or_create_op(
+                        sh,
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=name,
+                        asym_tag=f"{pkey}_rg_{tag}",
+                        shard_bytes_per_rank=sb,
+                        compact_spec=None,
+                        use_direct_segment=can_direct_segment,
+                        use_all_gather_to_dst=bool(pkey == "woa" and self._use_all_gather_to_dst),
+                        rank_groups=rg,
+                    )
+            first_rg = self._rank_groups_per_layer[0]
+            for pkey, (v_idx, v_r0, v_r1, s_idx, s_r0, s_r1, sh) in packed_specs.items():
+                op = self._rot_ops.get((pkey, first_rg), self._ops[sh])
+                self._packed_ops[pkey] = (v_idx, v_r0, v_r1, s_idx, s_r0, s_r1, op)
+        else:
+            for pkey, (v_idx, v_r0, v_r1, s_idx, s_r0, s_r1, sh) in packed_specs.items():
+                if pkey in self._asym_specs:
+                    shard_bytes, compact_spec = self._asym_specs[pkey]
+                    op = self._get_or_create_op(
+                        sh,
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=name,
+                        asym_tag=pkey,
+                        shard_bytes_per_rank=shard_bytes,
+                        compact_spec=compact_spec if is_last_rank else None,
+                        use_segmented_dma=pkey in self._asym_segmented_keys,
+                        use_all_gather_to_dst=bool(pkey == "woa" and self._use_all_gather_to_dst),
+                        hiprio_compact=bool(pkey == "wob" and self._wob_hiprio_compact),
+                    )
+                elif pkey == "woa" and self._use_all_gather_to_dst:
+                    op = self._get_or_create_op(
+                        sh,
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=name,
+                        asym_tag="woa_dst",
+                        use_all_gather_to_dst=True,
+                    )
+                else:
+                    op = self._ops[sh]
+                self._packed_ops[pkey] = (v_idx, v_r0, v_r1, s_idx, s_r0, s_r1, op)
         # Zero-SM direct-dst ``wo_a`` gather (all_gather_to_dst) allows
         # launching ``wo_a`` ahead of ``cr_mlp_0`` during saturated MoE_W4A8 without SM stalls.
         self.supports_zero_sm_wo_a = bool(
@@ -4113,8 +4892,13 @@ class DS41AttentionWeightGatherer:
             and "woa" in self._packed_ops
             and self.prepack_enabled
         )
-        # In phased `start_wo`, use asymmetric `wob` compaction when `policy.asym_wob_phased` is enabled.
-        self._phased_wob_asym = bool("wob" in self._asym_packed_keys and self.policy.asym_wob_phased)
+        # In phased `start_wo`, use asymmetric `wob` compaction when `policy.asym_wob_phased` is enabled
+        # (and always for rotated unpadded shards where every rank already sends its exact bytes).
+        self._phased_wob_asym = bool(
+            ("wob" in packed_specs)
+            if self.has_rotated_groups
+            else ("wob" in self._asym_packed_keys and self.policy.asym_wob_phased)
+        )
         if "wob" in packed_specs:
             self._phased_wob_op = (
                 self._packed_ops["wob"][6]
@@ -4178,11 +4962,33 @@ class DS41AttentionWeightGatherer:
                 ev_qb_done=self._ev_qb_done[i],
                 ev_woa_done=self._ev_woa_done[i],
                 ev_woa_dma_done=self._ev_woa_dma_done[i],
-                wob_op=self._precompacted_wob_ops.get(i),
+                qb_op=(
+                    self._rot_ops.get(("qb", self._rank_groups_per_layer[i]))
+                    if self.has_rotated_groups
+                    else None
+                ),
+                woa_op=(
+                    self._rot_ops.get(("woa", self._rank_groups_per_layer[i]))
+                    if self.has_rotated_groups
+                    else None
+                ),
+                woa_w2_op=(
+                    self._rot_ops.get(("woa_w2_all_sc", self._rank_groups_per_layer[i]))
+                    if self.has_rotated_groups
+                    else None
+                ),
+                wob_op=(
+                    self._rot_ops.get(("wob", self._rank_groups_per_layer[i]))
+                    if self.has_rotated_groups
+                    else self._precompacted_wob_ops.get(i)
+                ),
                 phased_wob_op=(
-                    self._precompacted_wob_ops.get(i) if self._phased_wob_asym else None
+                    self._rot_ops.get(("wob", self._rank_groups_per_layer[i]))
+                    if self.has_rotated_groups
+                    else (self._precompacted_wob_ops.get(i) if self._phased_wob_asym else None)
                 ),
                 has_precompacted_wob=(i in self._precompacted_wob_ops),
+                rank_groups=(self._rank_groups_per_layer[i] if self.has_rotated_groups else None),
             )
             for i in range(n_layers)
         )
@@ -4232,16 +5038,25 @@ class DS41AttentionWeightGatherer:
         shard_bytes_per_rank: tuple[int, ...] | None = None,
         compact_spec: tuple | None = None,
         use_segmented_dma: bool = False,
+        use_direct_segment: bool = False,
         use_all_gather_to_dst: bool = False,
         precompacted_src: torch.Tensor | None = None,
         hiprio_compact: bool = False,
+        rank_groups: tuple[int, ...] | None = None,
     ) -> _WeightGatherOp:
         op_key = src_shape if asym_tag is None else (src_shape, asym_tag)
         if op_key in self._ops:
             return self._ops[op_key]
         dst_shape = (src_shape[0] * self.world, src_shape[1])
         if self._roce_gather is not None:
-            op = _WeightGatherOp(self._roce_gather, src_shape, dst_shape)
+            op = _WeightGatherOp(
+                self._roce_gather,
+                src_shape,
+                dst_shape,
+                shard_bytes_per_rank=shard_bytes_per_rank,
+                use_direct_segment=False,
+                rank_groups=rank_groups,
+            )
             self._ops[op_key] = op
             return op
         gather = self._gathers_by_shape.get(src_shape)
@@ -4269,12 +5084,14 @@ class DS41AttentionWeightGatherer:
             shard_bytes_per_rank=shard_bytes_per_rank,
             compact_spec=compact_spec,
             use_segmented_dma=use_segmented_dma,
+            use_direct_segment=use_direct_segment,
             use_all_gather_to_dst=use_all_gather_to_dst,
             precompacted_src=precompacted_src,
             hiprio_compact=hiprio_compact,
             direct_dst_wg=self._direct_dst_wg_enabled,
             unpack_evict_first=self._unpack_evict_first,
             vec_unpack_views3=self.policy.vec_unpack_views3,
+            rank_groups=rank_groups,
         )
         self._ops[op_key] = op
         return op
@@ -4333,6 +5150,21 @@ class DS41AttentionWeightGatherer:
             out_cur_woa=out_cur_woa,
         )
 
+    def _qb_op_for_layer(self, layer_index: int) -> _WeightGatherOp:
+        """Return the ``qb`` gather op for ``layer_index``."""
+        slot = self._layer_slot(layer_index)
+        return slot.qb_op if slot.qb_op is not None else self._packed_ops["qb"][6]
+
+    def _woa_op_for_layer(self, layer_index: int) -> _WeightGatherOp:
+        """Return the ``woa`` gather op for ``layer_index``."""
+        slot = self._layer_slot(layer_index)
+        return slot.woa_op if slot.woa_op is not None else self._packed_ops["woa"][6]
+
+    def _woa_w2_op_for_layer(self, layer_index: int) -> _WeightGatherOp:
+        """Return the ``woa_w2_all_sc`` gather op for ``layer_index``."""
+        slot = self._layer_slot(layer_index)
+        return slot.woa_w2_op if slot.woa_w2_op is not None else self._packed_ops["woa_w2_all_sc"][6]
+
     def _wob_op_for_layer(self, layer_index: int, *, phased: bool = False) -> _WeightGatherOp:
         """Return the ``wob`` gather op for ``layer_index``."""
         slot = self._layer_slot(layer_index)
@@ -4340,11 +5172,50 @@ class DS41AttentionWeightGatherer:
             return slot.phased_wob_op if slot.phased_wob_op is not None else self._phased_wob_op
         return slot.wob_op if slot.wob_op is not None else self._packed_ops["wob"][6]
 
+    def layer_rank_groups(self, layer_index: int) -> tuple[int, ...] | None:
+        """Return the per-rank attention group tuple for ``layer_index`` (None if uniform/padded)."""
+        if not getattr(self, "has_rotated_groups", False):
+            return None
+        return self._layer_slot(layer_index).rank_groups
+
+    def layer_local_groups(self, layer_index: int) -> int:
+        """Return this rank's local attention group count for ``layer_index``."""
+        if not getattr(self, "has_rotated_groups", False):
+            return self.geom.local_groups
+        return int(self._layer_slot(layer_index).views[0].shape[0]) // self.geom.group_width
+
+    def _layer_rank_groups_arg(self, layer_index: int) -> list[int] | None:
+        rg = self.layer_rank_groups(layer_index)
+        return None if rg is None else list(rg)
+
     def _wob_compact_bytes(self, layer_index: int, wob_asym: bool) -> int:
         """Return forward-local compact buffer bytes for ``wo_b`` (0 when statically pre-compacted)."""
         if not wob_asym or self._layer_slot(layer_index).has_precompacted_wob:
             return 0
         return self._asym_compact_bytes.get("wob", 0)
+
+    def _slice_compact_bytes(
+        self,
+        op: _WeightGatherOp,
+        *,
+        pkey: str | None = None,
+        layer_index: int | None = None,
+        asym: bool = False,
+    ) -> int:
+        """Return forward-local compact/padding buffer bytes needed by ``_exec_gather``."""
+        if not self.has_rotated_groups:
+            if pkey == "wob" and layer_index is not None:
+                return self._wob_compact_bytes(layer_index, asym)
+            if pkey is not None:
+                return self._asym_compact_bytes.get(pkey, 0)
+            return 0
+        # Rotated ops never carry compact_spec; compact_buf is needed only when _exec_gather
+        # falls back to _prepare_src_bf16 on a short-rank layer (source.nbytes < op.src_shape).
+        if op.use_direct_segment and self._direct_dst_targets_available:
+            return 0
+        if layer_index is not None and self.layer_local_groups(layer_index) >= self.geom.local_groups:
+            return 0
+        return op.src_shape[0] * op.src_shape[1] * 2
 
     def _prepacked_src(self, layer_index: int, pkey: str, *, asym: bool = True) -> torch.Tensor | None:
         """Return the prepacked slice for ``(layer_index, pkey)``."""
@@ -4389,7 +5260,13 @@ class DS41AttentionWeightGatherer:
             if key in pair_by_vkey:
                 pkey, skey = pair_by_vkey[key]
                 v_idx, v_r0, v_r1, s_idx, s_r0, s_r1, op = self._packed_ops[pkey]
-                if pkey == "wob":
+                if pkey == "qb":
+                    op = self._qb_op_for_layer(layer_index)
+                elif pkey == "woa":
+                    op = self._woa_op_for_layer(layer_index)
+                elif pkey == "woa_w2_all_sc":
+                    op = self._woa_w2_op_for_layer(layer_index)
+                elif pkey == "wob":
                     op = self._wob_op_for_layer(layer_index, phased=False)
                 prepacked = self._prepacked_src(layer_index, pkey, asym=(pkey in self._asym_packed_keys))
                 compact_bytes = (
@@ -4401,8 +5278,11 @@ class DS41AttentionWeightGatherer:
                     dst_buf = torch.empty(op.dst_shape, dtype=torch.bfloat16, device=prepacked.device)
                     allocated[key] = (dst_buf,)
                     allocated[skey] = ()
-                    if compact_bytes > 0:
-                        compact_buf = torch.empty((compact_bytes,), dtype=torch.uint8, device=prepacked.device)
+                    eff_compact_bytes = self._slice_compact_bytes(
+                        op, pkey=pkey, layer_index=layer_index, asym=(pkey in self._asym_packed_keys)
+                    )
+                    if eff_compact_bytes > 0:
+                        compact_buf = torch.empty((eff_compact_bytes,), dtype=torch.uint8, device=prepacked.device)
                         pack_bufs.append(compact_buf)
                         launches.append(("slice_compact", prepacked, compact_buf, dst_buf, op))
                     else:
@@ -4427,7 +5307,17 @@ class DS41AttentionWeightGatherer:
             for r0, r1, op in self._tensor_ops[key]:
                 buf = torch.empty(op.dst_shape, dtype=torch.bfloat16, device=src_full.device)
                 bufs.append(buf)
-                launches.append(("slice", src_full[r0:r1], buf, op))
+                eff_compact_bytes = self._slice_compact_bytes(op, layer_index=layer_index)
+                if eff_compact_bytes > 0:
+                    compact_buf = torch.empty(
+                        (eff_compact_bytes,),
+                        dtype=torch.uint8,
+                        device=src_full.device,
+                    )
+                    pack_bufs.append(compact_buf)
+                    launches.append(("slice_compact", src_full[r0:r1], compact_buf, buf, op))
+                else:
+                    launches.append(("slice", src_full[r0:r1], buf, op))
             allocated[key] = tuple(bufs)
 
         last_idx = len(launches) - 1
@@ -4524,8 +5414,9 @@ class DS41AttentionWeightGatherer:
             qb_vals_out = qb_sc_out = None
         qb_asym = "qb" in self._asym_packed_keys
         qb_pre = slot.prepacked.get("qb") if qb_coalesced else None
+        rg_arg = self._layer_rank_groups_arg(layer_index)
         if self.scratch_views_enabled and qb_coalesced and qb_pre is not None:
-            _, _, _, _, _, _, qb_op = self._packed_ops["qb"]
+            qb_op = self._qb_op_for_layer(layer_index)
             qb_compact_bytes = self._asym_compact_bytes.get("qb", 0)
             handoff_handle = self._ev_handoff.handle if self.use_aux_stream else -1
             done_handle = done_ev.handle if self.use_aux_stream else -1
@@ -4540,6 +5431,7 @@ class DS41AttentionWeightGatherer:
                 g.full_q_m_tiles, g.local_q_m_tiles, g.q_k_tiles,
                 self.stream_handle, handoff_handle, done_handle,
                 True if compact_buf is not None else qb_asym,
+                *((rg_arg,) if rg_arg is not None else ()),
             )
             return PendingDS41QbGather(
                 layer_index=layer_index,
@@ -4574,6 +5466,7 @@ class DS41AttentionWeightGatherer:
                 self.stream_handle,
                 done_ev.handle if self.use_aux_stream else -1,
                 "qb" in self._asym_packed_keys,
+                *((rg_arg,) if rg_arg is not None else ()),
             )
         return PendingDS41QbGather(
             layer_index=layer_index,
@@ -4606,7 +5499,12 @@ class DS41AttentionWeightGatherer:
                 out_features=self.geom.full_q_rows,
                 scale_rows=None,
             )
-        return _unpack_qb(pending.qb_vals_bufs, pending.qb_sc_bufs, self.geom)
+        return _unpack_qb(
+            pending.qb_vals_bufs,
+            pending.qb_sc_bufs,
+            self.geom,
+            rank_groups=self.layer_rank_groups(pending.layer_index),
+        )
 
     def start_wo_a(
         self,
@@ -4630,11 +5528,12 @@ class DS41AttentionWeightGatherer:
         dev = slot.views[2].device
         woa_asym = "woa" in self._asym_packed_keys
         woa_pre = slot.prepacked.get("woa") if "woa" in self._packed_ops else None
+        rg_arg = self._layer_rank_groups_arg(layer_index)
         eff_out_woa = self._bound_out_woa(layer_index) if out_woa is None else out_woa
         if zero_sm_dst and self.supports_zero_sm_wo_a and "woa" in self._packed_ops and woa_pre is not None:
-            _, _, _, _, _, _, woa_op = self._packed_ops["woa"]
+            woa_op = self._woa_op_for_layer(layer_index)
             woa_raw = torch.empty(woa_op.dst_shape, dtype=torch.bfloat16, device=dev)
-            woa_compact_bytes = self._asym_compact_bytes.get("woa", 0)
+            woa_compact_bytes = self._slice_compact_bytes(woa_op, pkey="woa", layer_index=layer_index)
             handoff_handle = self._ev_handoff.handle if self.use_aux_stream else -1
             done_handle = done_ev.handle if self.use_aux_stream else -1
             pack_bufs: tuple[torch.Tensor, ...] = ()
@@ -4657,7 +5556,7 @@ class DS41AttentionWeightGatherer:
                 pack_bufs=pack_bufs,
             )
         if self.scratch_views_enabled and "woa" in self._packed_ops and woa_pre is not None:
-            _, _, _, _, _, _, woa_op = self._packed_ops["woa"]
+            woa_op = self._woa_op_for_layer(layer_index)
             if eff_out_woa is not None:
                 woa_vals_out, woa_sc_out = eff_out_woa
             else:
@@ -4677,6 +5576,7 @@ class DS41AttentionWeightGatherer:
                 g.group_width, g.wo_a_m_tiles, g.wo_a_k_tiles,
                 self.stream_handle, handoff_handle, done_handle,
                 True if compact_buf is not None else woa_asym,
+                *((0, -1, rg_arg) if rg_arg is not None else ()),
             )
             return PendingDS41WoaGather(
                 layer_index=layer_index,
@@ -4738,6 +5638,7 @@ class DS41AttentionWeightGatherer:
         else:
             woa_vals_out = torch.empty((g.o_groups, g.o_lora_rank, g.group_width), dtype=torch.float8_e4m3fn, device=dev)
             woa_sc_out = torch.empty((g.o_groups, g.wo_a_m_tiles, g.wo_a_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
+        rg_arg = self._layer_rank_groups_arg(pending.layer_index)
         _weight_dma_unpack_wo_a(
             list(pending.woa_vals_bufs),
             list(pending.woa_sc_bufs),
@@ -4761,6 +5662,7 @@ class DS41AttentionWeightGatherer:
             pending.woa_packed and ("woa" in self._asym_packed_keys),
             -1,
             self.policy.vec_unpack_views3,
+            *((rg_arg,) if rg_arg is not None else ()),
         )
         return PendingDS41WoaGather(
             layer_index=pending.layer_index,
@@ -4807,6 +5709,7 @@ class DS41AttentionWeightGatherer:
         dev = slot.views[4].device
         wob_asym = self._phased_wob_asym if phased else ("wob" in self._asym_packed_keys)
         wob_pre = slot.prepacked.get("wob") if "wob" in self._packed_ops else None
+        rg_arg = self._layer_rank_groups_arg(layer_index)
         if self.scratch_views_enabled and "wob" in self._packed_ops and wob_pre is not None:
             wob_op = self._wob_op_for_layer(layer_index, phased=phased)
             wob_vals_out = torch.empty((g.hidden_size, g.full_o_cols), dtype=torch.float8_e4m3fn, device=dev)
@@ -4842,6 +5745,7 @@ class DS41AttentionWeightGatherer:
                 g.wo_b_m_tiles, g.local_wo_b_k_tiles, g.full_wo_b_k_tiles,
                 self.stream_handle, handoff_handle, done_handle,
                 True if compact_buf is not None else wob_asym,
+                *((-1, rg_arg) if rg_arg is not None else ()),
             )
             return PendingDS41WobGather(
                 layer_index=layer_index,
@@ -4890,6 +5794,8 @@ class DS41AttentionWeightGatherer:
                 pending_wob = self.start_wo_b_unpack(pending_wob, dependencies)
             self.wait_wob(pending_wob, dependencies)
         g = self.geom
+        rg = self.layer_rank_groups(pending_woa.layer_index)
+        rg_arg = None if rg is None else list(rg)
         if pending_woa.woa_vals_out is not None and pending_woa.woa_sc_out is not None:
             wo_a = MXFP8Rows(
                 values=pending_woa.woa_vals_out.permute(1, 2, 0),
@@ -4924,6 +5830,7 @@ class DS41AttentionWeightGatherer:
                 "woa" in self._asym_packed_keys,
                 -1,
                 self.policy.vec_unpack_views3,
+                *((list(rg),) if rg is not None else ()),
             )
             wo_a = MXFP8Rows(
                 values=woa_vals_out.permute(1, 2, 0),
@@ -4932,7 +5839,7 @@ class DS41AttentionWeightGatherer:
                 values_tiled=None,
             )
         else:
-            wo_a = _unpack_wo_a(pending_woa.woa_vals_bufs, pending_woa.woa_sc_bufs, g)
+            wo_a = _unpack_wo_a(pending_woa.woa_vals_bufs, pending_woa.woa_sc_bufs, g, rank_groups=rg)
         if pending_wob.static_wob is not None:
             wo_b = pending_wob.static_wob
         else:
@@ -4959,6 +5866,7 @@ class DS41AttentionWeightGatherer:
                     0,
                     -1,
                     pending_wob.wob_asym,
+                    *((rg_arg,) if rg_arg is not None else ()),
                 )
             wo_b = MXFP8Rows(
                 values=wob_vals_out,
@@ -5002,10 +5910,11 @@ class DS41AttentionWeightGatherer:
         woa_pre = slot.prepacked.get("woa") if "woa" in self._packed_ops else None
         wob_pre = slot.prepacked.get("wob") if "wob" in self._packed_ops else None
         static_wob = slot.static_wob
+        rg_arg = self._layer_rank_groups_arg(layer_index)
         if static_wob is not None and self.scratch_views_enabled and "woa" in self._packed_ops and woa_pre is not None:
             # Replicated static wo_b skips all wo_b P2P DMA, Rank-2 compaction,
             # wo_b unpack, and transient wo_b pool0 allocations; gather only wo_a!
-            _, _, _, _, _, _, woa_op = self._packed_ops["woa"]
+            woa_op = self._woa_op_for_layer(layer_index)
             woa_pack_bufs: list[torch.Tensor] = []
             handoff_handle = self._ev_handoff.handle if self.use_aux_stream else -1
             woa_compact_bytes = self._asym_compact_bytes.get("woa", 0)
@@ -5022,6 +5931,7 @@ class DS41AttentionWeightGatherer:
                 self.stream_handle, handoff_handle, woa_done_handle,
                 True if woa_compact_buf is not None else woa_asym,
                 unpack_sh, woa_dma_done_handle,
+                *((rg_arg,) if rg_arg is not None else ()),
             )
             return PendingDS41WobGather(
                 layer_index=layer_index,
@@ -5075,6 +5985,7 @@ class DS41AttentionWeightGatherer:
                 woa_packed and ("woa" in self._asym_packed_keys),
                 -1,
                 self.policy.vec_unpack_views3,
+                *((rg_arg,) if rg_arg is not None else ()),
             )
             return PendingDS41WobGather(
                 layer_index=layer_index,
@@ -5102,7 +6013,7 @@ class DS41AttentionWeightGatherer:
             and woa_pre is not None
             and wob_pre is not None
         ):
-            _, _, _, _, _, _, woa_op = self._packed_ops["woa"]
+            woa_op = self._woa_op_for_layer(layer_index)
             wob_op = self._wob_op_for_layer(layer_index, phased=True)
             wob_vals_out = torch.empty((g.hidden_size, g.full_o_cols), dtype=torch.float8_e4m3fn, device=dev)
             wob_sc_out = torch.empty((1, g.wo_b_m_tiles, g.full_wo_b_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
@@ -5130,7 +6041,7 @@ class DS41AttentionWeightGatherer:
                 woa_dma_done_handle = slot.ev_woa_dma_done.handle
                 woa_compact_buf: torch.Tensor | None = None
                 if woa_compact_bytes > 0:
-                    if wob_vals_out.numel() >= woa_compact_bytes:
+                    if not self.has_rotated_groups and wob_vals_out.numel() >= woa_compact_bytes:
                         woa_compact_buf = wob_vals_out
                     else:
                         woa_compact_buf = torch.empty((woa_compact_bytes,), dtype=torch.uint8, device=dev)
@@ -5142,6 +6053,7 @@ class DS41AttentionWeightGatherer:
                     self.stream_handle, handoff_handle, woa_done_handle,
                     True if woa_compact_buf is not None else woa_asym,
                     self._unpack_stream_handle, woa_dma_done_handle,
+                    *((rg_arg,) if rg_arg is not None else ()),
                 )
                 wob_pre_unpack_wait = -1
             elif decouple_wob:
@@ -5150,12 +6062,13 @@ class DS41AttentionWeightGatherer:
                 # on the dedicated ds41-wgather-unpack side stream. Step 3 waits woa_done_ev ONLY after
                 # wo_b's all_gather_to_scratch finishes (~540 us after wo_a unpack completed -> 0 us wait!).
                 woa_dma_done_handle = slot.ev_woa_dma_done.handle
+                eff_woa_compact_bytes = self._slice_compact_bytes(woa_op, pkey="woa", layer_index=layer_index)
                 woa_compact_buf = None
-                if woa_compact_bytes > 0:
-                    if woa_vals_out.numel() >= woa_compact_bytes:
+                if eff_woa_compact_bytes > 0:
+                    if woa_vals_out.numel() >= eff_woa_compact_bytes:
                         woa_compact_buf = woa_vals_out
                     else:
-                        woa_compact_buf = torch.empty((woa_compact_bytes,), dtype=torch.uint8, device=dev)
+                        woa_compact_buf = torch.empty((eff_woa_compact_bytes,), dtype=torch.uint8, device=dev)
                         woa_pack_bufs.append(woa_compact_buf)
                 _weight_dma_gather_slice(
                     woa_pre, woa_compact_buf, wob_vals_out, channel_token, dependencies,
@@ -5184,6 +6097,7 @@ class DS41AttentionWeightGatherer:
                     woa_asym,
                     woa_dma_done_handle,
                     self.policy.vec_unpack_views3,
+                    *((rg_arg,) if rg_arg is not None else ()),
                 )
                 wob_pre_unpack_wait = woa_done_handle
             else:
@@ -5202,6 +6116,7 @@ class DS41AttentionWeightGatherer:
                     g.group_width, g.wo_a_m_tiles, g.wo_a_k_tiles,
                     self.stream_handle, handoff_handle, woa_done_handle,
                     True if woa_compact_buf is not None else woa_asym,
+                    *((0, -1, rg_arg) if rg_arg is not None else ()),
                 )
                 wob_pre_unpack_wait = -1
             # Step 2/3 (aux): Zero-copy scratch-views gather + unpack wo_b -> (wob_vals_out, wob_sc_out) + record done_ev.
@@ -5214,6 +6129,7 @@ class DS41AttentionWeightGatherer:
                 self.stream_handle, -1, wob_done_handle,
                 True if wob_compact_buf is not None else wob_asym,
                 wob_pre_unpack_wait,
+                *((rg_arg,) if rg_arg is not None else ()),
             )
             return PendingDS41WobGather(
                 layer_index=layer_index,
@@ -5235,7 +6151,8 @@ class DS41AttentionWeightGatherer:
             )
         if "woa" in self._packed_ops and "wob" in self._packed_ops:
             views = slot.views
-            woa_v_idx, woa_v_r0, woa_v_r1, woa_s_idx, woa_s_r0, woa_s_r1, woa_op = self._packed_ops["woa"]
+            woa_v_idx, woa_v_r0, woa_v_r1, woa_s_idx, woa_s_r0, woa_s_r1, _ = self._packed_ops["woa"]
+            woa_op = self._woa_op_for_layer(layer_index)
             wob_v_idx, wob_v_r0, wob_v_r1, wob_s_idx, wob_s_r0, wob_s_r1, _ = self._packed_ops["wob"]
             wob_op = self._wob_op_for_layer(layer_index, phased=True)
             woa_dst_n = woa_op.dst_shape[0] * woa_op.dst_shape[1]
@@ -5255,8 +6172,15 @@ class DS41AttentionWeightGatherer:
             pack_bufs: list[torch.Tensor] = []
             woa_pack_bufs: list[torch.Tensor] = []
             handoff_handle = self._ev_handoff.handle if self.use_aux_stream else -1
-            woa_compact_bytes = self._asym_compact_bytes.get("woa", 0)
-            use_woa_out_as_compact = woa_compact_bytes > 0 and woa_vals_out.numel() >= woa_compact_bytes
+            woa_compact_bytes = (
+                self._slice_compact_bytes(woa_op, pkey="woa", layer_index=layer_index)
+                if woa_pre is not None
+                else self._asym_compact_bytes.get("woa", 0)
+            )
+            use_woa_out_as_compact = (
+                woa_compact_bytes > 0
+                and woa_vals_out.numel() >= woa_compact_bytes
+            )
             woa_compact_buf = None
             if woa_compact_bytes > 0:
                 if use_woa_out_as_compact:
@@ -5270,7 +6194,11 @@ class DS41AttentionWeightGatherer:
             if woa_pre is None:
                 woa_pack = torch.empty(woa_op.src_shape, dtype=torch.bfloat16, device=dev)
                 woa_pack_bufs.append(woa_pack)
-            wob_compact_bytes = self._wob_compact_bytes(layer_index, wob_asym)
+            wob_compact_bytes = (
+                self._slice_compact_bytes(wob_op, pkey="wob", layer_index=layer_index, asym=wob_asym)
+                if wob_pre is not None
+                else self._wob_compact_bytes(layer_index, wob_asym)
+            )
             wob_compact_buf: torch.Tensor | None = None
             if wob_compact_bytes > 0:
                 wob_compact_buf = torch.empty((wob_compact_bytes,), dtype=torch.uint8, device=dev)
@@ -5315,6 +6243,7 @@ class DS41AttentionWeightGatherer:
                 woa_asym,
                 woa_dma_done_handle,
                 self.policy.vec_unpack_views3,
+                *((rg_arg,) if rg_arg is not None else ()),
             )
             # Step 3 (aux): Gather wo_b into wob_raw (overlapping Step 2 when double-buffered).
             wob_done_handle = done_ev.handle if self.use_aux_stream else -1
@@ -5383,6 +6312,7 @@ class DS41AttentionWeightGatherer:
             woa_packed and ("woa" in self._asym_packed_keys),
             -1,
             self.policy.vec_unpack_views3,
+            *((rg_arg,) if rg_arg is not None else ()),
         )
         return PendingDS41WobGather(
             layer_index=layer_index,
@@ -5421,6 +6351,7 @@ class DS41AttentionWeightGatherer:
         from b12x.quantization.mxfp8 import MXFP8Rows
 
         g = self.geom
+        rg = self.layer_rank_groups(pending_woa.layer_index)
         if pending_woa.woa_vals_out is not None and pending_woa.woa_sc_out is not None:
             return MXFP8Rows(
                 values=pending_woa.woa_vals_out.permute(1, 2, 0),
@@ -5455,6 +6386,7 @@ class DS41AttentionWeightGatherer:
                 "woa" in self._asym_packed_keys,
                 -1,
                 self.policy.vec_unpack_views3,
+                *((list(rg),) if rg is not None else ()),
             )
             return MXFP8Rows(
                 values=woa_vals_out.permute(1, 2, 0),
@@ -5462,7 +6394,7 @@ class DS41AttentionWeightGatherer:
                 scale_mma=woa_sc_out.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0),
                 values_tiled=None,
             )
-        return _unpack_wo_a(pending_woa.woa_vals_bufs, pending_woa.woa_sc_bufs, g)
+        return _unpack_wo_a(pending_woa.woa_vals_bufs, pending_woa.woa_sc_bufs, g, rank_groups=rg)
 
     def finish_wo_a_only(
         self,
@@ -5503,6 +6435,7 @@ class DS41AttentionWeightGatherer:
         wob_pre, op_handle, wob_asym, stored_tok = d_args
         eff_tok = stored_tok if channel_token is None else channel_token
         g = self.geom
+        rg_arg = self._layer_rank_groups_arg(pending.layer_index)
         handoff_handle = self._ev_handoff.handle if self.use_aux_stream else -1
         done_handle = pending.done_ev.handle if self.use_aux_stream else -1
         _weight_dma_unpack_wob_views_on_aux(
@@ -5523,6 +6456,7 @@ class DS41AttentionWeightGatherer:
             handoff_handle,
             done_handle,
             wob_asym,
+            *((rg_arg,) if rg_arg is not None else ()),
         )
         return replace(pending, deferred_unpack_args=None)
 
@@ -5550,6 +6484,7 @@ class DS41AttentionWeightGatherer:
             wob_sc_out = pending.wob_sc_out
         else:
             dev = pending.wob_vals_bufs[0].device
+            rg_arg = self._layer_rank_groups_arg(pending.layer_index)
             wob_vals_out = torch.empty((g.hidden_size, g.full_o_cols), dtype=torch.float8_e4m3fn, device=dev)
             wob_sc_out = torch.empty((1, g.wo_b_m_tiles, g.full_wo_b_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
             _weight_dma_unpack_wob(
@@ -5568,6 +6503,7 @@ class DS41AttentionWeightGatherer:
                 0,
                 -1,
                 pending.wob_asym,
+                *((rg_arg,) if rg_arg is not None else ()),
             )
         return MXFP8Rows(
             values=wob_vals_out,
@@ -5603,6 +6539,7 @@ class DS41AttentionWeightGatherer:
             wob_sc_out = pending.wob_sc_out
         else:
             dev = pending.wob_vals_bufs[0].device
+            rg_arg = self._layer_rank_groups_arg(pending.layer_index)
             wob_vals_out = torch.empty((g.hidden_size, g.full_o_cols), dtype=torch.float8_e4m3fn, device=dev)
             wob_sc_out = torch.empty((1, g.wo_b_m_tiles, g.full_wo_b_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
             _weight_dma_unpack_wob(
@@ -5621,6 +6558,7 @@ class DS41AttentionWeightGatherer:
                 0,
                 -1,
                 pending.wob_asym,
+                *((rg_arg,) if rg_arg is not None else ()),
             )
         wo_b = MXFP8Rows(
             values=wob_vals_out,
@@ -5694,6 +6632,7 @@ class DS41AttentionWeightGatherer:
         elif dependencies:
             _weight_order_after(pending.all_buffers, dependencies)
         g = self.geom
+        rg = self.layer_rank_groups(pending.layer_index)
         dev = pending.qb_vals_bufs[0].device
         if pending.qb_packed:
             qb_vals_out = torch.empty((g.full_q_rows, g.q_lora_rank), dtype=torch.float8_e4m3fn, device=dev)
@@ -5712,13 +6651,14 @@ class DS41AttentionWeightGatherer:
                 0,
                 -1,
                 "qb" in self._asym_packed_keys,
+                *((list(rg),) if rg is not None else ()),
             )
             q_b = _mxfp8_from_parts(
                 qb_vals_out, qb_sc_out,
                 in_features=g.q_lora_rank, padded_in_features=g.q_lora_rank, out_features=g.full_q_rows,
             )
         else:
-            q_b = _unpack_qb(pending.qb_vals_bufs, pending.qb_sc_bufs, g)
+            q_b = _unpack_qb(pending.qb_vals_bufs, pending.qb_sc_bufs, g, rank_groups=rg)
         if pending.woa_packed:
             woa_vals_out = torch.empty((g.o_groups, g.o_lora_rank, g.group_width), dtype=torch.float8_e4m3fn, device=dev)
             woa_sc_out = torch.empty((g.o_groups, g.wo_a_m_tiles, g.wo_a_k_tiles, 32, 4, 4), dtype=torch.uint8, device=dev)
@@ -5745,6 +6685,7 @@ class DS41AttentionWeightGatherer:
                 "woa" in self._asym_packed_keys,
                 -1,
                 self.policy.vec_unpack_views3,
+                *((list(rg),) if rg is not None else ()),
             )
             wo_a = MXFP8Rows(
                 values=woa_vals_out.permute(1, 2, 0),
@@ -5753,7 +6694,7 @@ class DS41AttentionWeightGatherer:
                 values_tiled=None,
             )
         else:
-            wo_a = _unpack_wo_a(pending.woa_vals_bufs, pending.woa_sc_bufs, g)
+            wo_a = _unpack_wo_a(pending.woa_vals_bufs, pending.woa_sc_bufs, g, rank_groups=rg)
         if pending.static_wob is not None:
             wo_b = pending.static_wob
         elif pending.wob_packed:
@@ -5775,6 +6716,7 @@ class DS41AttentionWeightGatherer:
                 0,
                 -1,
                 "wob" in self._asym_packed_keys,
+                *((list(rg),) if rg is not None else ()),
             )
             wo_b = MXFP8Rows(
                 values=wob_vals_out,
@@ -5783,7 +6725,7 @@ class DS41AttentionWeightGatherer:
                 values_tiled=None,
             )
         else:
-            wo_b = _unpack_wo_b(pending.wob_vals_bufs, pending.wob_sc_bufs, g)
+            wo_b = _unpack_wo_b(pending.wob_vals_bufs, pending.wob_sc_bufs, g, rank_groups=rg)
         return GatheredDS41AttentionWeights(
             q_b=q_b,
             output=WOProjectionMXFP8Weights(
@@ -5833,6 +6775,7 @@ class DS41AttentionWeightGatherer:
             packed_pairs=launch_pairs,
         )
         if qb_coalesced:
+            rg_arg = self._layer_rank_groups_arg(layer_index)
             _weight_dma_unpack_qb(
                 allocated["qb_vals"][0],
                 qb_vals_out,
@@ -5847,6 +6790,7 @@ class DS41AttentionWeightGatherer:
                 self.stream_handle,
                 done_ev.handle if self.use_aux_stream else -1,
                 "qb" in self._asym_packed_keys,
+                *((rg_arg,) if rg_arg is not None else ()),
             )
         return PendingDS41QbWoaGather(
             layer_index=layer_index,
@@ -5891,6 +6835,7 @@ class DS41AttentionWeightGatherer:
         dev = slot.views[4].device
         g = self.geom
         static_wob = slot.static_wob
+        rg_arg = self._layer_rank_groups_arg(layer_index)
         eff_out_woa = self._bound_out_woa(layer_index) if out_woa is None else out_woa
         if static_wob is not None:
             async_woa = pending_qb_woa is not None
@@ -5954,6 +6899,7 @@ class DS41AttentionWeightGatherer:
                     or (self.woa_w2_groups == 0 and pending_qb_woa.woa_packed and ("woa" in self._asym_packed_keys)),
                     -1,
                     self.policy.vec_unpack_views3,
+                    *((rg_arg,) if rg_arg is not None else ()),
                 )
                 if not woa_waited:
                     extra_raw = (*pending_qb_woa.woa_vals_bufs, *pending_qb_woa.woa_sc_bufs)
@@ -6034,6 +6980,7 @@ class DS41AttentionWeightGatherer:
                 or (self.woa_w2_groups == 0 and pending_qb_woa.woa_packed and ("woa" in self._asym_packed_keys)),
                 -1,
                 self.policy.vec_unpack_views3,
+                *((rg_arg,) if rg_arg is not None else ()),
             )
             extra_raw = (*pending_qb_woa.woa_vals_bufs, *pending_qb_woa.woa_sc_bufs)
         _weight_dma_unpack_wob(
@@ -6052,6 +6999,7 @@ class DS41AttentionWeightGatherer:
             self.stream_handle,
             done_ev.handle if self.use_aux_stream else -1,
             wob_packed and ("wob" in self._asym_packed_keys),
+            *((rg_arg,) if rg_arg is not None else ()),
         )
         return PendingDS41WobGather(
             layer_index=layer_index,
@@ -6129,6 +7077,7 @@ class DS41AttentionWeightGatherer:
         if order_after:
             _weight_order_after(pending_wob.all_buffers, list(order_after))
         g = self.geom
+        rg = self.layer_rank_groups(pending_qb_woa.layer_index)
         if pending_qb_woa.qb_vals_out is not None and pending_qb_woa.qb_sc_out is not None:
             q_b = _mxfp8_from_parts(
                 pending_qb_woa.qb_vals_out,
@@ -6139,7 +7088,7 @@ class DS41AttentionWeightGatherer:
                 scale_rows=None,
             )
         else:
-            q_b = _unpack_qb(pending_qb_woa.qb_vals_bufs, pending_qb_woa.qb_sc_bufs, g)
+            q_b = _unpack_qb(pending_qb_woa.qb_vals_bufs, pending_qb_woa.qb_sc_bufs, g, rank_groups=rg)
         if pending_wob.woa_vals_out is not None and pending_wob.woa_sc_out is not None:
             wo_a = MXFP8Rows(
                 values=pending_wob.woa_vals_out.permute(1, 2, 0),
@@ -6178,6 +7127,7 @@ class DS41AttentionWeightGatherer:
                 woa_asym,
                 -1,
                 self.policy.vec_unpack_views3,
+                *((list(rg),) if rg is not None else ()),
             )
             wo_a = MXFP8Rows(
                 values=woa_vals_out.permute(1, 2, 0),
@@ -6190,6 +7140,7 @@ class DS41AttentionWeightGatherer:
                 pending_qb_woa.woa_vals_bufs + pending_wob.woa_vals_bufs,
                 pending_qb_woa.woa_sc_bufs + pending_wob.woa_sc_bufs,
                 g,
+                rank_groups=rg,
             )
         if pending_wob.static_wob is not None:
             wo_b = pending_wob.static_wob
@@ -6201,7 +7152,7 @@ class DS41AttentionWeightGatherer:
                 values_tiled=None,
             )
         else:
-            wo_b = _unpack_wo_b(pending_wob.wob_vals_bufs, pending_wob.wob_sc_bufs, g)
+            wo_b = _unpack_wo_b(pending_wob.wob_vals_bufs, pending_wob.wob_sc_bufs, g, rank_groups=rg)
         output = WOProjectionMXFP8Weights(
             wo_a=wo_a,
             wo_b=wo_b,
@@ -6238,14 +7189,25 @@ class DS41AttentionWeightGatherer:
             bufs = []
             for r0, r1, op in self._tensor_ops[key]:
                 buf = torch.empty(op.dst_shape, dtype=torch.bfloat16, device=src_full.device)
-                _weight_gather_slice(src_full[r0:r1], buf, token, op.handle)
+                src_slice = src_full[r0:r1]
+                op_src_bytes = op.src_shape[0] * op.src_shape[1] * 2
+                src_bytes = src_slice.numel() * src_slice.element_size()
+                if src_bytes < op_src_bytes:
+                    padded = torch.zeros(op.src_shape, dtype=torch.bfloat16, device=src_full.device)
+                    if src_bytes > 0:
+                        padded.view(torch.uint8).reshape(-1)[:src_bytes].copy_(
+                            src_slice.contiguous().view(torch.uint8).reshape(-1)
+                        )
+                    src_slice = padded
+                _weight_gather_slice(src_slice, buf, token, op.handle)
                 bufs.append(buf)
             allocated[key] = tuple(bufs)
+        rg = self.layer_rank_groups(layer_index)
         if static_wob is not None:
             from b12x.gemm.wo_projection import WOProjectionMXFP8Weights
 
-            q_b = _unpack_qb(allocated["qb_vals"], allocated["qb_sc"], self.geom)
-            wo_a = _unpack_wo_a(allocated["woa_vals"], allocated["woa_sc"], self.geom)
+            q_b = _unpack_qb(allocated["qb_vals"], allocated["qb_sc"], self.geom, rank_groups=rg)
+            wo_a = _unpack_wo_a(allocated["woa_vals"], allocated["woa_sc"], self.geom, rank_groups=rg)
             output = WOProjectionMXFP8Weights(
                 wo_a=wo_a,
                 wo_b=static_wob,
@@ -6261,6 +7223,7 @@ class DS41AttentionWeightGatherer:
             allocated["woa_vals"], allocated["woa_sc"],
             allocated["wob_vals"], allocated["wob_sc"],
             self.geom,
+            rank_groups=rg,
         )
 
 
@@ -6286,6 +7249,8 @@ class _BoundLayerWeightGather(DS41AttentionWeightGatherer):
     ):
         self.policy = gatherer.policy
         self.world = gatherer.world
+        self.rank = getattr(gatherer, "rank", None)
+        self.has_rotated_groups = bool(getattr(gatherer, "has_rotated_groups", False))
         self.device = gatherer.device
         self.geom = gatherer.geom
         self.max_shard_bytes = gatherer.max_shard_bytes
@@ -6307,6 +7272,7 @@ class _BoundLayerWeightGather(DS41AttentionWeightGatherer):
         self._wob_double_buf_static = gatherer._wob_double_buf_static
         self._woa_views3_static = gatherer._woa_views3_static
         self._use_all_gather_to_dst = gatherer._use_all_gather_to_dst
+        self._direct_dst_targets_available = bool(getattr(gatherer, "_direct_dst_targets_available", False))
         self._asym_segmented_keys = gatherer._asym_segmented_keys
         self._asym_compact_bytes = gatherer._asym_compact_bytes
         self._tensor_ops = gatherer._tensor_ops

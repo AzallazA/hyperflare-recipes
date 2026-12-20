@@ -131,7 +131,13 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     to `276479` (`258048 + 18432 - 1`) while deeper chunks run unbounded.
     Enabling `strided_compressor_gemm` on supported `b12x` builds updates
     `target_weight_layout_fingerprint` and requires fresh target weight export
-    when moving from a non-strided core.
+    when moving from a non-strided core. Standalone TP3 MXFP4 PCIe resident
+    also rotates unpadded `(3, 3, 2)` / `(3, 2, 3)` / `(2, 3, 3)` attention
+    groups across layers (`global_layer % 3`, eliminating zero-padded group
+    storage across target and draft layers while recording
+    `rotate_attention_groups` in both target and draft `--reuse-weights`
+    layout fingerprints; disabled on multi-TP / canonical LCM exports where
+    `lcm_shards > 1`).
   - *SM120 TP4 high-concurrency (text serving qualified at TP4; higher concurrency and packed-prefill / vocabulary-parallel combinations tracked in [docs/TODO.txt](../TODO.txt)):*
     supports up to C=64 with packed prefill and vocabulary-parallel sampling.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
